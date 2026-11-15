@@ -16,7 +16,7 @@ venv/
 htmlcov/
 
 # Local agent teamwork artifacts
-.agents/
+.agents/teamwork/
 
 # OS / Editor
 .DS_Store

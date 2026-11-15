@@ -3,7 +3,7 @@
 import json
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any
+from typing import Any, Sequence
 
 from harness.config.schema import (
     CaseConfig,
@@ -294,14 +294,55 @@ def load_config_from_str(content: str, format_hint: str = "json") -> HarnessConf
     return _build_config_from_dict(data, path_str="<string>")
 
 
-def load_config(path: str | Path | None = None) -> HarnessConfig:
+def _iter_ancestor_dirs(start_dir: Path) -> list[Path]:
+    """Return start_dir and ancestor directories up to the .git repository boundary or root."""
+    resolved = start_dir.resolve()
+    if resolved.is_file():
+        resolved = resolved.parent
+    dirs: list[Path] = []
+    for candidate in (resolved, *resolved.parents):
+        dirs.append(candidate)
+        if (candidate / ".git").exists():
+            break
+    return dirs
+
+
+def discover_config_file(
+    start_dirs: Sequence[Path | str] | Path | str | None = None,
+) -> Path | None:
+    """Search candidate directories and their ancestors up to repo root for a config file."""
+    if start_dirs is None:
+        raw_dirs: list[Path | str] = [Path.cwd()]
+    elif isinstance(start_dirs, (str, Path)):
+        raw_dirs = [start_dirs]
+    else:
+        raw_dirs = list(start_dirs)
+
+    seen: set[Path] = set()
+    for raw in raw_dirs:
+        base = Path(raw)
+        if not base.exists():
+            continue
+        for directory in _iter_ancestor_dirs(base):
+            if directory in seen:
+                continue
+            seen.add(directory)
+            for filename in _DEFAULT_CONFIG_FILENAMES:
+                candidate = directory / filename
+                if candidate.is_file():
+                    return candidate
+    return None
+
+
+def load_config(
+    path: str | Path | None = None,
+    search_dirs: Sequence[Path | str] | Path | str | None = None,
+) -> HarnessConfig:
     """Load, parse, and validate Harness configuration from disk or defaults."""
     if path is None:
-        cwd = Path.cwd()
-        for filename in _DEFAULT_CONFIG_FILENAMES:
-            candidate = cwd / filename
-            if candidate.is_file():
-                return load_config(candidate)
+        discovered = discover_config_file(search_dirs)
+        if discovered is not None:
+            return load_config(discovered)
         return HarnessConfig()
 
     try:

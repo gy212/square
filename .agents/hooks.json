@@ -1,0 +1,15 @@
+{
+  "square": {
+    "PreToolUse": [
+      {
+        "matcher": "run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -m harness.cli.entrypoint hook --agent antigravity"
+          }
+        ]
+      }
+    ]
+  }
+}

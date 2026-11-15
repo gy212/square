@@ -1,0 +1,67 @@
+{
+  "version": "1.0.0",
+  "project_name": "square",
+  "rules": {
+    "max_module_lines": 800,
+    "warn_module_lines": 600,
+    "max_function_lines": 100,
+    "ban_utils": true,
+    "ban_defensive_getattr": true,
+    "ban_compression_cheating": true,
+    "pure_init_only": true,
+    "require_docstring_responsibility": true,
+    "ratchet_ceiling": 0,
+    "allowed_layers": [
+      "foundation",
+      "config",
+      "ast",
+      "rules",
+      "perception",
+      "adjudication",
+      "cases",
+      "cli"
+    ]
+  },
+  "gates": {
+    "fast_path_extensions": [
+      ".md",
+      ".txt",
+      ".rst",
+      ".toml",
+      ".json",
+      ".yaml",
+      ".yml"
+    ],
+    "fast_path_patterns": [
+      "docs/*",
+      "specs/*",
+      "*.md",
+      "ruff.toml"
+    ],
+    "strict_gate_extensions": [
+      ".py",
+      ".sh"
+    ],
+    "intercept_hash_checks": true,
+    "intercept_unscoped_tests": true,
+    "intercept_repeated_checks": true,
+    "sensitivity": "high"
+  },
+  "review": {
+    "enforce_unanchored_baseline": true,
+    "enforce_inverted_pyramid": true,
+    "active_blades": [
+      "root_cause",
+      "abstraction_granularity",
+      "evolution_thoroughness",
+      "complexity_roi",
+      "independent_verification"
+    ],
+    "strictness": "strict"
+  },
+  "cases": {
+    "registry_path": "cases/case_registry.jsonl",
+    "auto_sync": true,
+    "max_few_shot_examples": 5
+  }
+}

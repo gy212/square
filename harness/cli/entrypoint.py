@@ -3,16 +3,20 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Mapping, Sequence
 import json
 import os
 from pathlib import Path
 import sys
-from typing import Any, Sequence
+from typing import Any
 
 from harness.adjudication.baseline_modeler import AdjudicationEngine
 from harness.cases.models import case_to_dict
 from harness.cases.registry import CaseRegistry
+from harness.cli.bootstrap import init_project
+from harness.cli.hooks import evaluate_hook_stdin, parse_hook_stdin
 from harness.config.loader import load_config
+from harness.config.schema import GateConfig
 from harness.foundation.exceptions import (
     CaseRegistryError,
     ConfigurationError,
@@ -22,6 +26,7 @@ from harness.foundation.types import (
     AntiPatternCase,
     BadMotivationType,
     GateStatus,
+    Severity,
     Verdict,
 )
 from harness.perception.classifier import CommandInterceptor
@@ -187,6 +192,52 @@ def _setup_case(subparsers: Any) -> None:
     )
 
 
+def _setup_init_and_hook(subparsers: Any) -> None:
+    """Register init and hook subcommands."""
+    init_parser = subparsers.add_parser(
+        "init", help="Initialize Square configuration and agent hooks in a project"
+    )
+    init_parser.add_argument(
+        "path", nargs="?", default=".", help="Target project directory"
+    )
+    init_parser.add_argument(
+        "--force",
+        action="store_true",
+        default=False,
+        help="Overwrite existing Square configuration and managed hooks",
+    )
+    init_parser.add_argument(
+        "--layers",
+        dest="layers",
+        default=None,
+        help="Comma-separated ordered architectural layers (low to high)",
+    )
+    init_parser.add_argument(
+        "--json",
+        dest="json_output",
+        action="store_true",
+        default=False,
+        help="Output initialization summary as JSON",
+    )
+
+    hook_parser = subparsers.add_parser(
+        "hook", help="Evaluate agent hook JSON payload from stdin"
+    )
+    hook_parser.add_argument(
+        "--agent",
+        dest="agent",
+        choices=["auto", "antigravity", "claude", "codex"],
+        default="auto",
+        help="Target agent hook protocol",
+    )
+    hook_parser.add_argument(
+        "--config",
+        dest="config",
+        default=None,
+        help="Path to harness configuration file",
+    )
+
+
 def _build_parser() -> argparse.ArgumentParser:
     """Construct argument parser with all required subcommands."""
     parser = argparse.ArgumentParser(
@@ -197,6 +248,7 @@ def _build_parser() -> argparse.ArgumentParser:
     _setup_check_and_intercept(subparsers)
     _setup_review(subparsers)
     _setup_case(subparsers)
+    _setup_init_and_hook(subparsers)
     return parser
 
 
@@ -206,8 +258,8 @@ def _handle_check(args: argparse.Namespace) -> int:
         sys.stderr.write(f"Error: Configuration file not found: {args.config}\n")
         return 2
 
-    config = load_config(args.config)
     target_path = Path(args.path).resolve()
+    config = load_config(args.config, search_dirs=[target_path, Path.cwd()])
 
     ctx = build_project_context(
         root_path=target_path, scan_dirs=(".",), rule_config=config.rules
@@ -228,13 +280,33 @@ def _handle_check(args: argparse.Namespace) -> int:
         ]
     )
     violations = engine.run(ctx)
-    if violations:
+    blocking = [
+        v for v in violations if v.severity in (Severity.ERROR, Severity.FATAL)
+    ]
+    warnings = [
+        v for v in violations if v.severity not in (Severity.ERROR, Severity.FATAL)
+    ]
+
+    if blocking:
         sys.stdout.write(
-            f"Architecture check failed: {len(violations)} violation(s) detected.\n"
+            f"Architecture check failed: {len(blocking)} blocking violation(s) detected.\n"
         )
         for v in violations:
-            sys.stdout.write(f"  - [{v.rule_name}] {v.path}:{v.lineno} {v.message}\n")
+            sys.stdout.write(
+                f"  - [{v.severity.value.upper()}][{v.rule_name}] {v.path}:{v.lineno} {v.message}\n"
+            )
         return 1
+
+    if warnings:
+        sys.stdout.write(f"Architecture check warnings ({len(warnings)}):\n")
+        for w in warnings:
+            sys.stdout.write(
+                f"  - [{w.severity.value.upper()}][{w.rule_name}] {w.path}:{w.lineno} {w.message}\n"
+            )
+        sys.stdout.write(
+            f"[PASS] 0 blocking architecture violations found in {target_path}.\n"
+        )
+        return 0
 
     sys.stdout.write(f"[PASS] 0 architecture violations found in {target_path}.\n")
     return 0
@@ -374,6 +446,68 @@ def _handle_case(args: argparse.Namespace) -> int:
     return 2
 
 
+def _handle_init(args: argparse.Namespace) -> int:
+    """Initialize Square config, agent instructions, and hooks in target directory."""
+    parsed_layers = (
+        [item.strip() for item in args.layers.split(",") if item.strip()]
+        if args.layers is not None
+        else None
+    )
+    summary = init_project(
+        Path(args.path), force=args.force, layers=parsed_layers
+    )
+    if args.json_output:
+        sys.stdout.write(json.dumps(summary, indent=2, ensure_ascii=False) + "\n")
+        return 0
+
+    sys.stdout.write(
+        f"Initialized Square in {summary['target_dir']} "
+        f"(project: {summary['project_name']})\n"
+    )
+    layers_text = ", ".join(summary["allowed_layers"])
+    sys.stdout.write(f"  allowed_layers: {layers_text}\n")
+    for rel_path, status in summary["files"].items():
+        sys.stdout.write(f"  - {rel_path}: {status}\n")
+    return 0
+
+
+def _load_hook_gate_config(
+    config_path: str | None,
+    payload: Mapping[str, Any],
+) -> GateConfig:
+    """Load GateConfig from explicit path or upward ancestor discovery."""
+    if config_path:
+        return load_config(config_path).gates
+
+    search_dirs: list[Path] = []
+    payload_cwd = payload.get("cwd")
+    if isinstance(payload_cwd, str) and payload_cwd.strip():
+        search_dirs.append(Path(payload_cwd))
+
+    workspace_paths = payload.get("workspacePaths")
+    if isinstance(workspace_paths, (list, tuple)):
+        for wp in workspace_paths:
+            if isinstance(wp, str) and wp.strip():
+                search_dirs.append(Path(wp))
+
+    search_dirs.append(Path.cwd())
+    return load_config(None, search_dirs=search_dirs).gates
+
+
+def _handle_hook(args: argparse.Namespace) -> int:
+    """Evaluate agent hook JSON payload from stdin and write JSON decision."""
+    if args.config and not Path(args.config).is_file():
+        sys.stderr.write(f"Error: Configuration file not found: {args.config}\n")
+        return 2
+
+    raw_stdin = sys.stdin.read()
+    payload = parse_hook_stdin(raw_stdin)
+    gate_config = _load_hook_gate_config(args.config, payload)
+    decision = evaluate_hook_stdin(payload, agent=args.agent, config=gate_config)
+    sys.stdout.write(json.dumps(decision, ensure_ascii=False) + "\n")
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Run harness CLI entrypoint and handle command execution."""
     parser = _build_parser()
@@ -391,6 +525,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             code = _handle_review(args)
         elif args.subcommand == "case":
             code = _handle_case(args)
+        elif args.subcommand == "init":
+            code = _handle_init(args)
+        elif args.subcommand == "hook":
+            code = _handle_hook(args)
         else:
             sys.stderr.write(f"Unknown subcommand: {args.subcommand}\n")
             code = 2

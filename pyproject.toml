@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "square-harness"
+version = "1.0.0"
+description = "Constraint Engineering Harness Framework for AI Coding Agents"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.optional-dependencies]
+yaml = ["pyyaml>=6.0"]
+treesitter = ["tree-sitter>=0.21", "tree-sitter-python>=0.21"]
+dev = ["pytest>=7.0"]
+
+[project.scripts]
+square = "harness.cli.entrypoint:main"
+harness = "harness.cli.entrypoint:main"
+
+[project.urls]
+Repository = "https://github.com/gy212/square"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["harness*"]
