@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from harness.cli.entrypoint import main
+from harness.cli.bootstrap import build_hook_command, init_project
 from harness.cli.hooks import (
     AgentHook,
     AntigravityHook,
@@ -11,6 +11,8 @@ from harness.cli.hooks import (
     ClaudeCodeHookAdapter,
     CodexHook,
     CodexHookAdapter,
+    evaluate_hook_stdin,
+    parse_hook_stdin,
 )
 
 __all__ = [
@@ -21,5 +23,8 @@ __all__ = [
     "ClaudeCodeHookAdapter",
     "CodexHook",
     "CodexHookAdapter",
-    "main",
+    "build_hook_command",
+    "evaluate_hook_stdin",
+    "init_project",
+    "parse_hook_stdin",
 ]

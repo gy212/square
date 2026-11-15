@@ -63,12 +63,20 @@ def build_project_context(
     ignored_dirs = {
         "__pycache__",
         ".git",
+        ".hg",
+        ".svn",
         ".venv",
+        "venv",
         ".agents",
+        ".claude",
+        "node_modules",
         "dist",
         "build",
         ".pytest_cache",
+        ".mypy_cache",
         ".ruff_cache",
+        "tests",
+        "test",
     }
 
     for dir_name in scan_dirs:
@@ -79,7 +87,8 @@ def build_project_context(
         for py_path in sorted(target_dir.rglob("*.py")):
             if py_path in seen_paths:
                 continue
-            if any(part in ignored_dirs for part in py_path.parts):
+            rel_parts = py_path.relative_to(root).parts
+            if any(part in ignored_dirs for part in rel_parts[:-1]):
                 continue
             seen_paths.add(py_path)
 
@@ -88,6 +97,8 @@ def build_project_context(
                 continue
 
             rel, mod_name, is_pkg = parser.resolve_module_info(py_path, base_dir=root)
+            if mod_name.startswith("src.") and not (root / "src" / "__init__.py").is_file():
+                mod_name = mod_name[4:]
             tokens = tuple(parser.get_tokens_from_source(parse_res.raw_code))
 
             modules[mod_name] = ModuleContext(
@@ -152,7 +163,9 @@ class RuleEngine:
 
     def check_directory(self, root_dir: Path | str) -> list[Violation]:
         """Execute default architecture rules across all Python modules in a root directory."""
-        ctx = build_project_context(root_dir, scan_dirs=("harness", "."))
+        ctx = build_project_context(
+            root_dir, scan_dirs=("harness", "."), rule_config=self._config
+        )
         if self._rules:
             return self.run(ctx)
 
@@ -177,13 +190,17 @@ class RuleEngine:
 
     def check_layering(self, root_dir: Path | str) -> list[Violation]:
         """Convenience method running LayeringRule on a root directory."""
-        ctx = build_project_context(root_dir, scan_dirs=("harness", "."))
+        ctx = build_project_context(
+            root_dir, scan_dirs=("harness", "."), rule_config=self._config
+        )
         rule = self._create_rule("layering_rule", "LayeringRule")
         return rule.check(ctx)
 
     def check_cycles(self, root_dir: Path | str) -> list[Violation]:
         """Convenience method running CycleDetectionRule on a root directory."""
-        ctx = build_project_context(root_dir, scan_dirs=("harness", "."))
+        ctx = build_project_context(
+            root_dir, scan_dirs=("harness", "."), rule_config=self._config
+        )
         rule = self._create_rule("layering_rule", "CycleDetectionRule")
         return rule.check(ctx)
 

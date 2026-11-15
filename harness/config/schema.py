@@ -184,10 +184,6 @@ def _validate_rules_config(rules: RuleConfig) -> None:
             f"allowed_layers must be a tuple or list, got {type(rules.allowed_layers).__name__}",
             key="rules.allowed_layers",
         )
-    if not rules.allowed_layers:
-        raise ConfigurationError(
-            "allowed_layers cannot be empty", key="rules.allowed_layers"
-        )
     for layer in rules.allowed_layers:
         if not isinstance(layer, str) or not layer.strip():
             raise ConfigurationError(

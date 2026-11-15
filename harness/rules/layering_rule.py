@@ -2,8 +2,10 @@
 
 import ast
 from collections import defaultdict
+from collections.abc import Mapping, Sequence
 
 from harness.ast.standard_parser import StandardAstParser
+from harness.config.schema import RuleConfig
 from harness.foundation.types import Severity, Violation
 from harness.rules.engine import ArchitectureRule, ModuleContext, ProjectContext
 
@@ -17,6 +19,7 @@ DEFAULT_LAYER_MAP: dict[str, int] = {
     "harness.cases": 5,
     "harness.cli": 6,
 }
+_DEFAULT_ALLOWED_LAYERS: tuple[str, ...] = RuleConfig().allowed_layers
 
 
 def _get_layer(module_name: str, layer_map: dict[str, int]) -> int | None:
@@ -75,21 +78,75 @@ def _extract_imported_targets(
     return targets
 
 
+def _resolve_target_layer(
+    base: str,
+    names: Sequence[str],
+    layer_map: dict[str, int],
+) -> tuple[str, int | None]:
+    """Resolve imported target module and highest matching architectural layer."""
+    best_target = base
+    best_layer: int | None = None
+    for alias in names:
+        sub = f"{base}.{alias}" if base else alias
+        layer = _get_layer(sub, layer_map)
+        if layer is not None and (best_layer is None or layer > best_layer):
+            best_target = sub
+            best_layer = layer
+    if best_layer is not None:
+        return best_target, best_layer
+    if base:
+        return base, _get_layer(base, layer_map)
+    return base, None
+
+
 class LayeringRule(ArchitectureRule):
     """Enforces strict monodirectional imports between architectural layers."""
 
-    def __init__(self, layer_map: dict[str, int] | None = None) -> None:
-        self._layer_map = layer_map or DEFAULT_LAYER_MAP
+    def __init__(self, layer_map: Mapping[str, int] | None = None) -> None:
+        self._custom_layer_map: dict[str, int] | None = (
+            dict(layer_map) if layer_map is not None else None
+        )
+        self._layer_map: dict[str, int] = (
+            dict(layer_map) if layer_map is not None else dict(DEFAULT_LAYER_MAP)
+        )
 
     @property
     def rule_name(self) -> str:
         return "layering"
 
+    def _resolve_layer_map(self, context: ProjectContext) -> dict[str, int]:
+        """Resolve effective layer mapping from explicit override or ProjectContext config."""
+        if self._custom_layer_map is not None:
+            return self._custom_layer_map
+
+        allowed = tuple(context.config.allowed_layers)
+        if not allowed:
+            return {}
+        if allowed == _DEFAULT_ALLOWED_LAYERS:
+            return dict(DEFAULT_LAYER_MAP)
+
+        top_roots = {name.split(".", 1)[0] for name in context.modules if name}
+        layer_map: dict[str, int] = {}
+        for idx, raw_name in enumerate(allowed):
+            clean = raw_name.strip().strip("/")
+            if not clean:
+                continue
+            layer_map[clean] = idx
+            if "." not in clean and clean not in top_roots:
+                for pkg in top_roots:
+                    layer_map.setdefault(f"{pkg}.{clean}", idx)
+        return layer_map
+
     def check(self, context: ProjectContext) -> list[Violation]:
+        active_map = self._resolve_layer_map(context)
+        if not active_map:
+            return []
+
+        enforce_peer_isolation = active_map == DEFAULT_LAYER_MAP
         violations: list[Violation] = []
 
         for mod_name, mod_ctx in context.modules.items():
-            src_layer = _get_layer(mod_name, self._layer_map)
+            src_layer = _get_layer(mod_name, active_map)
             if src_layer is None:
                 continue
 
@@ -107,10 +164,12 @@ class LayeringRule(ArchitectureRule):
                 else:
                     base = imp.module or ""
 
-                if base == "__future__" or not base:
+                if base == "__future__" or (not base and not imp.names):
                     continue
 
-                dst_layer = _get_layer(base, self._layer_map)
+                target_mod, dst_layer = _resolve_target_layer(
+                    base, imp.names, active_map
+                )
                 if dst_layer is None:
                     continue
 
@@ -123,7 +182,7 @@ class LayeringRule(ArchitectureRule):
                             lineno=imp.lineno,
                             message=(
                                 f"Reverse layer import: {mod_name} (L{src_layer}) cannot import "
-                                f"{base} (L{dst_layer}). Architecture must be unidirectional."
+                                f"{target_mod} (L{dst_layer}). Architecture must be unidirectional."
                             ),
                             severity=Severity.ERROR,
                         )
@@ -131,10 +190,11 @@ class LayeringRule(ArchitectureRule):
 
                 # Peer package isolation within Layer 1: ast must not import config
                 if (
-                    src_layer == 1
+                    enforce_peer_isolation
+                    and src_layer == 1
                     and dst_layer == 1
                     and mod_name.startswith("harness.ast")
-                    and base.startswith("harness.config")
+                    and target_mod.startswith("harness.config")
                 ):
                     violations.append(
                         Violation(
@@ -142,7 +202,7 @@ class LayeringRule(ArchitectureRule):
                             path=mod_ctx.rel_path,
                             lineno=imp.lineno,
                             message=(
-                                f"Layer 1 peer isolation violation: {mod_name} cannot import {base}. "
+                                f"Layer 1 peer isolation violation: {mod_name} cannot import {target_mod}. "
                                 "AST parser must remain pure with zero configuration dependency."
                             ),
                             severity=Severity.ERROR,
