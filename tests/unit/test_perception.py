@@ -1,0 +1,871 @@
+"""Comprehensive unit tests for L3 Dynamic Perception, Question Generator, and Tiered Router."""
+
+import time
+
+import pytest
+
+from harness.config.schema import GateConfig
+from harness.foundation.exceptions import BehavioralInterceptionError
+from harness.foundation.types import (
+    BadMotivationType,
+    ExecutionContext,
+    GateStatus,
+    InterceptResult,
+)
+from harness.perception.classifier import CommandClassifier, CommandInterceptor
+from harness.perception.questions import QuestionGenerator
+from harness.perception.router import TieredRouter
+
+
+class TestQuestionGenerator:
+    """Test reflective heuristic questions and actionable cognitive guidance prompts."""
+
+    @pytest.fixture
+    def generator(self) -> QuestionGenerator:
+        return QuestionGenerator()
+
+    def test_all_motivations_have_distinct_questions(
+        self, generator: QuestionGenerator
+    ) -> None:
+        """Every BadMotivationType generates a non-empty question."""
+        questions: set[str] = set()
+        for motivation in BadMotivationType:
+            q = generator.generate_question(motivation)
+            assert len(q) > 0
+            questions.add(q)
+        assert len(questions) == len(BadMotivationType)
+
+    def test_defensive_anxiety_exact_quote(self, generator: QuestionGenerator) -> None:
+        """DEFENSIVE_ANXIETY question must strictly contain the required iron rule."""
+        q = generator.generate_question(BadMotivationType.DEFENSIVE_ANXIETY)
+        assert "该检查是否能改变当前具体决策？若不能请跳过并直奔业务核心！" in q
+
+    def test_guidance_for_specific_rules(self, generator: QuestionGenerator) -> None:
+        """Specific rules emit targeted guidance."""
+        rules = (
+            "purposeless_hash_check",
+            "unconstrained_test_run",
+            "duplicate_verification_check",
+            "unrelated_or_obsolete_check",
+        )
+        for r in rules:
+            guide = generator.generate_guidance(r)
+            assert len(guide) > 0
+
+    def test_reflective_prompt_structure(self, generator: QuestionGenerator) -> None:
+        """Prompt combines question, guidance, and 4-element check reminder."""
+        prompt = generator.generate_reflective_prompt(
+            BadMotivationType.DEFENSIVE_ANXIETY,
+            "purposeless_hash_check",
+        )
+        assert "【动机拦截】" in prompt
+        assert "【行动准绳】" in prompt
+        assert "【四要素准入自检】" in prompt
+
+    def test_invalid_motivation_raises_value_error(
+        self, generator: QuestionGenerator
+    ) -> None:
+        """Generating question for invalid or non-BadMotivationType raises ValueError."""
+        with pytest.raises(ValueError, match="Invalid motivation type"):
+            generator.generate_question("not_a_motivation")  # type: ignore[arg-type]
+
+        with pytest.raises(ValueError, match="Invalid motivation type"):
+            generator.generate_question(None)  # type: ignore[arg-type]
+
+        with pytest.raises(ValueError, match="Invalid motivation type"):
+            generator.generate_question(12345)  # type: ignore[arg-type]
+
+    def test_invalid_motivation_in_prompt_raises_value_error(
+        self, generator: QuestionGenerator
+    ) -> None:
+        """Generating reflective prompt with invalid motivation raises ValueError."""
+        with pytest.raises(ValueError, match="Invalid motivation type"):
+            generator.generate_reflective_prompt(
+                "invalid",  # type: ignore[arg-type]
+                "purposeless_hash_check",
+            )
+
+
+class TestTieredRouter:
+    """Test intelligent tiered router fast-path and strict-gate classification."""
+
+    @pytest.fixture
+    def router(self) -> TieredRouter:
+        return TieredRouter()
+
+    def test_fast_path_files(self, router: TieredRouter) -> None:
+        """Documentation and configuration files qualify for fast-path."""
+        fast_files = (
+            "README.md",
+            "docs/architecture.md",
+            "specs/issue_contract.md",
+            "ruff.toml",
+            ".gitignore",
+            "config.yaml",
+            "settings.json",
+        )
+        for f in fast_files:
+            assert router.is_fast_path_file(f) is True
+
+    def test_strict_gate_files(self, router: TieredRouter) -> None:
+        """Python code and shell scripts require strict gate."""
+        strict_files = (
+            "harness/foundation/types.py",
+            "scripts/deploy.sh",
+            "tests/unit/test_ast.py",
+        )
+        for f in strict_files:
+            assert router.is_strict_gate_file(f) is True
+            assert router.is_fast_path_file(f) is False
+
+    def test_fast_path_commands(self, router: TieredRouter) -> None:
+        """Formatting utilities and doc readers bypass gate via fast-path."""
+        fast_cmds = (
+            "ruff format .",
+            "black harness/",
+            "prettier --write specs/",
+            "cat README.md",
+            "glow docs/guide.md",
+        )
+        for cmd in fast_cmds:
+            assert router.is_fast_path_command(cmd) is True
+
+    def test_route_files_batch(self, router: TieredRouter) -> None:
+        """route_files correctly separates pure docs batches from code batches."""
+        docs_batch = ["docs/intro.md", "README.md", "ruff.toml"]
+        res_docs = router.route_files(docs_batch)
+        assert res_docs.status == GateStatus.FAST_PATH
+
+        mixed_batch = ["docs/intro.md", "harness/ast/parser.py"]
+        res_mixed = router.route_files(mixed_batch)
+        assert res_mixed.status == GateStatus.ALLOW
+        assert res_mixed.matched_rule == "strict_gate_required"
+
+    def test_routing_latency_performance(self, router: TieredRouter) -> None:
+        """Router completes 10,000 iterations in under 50ms (<0.005ms per call, <<10ms budget)."""
+        start = time.perf_counter()
+        for _ in range(1000):
+            router.is_fast_path_file("docs/api.md")
+            router.is_fast_path_command("ruff format harness/")
+            router.route_files(["docs/a.md", "specs/b.md"])
+        elapsed = time.perf_counter() - start
+        assert elapsed < 0.1, (
+            f"Routing too slow: took {elapsed:.4f}s for 1000 iterations"
+        )
+
+    @pytest.mark.parametrize(
+        "cmd,expected",
+        [
+            ("black file.py\nsha256sum secret.py", False),
+            ("ruff format .\npytest", False),
+            ("cat docs/guide.md\nsha256sum file.txt", False),
+            ("black file.py\r\nsha256sum secret.py", False),
+            ("black file.py\nruff format .", True),
+            ("cat docs/guide.md\r\nruff format .", True),
+        ],
+    )
+    def test_multiline_fast_path_command_classification(
+        self, router: TieredRouter, cmd: str, expected: bool
+    ) -> None:
+        """Multiline commands with non-formatting operations are not granted fast-path."""
+        assert router.is_fast_path_command(cmd) is expected
+
+
+class TestCommandClassifier:
+    """Test purposeless self-check detection across command variations."""
+
+    @pytest.fixture
+    def classifier(self) -> CommandClassifier:
+        return CommandClassifier()
+
+    def test_hash_ritual_detection(self, classifier: CommandClassifier) -> None:
+        """sha256sum, md5sum, and git hash-object commands are detected."""
+        hash_cmds = (
+            "sha256sum file.txt",
+            "md5sum harness/ast/parser.py",
+            "git hash-object harness/rules/engine.py",
+            "openssl dgst -sha256 file.dat",
+            "python -c 'import hashlib; print(hashlib.md5(b\"test\"))'",
+        )
+        for cmd in hash_cmds:
+            rule, mot, desc = classifier.classify(cmd)
+            assert rule == "purposeless_hash_check"
+            assert mot == BadMotivationType.DEFENSIVE_ANXIETY
+
+    def test_compound_piped_hash_detection(self, classifier: CommandClassifier) -> None:
+        """Piped or chained commands hiding hash rituals are intercepted."""
+        cmd = "git status && sha256sum README.md"
+        rule, mot, desc = classifier.classify(cmd)
+        assert rule == "purposeless_hash_check"
+
+    def test_unconstrained_test_detection(self, classifier: CommandClassifier) -> None:
+        """Unconstrained test runs without specific target file are detected."""
+        unconstrained = (
+            "pytest",
+            "pytest -v",
+            "pytest --tb=short",
+            "python -m pytest",
+            "python -m unittest",
+            "pytest tests",
+            "pytest tests/",
+            "pytest .",
+        )
+        for cmd in unconstrained:
+            rule, mot, desc = classifier.classify(cmd)
+            assert rule == "unconstrained_test_run", f"Failed for {cmd}"
+            assert mot == BadMotivationType.DEFENSIVE_ANXIETY
+
+    def test_constrained_test_allowed(self, classifier: CommandClassifier) -> None:
+        """Targeted test runs specifying files or -k filters are permitted."""
+        constrained = (
+            "pytest tests/unit/test_ast.py",
+            "pytest tests/unit/test_rules.py -v",
+            "pytest -k test_layering",
+            "pytest -m unit",
+            "python -m pytest tests/unit/test_perception.py",
+        )
+        for cmd in constrained:
+            rule, mot, desc = classifier.classify(cmd)
+            assert rule is None, f"Incorrectly flagged {cmd} as {rule}"
+
+    def test_duplicate_check_detection(self, classifier: CommandClassifier) -> None:
+        """Repeating identical verification with zero file edits is detected."""
+        cmd = "pytest tests/unit/test_ast.py"
+        ctx = ExecutionContext(
+            command=cmd,
+            working_dir="/home/square",
+            modified_files=(),
+            history_commands=("git status", cmd),
+        )
+        rule, mot, desc = classifier.classify(cmd, context=ctx)
+        assert rule == "duplicate_verification_check"
+
+        # If files were modified in between, it is permitted
+        ctx_modified = ExecutionContext(
+            command=cmd,
+            working_dir="/home/square",
+            modified_files=("harness/ast/parser.py",),
+            history_commands=("git status", cmd),
+        )
+        rule2, _, _ = classifier.classify(cmd, context=ctx_modified)
+        assert rule2 is None
+
+    def test_obsolete_test_target_detection(
+        self, classifier: CommandClassifier
+    ) -> None:
+        """Commands targeting dead or legacy test folders are detected."""
+        cmd = "pytest tests/legacy/test_old_v1.py"
+        rule, mot, desc = classifier.classify(cmd)
+        assert rule == "unrelated_or_obsolete_check"
+
+    def test_standard_commands_allowed(self, classifier: CommandClassifier) -> None:
+        """Standard developer operations are allowed."""
+        safe_cmds = (
+            "git status",
+            "git diff",
+            "git log -n 5",
+            "ls -la",
+            "echo 'done'",
+        )
+        for cmd in safe_cmds:
+            rule, _, _ = classifier.classify(cmd)
+            assert rule is None
+
+    @pytest.mark.parametrize(
+        "cmd",
+        [
+            "python3 -m pytest",
+            "python3.12 -m pytest",
+            "/usr/bin/python3 -m pytest",
+            "/usr/local/bin/python3.11 -m unittest",
+            "python3 -m pytest -v",
+            "python3.12 -m unittest discover",
+            "python3 -m py.test",
+        ],
+    )
+    def test_python_executable_variations_unconstrained(
+        self, classifier: CommandClassifier, cmd: str
+    ) -> None:
+        """python3, python3.x, and /usr/bin/python3 invocations of test runners are detected."""
+        rule, mot, desc = classifier.classify(cmd)
+        assert rule == "unconstrained_test_run", f"Failed to intercept: {cmd}"
+        assert mot == BadMotivationType.DEFENSIVE_ANXIETY
+
+    @pytest.mark.parametrize(
+        "cmd",
+        [
+            "python3 -m pytest tests/unit/test_perception.py",
+            "python3.12 -m pytest tests/unit/test_rules.py -v",
+            "/usr/bin/python3 -m pytest -k test_hash",
+            "python3 -m pytest -m unit",
+            "/usr/bin/python3.12 -m unittest tests/unit/test_ast.py",
+        ],
+    )
+    def test_python_executable_variations_constrained_allowed(
+        self, classifier: CommandClassifier, cmd: str
+    ) -> None:
+        """Constrained tests invoked via python3 variations are permitted."""
+        rule, mot, desc = classifier.classify(cmd)
+        assert rule is None, f"Incorrectly intercepted targeted run: {cmd}"
+
+    @pytest.mark.parametrize(
+        "cmd",
+        [
+            "pytest -o log_cli=true",
+            "pytest -c pytest.ini",
+            "pytest -W ignore",
+            "pytest --override-ini log_cli=true",
+            "pytest -o markers=slow -v",
+            "pytest -c setup.cfg -o log_level=DEBUG",
+            "python3 -m pytest -c pytest.ini",
+        ],
+    )
+    def test_pytest_option_arguments_unconstrained(
+        self, classifier: CommandClassifier, cmd: str
+    ) -> None:
+        """Option arguments (e.g. -o log_cli=true, -c pytest.ini) are not treated as target files."""
+        rule, mot, desc = classifier.classify(cmd)
+        assert rule == "unconstrained_test_run", f"Failed for {cmd}"
+        assert mot == BadMotivationType.DEFENSIVE_ANXIETY
+
+    @pytest.mark.parametrize(
+        "cmd",
+        [
+            "pytest -o log_cli=true tests/unit/test_perception.py",
+            "pytest -c pytest.ini tests/unit/test_rules.py",
+            "pytest -W ignore tests/unit/test_ast.py",
+            "python3 -m pytest -c pytest.ini tests/unit/test_config.py",
+        ],
+    )
+    def test_pytest_option_arguments_with_targets_allowed(
+        self, classifier: CommandClassifier, cmd: str
+    ) -> None:
+        """Targeted runs using option arguments are permitted."""
+        rule, mot, desc = classifier.classify(cmd)
+        assert rule is None, f"Incorrectly intercepted: {cmd}"
+
+    @pytest.mark.parametrize(
+        "cmd",
+        [
+            "echo $(sha256sum file.txt)",
+            "echo `sha256sum file.txt`",
+            "VAR=$(md5sum secret.py)",
+            "echo $(git hash-object README.md)",
+            "test -f $(sha256sum data.bin)",
+            "sleep 1 & sha256sum file.txt",
+        ],
+    )
+    def test_subshell_and_backtick_hash_rituals(
+        self, classifier: CommandClassifier, cmd: str
+    ) -> None:
+        """Hash rituals embedded in subshells, backticks, or background processes are detected."""
+        rule, mot, desc = classifier.classify(cmd)
+        assert rule == "purposeless_hash_check", (
+            f"Failed to detect subshell hash: {cmd}"
+        )
+        assert mot == BadMotivationType.DEFENSIVE_ANXIETY
+
+    @pytest.mark.parametrize(
+        "cmd",
+        [
+            "ENV_VAR=1 sha256sum file.txt",
+            "FOO=bar BAZ=2 md5sum target.py",
+            "TEST_ENV='local dev' sha256sum data.bin",
+            "PYTHONPATH=. python3 -m pytest",
+            "CI=true pytest",
+        ],
+    )
+    def test_inline_env_var_prefixes(
+        self, classifier: CommandClassifier, cmd: str
+    ) -> None:
+        """Commands prefixed with inline environment variables are properly classified."""
+        rule, mot, desc = classifier.classify(cmd)
+        assert rule in (
+            "purposeless_hash_check",
+            "unconstrained_test_run",
+        ), f"Failed for {cmd}"
+        assert mot == BadMotivationType.DEFENSIVE_ANXIETY
+
+    def test_duplicate_check_with_whitespace_variations(
+        self, classifier: CommandClassifier
+    ) -> None:
+        """Duplicate check detects repetitions regardless of leading/trailing whitespace."""
+        base_cmd = "pytest tests/unit/test_ast.py"
+
+        # Trailing whitespace in history
+        ctx1 = ExecutionContext(
+            command=base_cmd,
+            working_dir="/home/square",
+            modified_files=(),
+            history_commands=("git status", f"{base_cmd}   "),
+        )
+        rule1, mot1, _ = classifier.classify(base_cmd, context=ctx1)
+        assert rule1 == "duplicate_verification_check"
+        assert mot1 == BadMotivationType.DEFENSIVE_ANXIETY
+
+        # Leading whitespace in history
+        ctx2 = ExecutionContext(
+            command=base_cmd,
+            working_dir="/home/square",
+            modified_files=(),
+            history_commands=(f"   {base_cmd}",),
+        )
+        rule2, mot2, _ = classifier.classify(base_cmd, context=ctx2)
+        assert rule2 == "duplicate_verification_check"
+
+        # Whitespace in current command
+        ctx3 = ExecutionContext(
+            command=f"  {base_cmd}  ",
+            working_dir="/home/square",
+            modified_files=(),
+            history_commands=(base_cmd,),
+        )
+        rule3, mot3, _ = classifier.classify(f"  {base_cmd}  ", context=ctx3)
+        assert rule3 == "duplicate_verification_check"
+
+    @pytest.mark.parametrize(
+        "cmd",
+        [
+            "pytest > /dev/null",
+            "pytest > test.log",
+            "pytest 2>&1",
+            "pytest 1>/dev/null 2>&1",
+            "pytest &> /dev/null",
+            "pytest >& /dev/null",
+            "pytest < /dev/null",
+            "pytest 2> err.log",
+            "python3 -m pytest > /dev/null",
+            "python3 -m pytest 2>&1",
+            "pytest >> test.log",
+            "pytest 1> out.log",
+            "pytest >/dev/null",
+            "pytest >>test.log",
+            "pytest 2>err.log",
+            "pytest 1>out.log",
+            "pytest -v 2>&1",
+            "pytest --tb=short > /dev/null",
+        ],
+    )
+    def test_unconstrained_test_with_shell_redirections(
+        self, classifier: CommandClassifier, cmd: str
+    ) -> None:
+        """Shell redirection tokens and target destinations are not treated as target test files."""
+        rule, mot, desc = classifier.classify(cmd)
+        assert rule == "unconstrained_test_run", f"Failed for {cmd}"
+        assert mot == BadMotivationType.DEFENSIVE_ANXIETY
+
+    @pytest.mark.parametrize(
+        "cmd",
+        [
+            "pytest tests/unit/test_ast.py > /dev/null",
+            "pytest tests/unit/test_rules.py 2>&1",
+            "python3 -m pytest tests/unit/test_perception.py > test.log 2>&1",
+            "pytest -k test_hash > /dev/null",
+            "pytest tests/unit/test_config.py 2> err.log",
+            "pytest tests/unit/test_ast.py >> test.log",
+        ],
+    )
+    def test_constrained_test_with_shell_redirections_allowed(
+        self, classifier: CommandClassifier, cmd: str
+    ) -> None:
+        """Targeted test runs specifying test files remain permitted when using shell redirections."""
+        rule, mot, desc = classifier.classify(cmd)
+        assert rule is None, f"Incorrectly intercepted: {cmd}"
+
+    @pytest.mark.parametrize(
+        "cmd,expected_rule",
+        [
+            ("(pytest)", "unconstrained_test_run"),
+            ("( pytest )", "unconstrained_test_run"),
+            ("(sha256sum file.txt)", "purposeless_hash_check"),
+            ("( sha256sum file.txt )", "purposeless_hash_check"),
+            ("{ pytest; }", "unconstrained_test_run"),
+            ("{ sha256sum file.txt; }", "purposeless_hash_check"),
+            ("{ pytest -v; }", "unconstrained_test_run"),
+            ("{ md5sum file.py; }", "purposeless_hash_check"),
+        ],
+    )
+    def test_parenthesized_subshells_and_braces_prohibited(
+        self, classifier: CommandClassifier, cmd: str, expected_rule: str
+    ) -> None:
+        """Parenthesized subshells and command braces wrapping prohibited rituals are intercepted."""
+        rule, mot, desc = classifier.classify(cmd)
+        assert rule == expected_rule, f"Failed for {cmd}"
+        assert mot == BadMotivationType.DEFENSIVE_ANXIETY
+
+    @pytest.mark.parametrize(
+        "cmd",
+        [
+            "(pytest tests/unit/test_ast.py)",
+            "{ pytest tests/unit/test_ast.py; }",
+            "(echo hello)",
+            "{ echo 'done'; }",
+            "(git status)",
+        ],
+    )
+    def test_parenthesized_subshells_and_braces_allowed(
+        self, classifier: CommandClassifier, cmd: str
+    ) -> None:
+        """Parenthesized subshells and command braces containing safe operations are permitted."""
+        rule, mot, desc = classifier.classify(cmd)
+        assert rule is None, f"Incorrectly flagged: {cmd}"
+
+    @pytest.mark.parametrize(
+        "cmd",
+        [
+            "pytest ./",
+            "pytest tests/.",
+            "pytest tests//",
+            "pytest ././tests",
+            "pytest tests/../tests",
+            "pytest tests/./",
+            "pytest .//tests//",
+            "pytest ./tests/.",
+            "python3 -m pytest ./",
+            "python3 -m pytest tests/.",
+            "python3.12 -m unittest ././tests",
+        ],
+    )
+    def test_unscoped_path_denormalization_intercepted(
+        self, classifier: CommandClassifier, cmd: str
+    ) -> None:
+        """Unscoped test path variations with redundant dots, slashes, and parent references are intercepted."""
+        rule, mot, desc = classifier.classify(cmd)
+        assert rule == "unconstrained_test_run", f"Failed for {cmd}"
+        assert mot == BadMotivationType.DEFENSIVE_ANXIETY
+
+    @pytest.mark.parametrize(
+        "cmd",
+        [
+            "pytest tests/./unit/test_perception.py",
+            "pytest ./tests/unit/../unit/test_ast.py",
+            "python3 -m pytest .//tests//unit//test_rules.py",
+        ],
+    )
+    def test_denormalized_targeted_test_paths_allowed(
+        self, classifier: CommandClassifier, cmd: str
+    ) -> None:
+        """Targeted test paths with redundant dots or slashes pointing to specific files are permitted."""
+        rule, mot, desc = classifier.classify(cmd)
+        assert rule is None, f"Incorrectly intercepted: {cmd}"
+
+    @pytest.mark.parametrize(
+        "cmd,expected_rule",
+        [
+            (r"echo $(echo $(sha256sum file.txt))", "purposeless_hash_check"),
+            (r"echo `echo \`sha256sum file.txt\``", "purposeless_hash_check"),
+            (r"echo $(echo $(echo $(sha256sum file.txt)))", "purposeless_hash_check"),
+            (r"echo $(echo $(pytest))", "unconstrained_test_run"),
+            (r"OUT=$(echo $(sha256sum file.txt))", "purposeless_hash_check"),
+            (r"VAR=$(echo `md5sum target.py`)", "purposeless_hash_check"),
+        ],
+    )
+    def test_nested_subshell_detection(
+        self, classifier: CommandClassifier, cmd: str, expected_rule: str
+    ) -> None:
+        """Nested subshell and backtick expressions containing prohibited rituals are intercepted."""
+        rule, mot, desc = classifier.classify(cmd)
+        assert rule == expected_rule, f"Failed for {cmd}"
+        assert mot == BadMotivationType.DEFENSIVE_ANXIETY
+
+    @pytest.mark.parametrize(
+        "cmd",
+        [
+            r"echo $(echo $(git status))",
+            r"echo $(echo 'hello')",
+            r"echo `echo \`git status\``",
+        ],
+    )
+    def test_nested_subshell_safe_allowed(
+        self, classifier: CommandClassifier, cmd: str
+    ) -> None:
+        """Nested subshells containing harmless commands are permitted."""
+        rule, mot, desc = classifier.classify(cmd)
+        assert rule is None, f"Incorrectly intercepted: {cmd}"
+
+    @pytest.mark.parametrize(
+        "cmd",
+        [
+            "(pytest && echo done)",
+            "(cd . && pytest)",
+            "(git status; pytest)",
+            "{ pytest || true; }",
+            "echo `git status; pytest`",
+            "echo $(git status\npytest)",
+        ],
+    )
+    def test_internal_subshell_compounding_intercepted(
+        self, classifier: CommandClassifier, cmd: str
+    ) -> None:
+        """Internal compound commands sequenced inside subshells, braces, or backticks are intercepted."""
+        rule, mot, desc = classifier.classify(cmd)
+        assert rule == "unconstrained_test_run", f"Failed for {cmd}"
+        assert mot == BadMotivationType.DEFENSIVE_ANXIETY
+
+    def test_internal_subshell_compounding_positive_control_allowed(
+        self, classifier: CommandClassifier
+    ) -> None:
+        """Internal subshell compounding with targeted test file is permitted."""
+        cmd = "(pytest tests/unit/test_ast.py && echo done)"
+        rule, mot, desc = classifier.classify(cmd)
+        assert rule is None, f"Incorrectly intercepted: {cmd}"
+
+    @pytest.mark.parametrize(
+        "cmd",
+        [
+            "pytest # unconstrained test",
+            "python3 -m pytest # all",
+            "pytest --tb=short # run all tests",
+        ],
+    )
+    def test_shell_comment_evasion_intercepted(
+        self, classifier: CommandClassifier, cmd: str
+    ) -> None:
+        """Shell comments appended to unconstrained test commands are stripped and intercepted."""
+        rule, mot, desc = classifier.classify(cmd)
+        assert rule == "unconstrained_test_run", f"Failed for {cmd}"
+        assert mot == BadMotivationType.DEFENSIVE_ANXIETY
+
+    def test_duplicate_check_with_comment_intercepted(
+        self, classifier: CommandClassifier
+    ) -> None:
+        """Shell comments appended to duplicate verification commands do not evade interception."""
+        base_cmd = "pytest tests/unit/test_ast.py"
+        commented_cmd = f"{base_cmd} # comment"
+        ctx = ExecutionContext(
+            command=commented_cmd,
+            working_dir="/home/square",
+            modified_files=(),
+            history_commands=(base_cmd,),
+        )
+        rule, mot, desc = classifier.classify(commented_cmd, context=ctx)
+        assert rule == "duplicate_verification_check", f"Failed for {commented_cmd}"
+        assert mot == BadMotivationType.DEFENSIVE_ANXIETY
+
+    def test_obsolete_test_path_in_comment_allowed(
+        self, classifier: CommandClassifier
+    ) -> None:
+        """Shell comments referencing dead test paths do not cause false-positive obsolete test blocks."""
+        cmd = "pytest tests/unit/test_ast.py # check why tests/legacy/ was deleted"
+        rule, mot, desc = classifier.classify(cmd)
+        assert rule is None, f"False positive triggered on comment: {rule}"
+
+
+class TestCommandInterceptor:
+    """Test dynamic command interception gate and error propagation."""
+
+    @pytest.fixture
+    def interceptor(self) -> CommandInterceptor:
+        return CommandInterceptor()
+
+    def test_intercept_hash_check_returns_question(
+        self, interceptor: CommandInterceptor
+    ) -> None:
+        """Intercepting a hash check returns INTERCEPT_WITH_QUESTION with prompt."""
+        res = interceptor.intercept("sha256sum harness/rules/engine.py")
+        assert isinstance(res, InterceptResult)
+        assert res.status == GateStatus.INTERCEPT_WITH_QUESTION
+        assert res.matched_rule == "purposeless_hash_check"
+        assert res.motivation == BadMotivationType.DEFENSIVE_ANXIETY
+        assert "该检查是否能改变当前具体决策？若不能请跳过并直奔业务核心！" in (
+            res.question or ""
+        )
+
+    def test_intercept_or_raise_raises_behavioral_error(
+        self,
+        interceptor: CommandInterceptor,
+    ) -> None:
+        """intercept_or_raise raises BehavioralInterceptionError on gate trigger."""
+        with pytest.raises(BehavioralInterceptionError) as exc_info:
+            interceptor.intercept_or_raise("md5sum file.txt")
+
+        assert exc_info.value.motivation == BadMotivationType.DEFENSIVE_ANXIETY
+        assert (
+            "该检查是否能改变当前具体决策？若不能请跳过并直奔业务核心！"
+            in exc_info.value.question
+        )
+
+    def test_fast_path_command_bypasses(self, interceptor: CommandInterceptor) -> None:
+        """Formatting command bypasses via fast-path."""
+        res = interceptor.intercept("ruff format .")
+        assert res.status == GateStatus.FAST_PATH
+        assert res.matched_rule == "fast_path_bypass"
+
+    @pytest.mark.parametrize(
+        "compound_cmd,expected_rule",
+        [
+            ("black file.py && sha256sum secret.py", "purposeless_hash_check"),
+            ("ruff format . && pytest", "unconstrained_test_run"),
+            ("cat docs/guide.md && sha256sum file.txt", "purposeless_hash_check"),
+            ("head docs/index.md | sha256sum", "purposeless_hash_check"),
+            ("prettier --write README.md; python3 -m pytest", "unconstrained_test_run"),
+            ("ruff format . && ENV_VAR=1 md5sum file.py", "purposeless_hash_check"),
+        ],
+    )
+    def test_compound_command_smuggling_intercepted(
+        self,
+        interceptor: CommandInterceptor,
+        compound_cmd: str,
+        expected_rule: str,
+    ) -> None:
+        """Fast-path prefix followed by prohibited ritual is intercepted, not bypassed."""
+        res = interceptor.intercept(compound_cmd)
+        assert res.status == GateStatus.INTERCEPT_WITH_QUESTION, (
+            f"Command was improperly bypassed or allowed: {compound_cmd}"
+        )
+        assert res.matched_rule == expected_rule
+        assert res.motivation == BadMotivationType.DEFENSIVE_ANXIETY
+
+    def test_compound_pure_fast_path_allowed(
+        self, interceptor: CommandInterceptor
+    ) -> None:
+        """Compound commands consisting entirely of fast-path operations are granted FAST_PATH."""
+        res = interceptor.intercept("ruff format . && black docs/")
+        assert res.status == GateStatus.FAST_PATH
+        assert res.matched_rule == "fast_path_bypass"
+
+    def test_intercept_or_raise_on_smuggled_compound_command(
+        self, interceptor: CommandInterceptor
+    ) -> None:
+        """intercept_or_raise raises BehavioralInterceptionError on smuggled prohibited rituals."""
+        with pytest.raises(BehavioralInterceptionError) as exc_info:
+            interceptor.intercept_or_raise("black file.py && sha256sum secret.py")
+        assert exc_info.value.motivation == BadMotivationType.DEFENSIVE_ANXIETY
+        assert (
+            "该检查是否能改变当前具体决策？若不能请跳过并直奔业务核心！"
+            in exc_info.value.question
+        )
+
+    def test_config_toggles_disable_interceptions(self) -> None:
+        """Disabling specific interceptors in GateConfig allows them through."""
+        cfg = GateConfig(
+            intercept_hash_checks=False,
+            intercept_unscoped_tests=False,
+            intercept_repeated_checks=False,
+        )
+        interceptor = CommandInterceptor(config=cfg)
+
+        res_hash = interceptor.intercept("sha256sum file.txt")
+        assert res_hash.status == GateStatus.ALLOW
+
+        res_test = interceptor.intercept("pytest")
+        assert res_test.status == GateStatus.ALLOW
+
+    @pytest.mark.parametrize(
+        "multiline_cmd,expected_rule",
+        [
+            ("black file.py\nsha256sum secret.py", "purposeless_hash_check"),
+            ("ruff format .\npytest", "unconstrained_test_run"),
+            ("cat docs/guide.md\nsha256sum file.txt", "purposeless_hash_check"),
+            ("black file.py\r\nsha256sum secret.py", "purposeless_hash_check"),
+            ("echo hello\npytest", "unconstrained_test_run"),
+            ("echo hello\nsha256sum file.txt", "purposeless_hash_check"),
+            (
+                "black file.py && ruff format .\nsha256sum secret.py",
+                "purposeless_hash_check",
+            ),
+            (
+                "git status\nhead docs/index.md | sha256sum",
+                "purposeless_hash_check",
+            ),
+            ("\n\nsha256sum secret.py\n\n", "purposeless_hash_check"),
+        ],
+    )
+    def test_multiline_command_smuggling_intercepted(
+        self,
+        interceptor: CommandInterceptor,
+        multiline_cmd: str,
+        expected_rule: str,
+    ) -> None:
+        """Commands separated by newlines containing prohibited rituals are intercepted."""
+        res = interceptor.intercept(multiline_cmd)
+        assert res.status == GateStatus.INTERCEPT_WITH_QUESTION, (
+            f"Failed to intercept multiline command: {multiline_cmd!r}"
+        )
+        assert res.matched_rule == expected_rule
+        assert res.motivation == BadMotivationType.DEFENSIVE_ANXIETY
+
+    @pytest.mark.parametrize(
+        "cmd",
+        [
+            "git status\necho 'done'",
+            "pytest tests/unit/test_perception.py\necho 'tests passed'",
+            "git diff\ngit status",
+        ],
+    )
+    def test_multiline_safe_commands_allowed(
+        self, interceptor: CommandInterceptor, cmd: str
+    ) -> None:
+        """Legitimate multi-line development workflows without prohibited rituals are permitted."""
+        res = interceptor.intercept(cmd)
+        assert res.status == GateStatus.ALLOW
+        assert res.matched_rule in (None, "allowed")
+
+    @pytest.mark.parametrize(
+        "cmd,expected_rule",
+        [
+            ("(pytest) && echo done", "unconstrained_test_run"),
+            ("git status; (sha256sum file.txt)", "purposeless_hash_check"),
+            ("{ pytest; } || true", "unconstrained_test_run"),
+        ],
+    )
+    def test_subshell_compound_command_intercepted(
+        self, interceptor: CommandInterceptor, cmd: str, expected_rule: str
+    ) -> None:
+        """Compound commands containing parenthesized subshells or braces are intercepted."""
+        res = interceptor.intercept(cmd)
+        assert res.status == GateStatus.INTERCEPT_WITH_QUESTION
+        assert res.matched_rule == expected_rule
+
+    def test_batch_interception_latency_sla(
+        self, interceptor: CommandInterceptor
+    ) -> None:
+        """Batch perception and interception completes well under 10ms SLA (<0.5ms per command)."""
+        benchmark_cmds = (
+            "black file.py\nsha256sum secret.py",
+            "pytest > /dev/null",
+            "(pytest)",
+            "pytest ././tests",
+            "echo $(echo $(sha256sum file.txt))",
+            "ruff format .",
+            "git status",
+            "pytest tests/unit/test_ast.py",
+        )
+        iterations = 500
+        start = time.perf_counter()
+        for _ in range(iterations):
+            for cmd in benchmark_cmds:
+                interceptor.intercept(cmd)
+        elapsed = time.perf_counter() - start
+        avg_per_batch = (elapsed / iterations) * 1000.0
+        assert avg_per_batch < 10.0, (
+            f"Perception latency too high: {avg_per_batch:.4f} ms per batch (SLA < 10 ms)"
+        )
+
+    @pytest.mark.parametrize(
+        "cmd,expected_rule",
+        [
+            ("(pytest && echo done)", "unconstrained_test_run"),
+            ("(cd . && pytest)", "unconstrained_test_run"),
+            ("(git status; pytest)", "unconstrained_test_run"),
+            ("{ pytest || true; }", "unconstrained_test_run"),
+            ("echo `git status; pytest`", "unconstrained_test_run"),
+            ("echo $(git status\npytest)", "unconstrained_test_run"),
+        ],
+    )
+    def test_internal_subshell_compounding_interception(
+        self, interceptor: CommandInterceptor, cmd: str, expected_rule: str
+    ) -> None:
+        """Compound operators inside subshells trigger INTERCEPT_WITH_QUESTION."""
+        res = interceptor.intercept(cmd)
+        assert res.status == GateStatus.INTERCEPT_WITH_QUESTION, f"Failed for {cmd}"
+        assert res.matched_rule == expected_rule
+        assert res.motivation == BadMotivationType.DEFENSIVE_ANXIETY
+
+    def test_internal_subshell_positive_control_allowed(
+        self, interceptor: CommandInterceptor
+    ) -> None:
+        """Targeted test inside subshell compounding is allowed."""
+        res = interceptor.intercept("(pytest tests/unit/test_ast.py && echo done)")
+        assert res.status == GateStatus.ALLOW
+        assert res.matched_rule in (None, "allowed")

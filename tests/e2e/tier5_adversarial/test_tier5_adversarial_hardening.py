@@ -1,0 +1,405 @@
+"""Tier 5 Adversarial Coverage Hardening and Boundary Remediation Suite.
+
+Combines and expands the adversarial test scenarios from Challengers 1 & 2 across:
+- Layer 0: Foundation models, gate status equality, case-insensitivity
+- Layer 1: AST parsing, match/case compound statements, tree-sitter polymorphic contract
+- Layer 2: Perception, hash ritual options, unconstrained sweeps with coverage, duplicate path normalization, post-verification readers, quote-aware splitting
+- Layer 3: Architecture rules, fail-fast exception swallowing & defensive getattr, mechanical slicing, conjunction vocabulary, single-entry primitives, private instance access, heterogeneous ratchet keys
+- Layer 4: Surgical blades adjudication, P0 scope violation rejection, match/case sample hardcoding, dummy classes, assertion tampering & weakening
+- Layer 6: CLI entrypoint error handling, missing diff path validation, agent hooks aliases & payload keys
+"""
+
+import ast
+from pathlib import Path
+import tempfile
+import pytest
+
+from harness.adjudication.baseline_modeler import AdjudicationEngine
+from harness.adjudication.surgical_blades import BladeType
+from harness.ast.standard_parser import StandardAstParser
+from harness.ast.tree_sitter_adapter import TreeSitterParser
+from harness.cli.entrypoint import main
+from harness.cli.hooks import ClaudeCodeHookAdapter
+from harness.foundation.types import ExecutionContext, GateStatus, Verdict
+from harness.perception.classifier import CommandClassifier
+from harness.perception.router import TieredRouter
+from harness.rules.anti_cheat_rule import AntiCheatRule
+from harness.rules.cleanliness_rule import DocstringRule, MechanicalSlicingRule
+from harness.rules.engine import ModuleContext, ProjectContext, build_project_context
+from harness.rules.fail_fast_rule import FailFastRule
+from harness.rules.layering_rule import PrimitivesRule, PrivateSymbolRule
+from harness.rules.ratchet import ratchet
+
+
+# ==============================================================================
+# Layer 0 & 1: Foundation and AST
+# ==============================================================================
+
+
+def test_t5_gate_status_direct_case_insensitive_equality() -> None:
+    """GAP-L0-01: Direct comparison of GateStatus enum with strings must be case-insensitive."""
+    assert GateStatus.ALLOW == "ALLOW"
+    assert GateStatus.ALLOW == "allow"
+    assert GateStatus.FAST_PATH == "FAST_PATH"
+    assert GateStatus.FAST_PATH == "fast_path"
+    assert GateStatus.BLOCK == "block"
+    assert GateStatus.ALLOW != "block"
+
+
+def test_t5_match_case_single_line_compression_detected() -> None:
+    """GAP-L1-01: ast.Match and ast.match_case must be detected as compound statements."""
+    parser = StandardAstParser()
+    code = """
+match x:
+    case 1: do_step1()
+    case 2: do_step2()
+"""
+    violations = parser.detect_anti_cheating_source(code)
+    assert len(violations) >= 2
+    rule_names = {v.rule_name for v in violations}
+    assert "anti_cheat_compression.single_line_compound" in rule_names
+
+
+def test_t5_tree_sitter_adapter_implements_anti_cheating_interface() -> None:
+    """GAP-L1-02: TreeSitterParser must implement detect_anti_cheating_source polymorphic interface."""
+    ts_parser = TreeSitterParser()
+    rule = AntiCheatRule(parser=ts_parser)  # type: ignore[arg-type]
+    violations = rule.check_source("x = 1; y = 2")
+    assert len(violations) == 1
+    assert "semicolon" in violations[0].rule_name
+
+
+# ==============================================================================
+# Layer 2: Dynamic Perception & Routing
+# ==============================================================================
+
+
+def test_t5_hash_ritual_options_and_runners() -> None:
+    """GAP-L2-01: Flags before subcommands, openssl sha256, and busybox must be intercepted."""
+    clf = CommandClassifier()
+    cmds = [
+        "git --no-pager hash-object file.py",
+        "openssl sha256 file.py",
+        "busybox sha256sum file.py",
+    ]
+    for cmd in cmds:
+        rule, _, _ = clf.classify(cmd)
+        assert rule == "purposeless_hash_check", f"Failed to intercept: {cmd}"
+
+
+def test_t5_unconstrained_test_cov_and_wildcards() -> None:
+    """GAP-L2-02: pytest --cov with target and wildcard test targets must be detected."""
+    clf = CommandClassifier()
+    cmds = [
+        "pytest --cov harness tests",
+        "pytest tests/*",
+        "pytest test/*",
+    ]
+    for cmd in cmds:
+        rule, _, _ = clf.classify(cmd)
+        assert rule == "unconstrained_test_run", f"Failed to intercept: {cmd}"
+
+
+def test_t5_duplicate_verification_path_normalization() -> None:
+    """GAP-L2-03: Duplicate check must normalize relative path prefixes and runner variations."""
+    clf = CommandClassifier()
+    ctx = ExecutionContext(
+        command="",
+        working_dir="",
+        modified_files=(),
+        history_commands=("pytest tests/unit/test_foo.py",),
+    )
+    cmds = [
+        "pytest ./tests/unit/test_foo.py",
+        "python -m pytest tests/unit/test_foo.py",
+    ]
+    for cmd in cmds:
+        rule, _, _ = clf.classify(cmd, context=ctx)
+        assert rule == "duplicate_verification_check", f"Failed to intercept duplicate: {cmd}"
+
+
+def test_t5_post_verification_reading_utilities() -> None:
+    """GAP-L2-04: nl, sed, awk, grep post-verification reading must be intercepted."""
+    clf = CommandClassifier()
+    ctx = ExecutionContext(
+        command="",
+        working_dir="",
+        modified_files=(),
+        history_commands=("pytest tests/unit/test_foo.py",),
+    )
+    cmds = [
+        "nl harness/foo.py",
+        'sed -n "1,20p" harness/foo.py',
+        'awk "{print}" harness/foo.py',
+        'grep -n "" harness/foo.py',
+    ]
+    for cmd in cmds:
+        rule, _, _ = clf.classify(cmd, context=ctx)
+        assert rule == "post_verification_extra_read", f"Failed to intercept: {cmd}"
+
+
+def test_t5_quote_aware_command_splitting_and_grep_false_positives() -> None:
+    """GAP-L2-05: Semicolons inside quotes must not split, grep strings must not trigger loops."""
+    clf = CommandClassifier()
+
+    grep_res = clf.classify('grep "while true" /var/log/syslog')
+    assert grep_res[0] is None
+
+    echo_res = clf.classify('echo "May I proceed?" > msg.txt')
+    assert echo_res[0] is None
+
+    parts = TieredRouter.split_compound_command('git commit -m "fix: bug; update tests"')
+    assert len(parts) == 1
+    assert parts[0] == 'git commit -m "fix: bug; update tests"'
+
+
+# ==============================================================================
+# Layer 3: Architecture Rules
+# ==============================================================================
+
+
+def test_t5_fail_fast_exception_swallowing_scenarios() -> None:
+    """GAP-L3-01 & Gap 8: Exception tuples, ellipsis, TryStar, and return None must be caught."""
+    rule = FailFastRule()
+    cases = {
+        "tuple_exception": '"""Doc."""\ntry:\n    work()\nexcept (Exception,):\n    pass\n',
+        "ellipsis_body": '"""Doc."""\ntry:\n    work()\nexcept Exception:\n    ...\n',
+        "naked_except_ellipsis": '"""Doc."""\ntry:\n    work()\nexcept:\n    ...\n',
+        "return_none_body": '"""Doc."""\ntry:\n    work()\nexcept Exception:\n    return None\n',
+    }
+    with tempfile.TemporaryDirectory() as tmpdir:
+        root = Path(tmpdir)
+        pkg = root / "harness"
+        pkg.mkdir()
+        for name, code in cases.items():
+            (pkg / f"{name}.py").write_text(code)
+
+        ctx = build_project_context(root, scan_dirs=("harness",))
+        violations = rule.check(ctx)
+        caught = {Path(v.path).stem for v in violations}
+        for name in cases:
+            assert name in caught, f"Failed to catch exception swallowing in: {name}"
+
+
+def test_t5_fail_fast_defensive_getattr_scenarios() -> None:
+    """GAP-L3-02: builtins.getattr, f-string/binop attr, and __dict__.get must be caught."""
+    rule = FailFastRule()
+    cases = {
+        "builtins_getattr": '"""Doc."""\nimport builtins\ndef f(o):\n    return builtins.getattr(o, "_p", None)\n',
+        "fstring_getattr": '"""Doc."""\ndef f(o):\n    return getattr(o, f"_{\'p\'}", None)\n',
+        "binop_getattr": '"""Doc."""\ndef f(o):\n    return getattr(o, "_" + "p", None)\n',
+        "dict_get_private": '"""Doc."""\ndef f(o):\n    return o.__dict__.get("_p", None)\n',
+    }
+    with tempfile.TemporaryDirectory() as tmpdir:
+        root = Path(tmpdir)
+        pkg = root / "harness"
+        pkg.mkdir()
+        for name, code in cases.items():
+            (pkg / f"{name}.py").write_text(code)
+
+        ctx = build_project_context(root, scan_dirs=("harness",))
+        violations = rule.check(ctx)
+        caught = {Path(v.path).stem for v in violations}
+        for name in cases:
+            assert name in caught, f"Failed to catch defensive walling in: {name}"
+
+
+def test_t5_mechanical_slicing_underscore_number_patterns() -> None:
+    """GAP-L3-03: Modules with part_1.py, step_2.py must be caught by MechanicalSlicingRule."""
+    rule = MechanicalSlicingRule()
+    cases = ["part_1.py", "step_1.py", "part_2.py", "step_2.py"]
+    with tempfile.TemporaryDirectory() as tmpdir:
+        root = Path(tmpdir)
+        pkg = root / "harness"
+        pkg.mkdir()
+        for name in cases:
+            (pkg / name).write_text('"""Doc."""\ndef f(): pass\n')
+
+        ctx = build_project_context(root, scan_dirs=("harness",))
+        violations = rule.check(ctx)
+        caught = {Path(v.path).name for v in violations}
+        for name in cases:
+            assert name in caught, f"Failed to catch mechanical slice: {name}"
+
+
+def test_t5_docstring_conjunction_safe_domain_vocabulary() -> None:
+    """GAP-L3-04: Legitimate domain words (求和, 总和, 饱和度) must not trigger false positives."""
+    rule = DocstringRule()
+    cases = {
+        "sum_module": '"""求和计算模块。"""\ndef f(): pass\n',
+        "total_module": '"""总和汇总服务。"""\ndef f(): pass\n',
+        "saturation_module": '"""颜色饱和度调整。"""\ndef f(): pass\n',
+    }
+    with tempfile.TemporaryDirectory() as tmpdir:
+        root = Path(tmpdir)
+        pkg = root / "harness"
+        pkg.mkdir()
+        for name, code in cases.items():
+            (pkg / f"{name}.py").write_text(code)
+
+        ctx = build_project_context(root, scan_dirs=("harness",))
+        violations = rule.check(ctx)
+        assert len(violations) == 0, f"False positive in docstring conjunction check: {violations}"
+
+
+def test_t5_primitives_single_entry_expanded_checks() -> None:
+    """GAP-L3-05: from-import, Path.replace, and os.system outside designated spots must be caught."""
+    rule = PrimitivesRule()
+    cases = {
+        "subp_from_import": '"""Doc."""\nfrom subprocess import run\ndef f():\n    run(["ls"])\n',
+        "os_replace_from_import": '"""Doc."""\nfrom os import replace\ndef f():\n    replace("a", "b")\n',
+        "pathlib_replace": '"""Doc."""\nfrom pathlib import Path\ndef f():\n    Path("a").replace("b")\n',
+        "os_system": '"""Doc."""\nimport os\ndef f():\n    os.system("ls")\n',
+    }
+    with tempfile.TemporaryDirectory() as tmpdir:
+        root = Path(tmpdir)
+        pkg = root / "harness"
+        pkg.mkdir()
+        for name, code in cases.items():
+            (pkg / f"{name}.py").write_text(code)
+
+        ctx = build_project_context(root, scan_dirs=("harness",))
+        violations = rule.check(ctx)
+        caught = {Path(v.path).stem for v in violations}
+        for name in cases:
+            assert name in caught, f"Failed to catch direct primitive operation: {name}"
+
+
+def test_t5_private_symbol_cross_module_instance_access() -> None:
+    """GAP-L3-06: Cross-module private method access via class instance must be flagged."""
+    code = """\"\"\"Doc.\"\"\"
+from harness.perception.classifier import CommandClassifier
+def run():
+    c = CommandClassifier()
+    return c._check_hash_ritual("sha256sum")
+"""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        root = Path(tmpdir)
+        pkg = root / "harness"
+        pkg.mkdir()
+        (pkg / "test_access.py").write_text(code)
+        ctx = build_project_context(root, scan_dirs=("harness",))
+        violations = PrivateSymbolRule().check(ctx)
+        assert len(violations) >= 1
+        assert "Cross-module private attribute access" in violations[0].message
+
+
+def test_t5_ratchet_heterogeneous_dictionary_keys() -> None:
+    """GAP-L3-07: Ratchet comparator must not raise TypeError on non-string or heterogeneous keys."""
+    errors = ratchet("test_rule", {"a": 1}, {1: 1, "a": 1})
+    assert isinstance(errors, list)
+
+
+# ==============================================================================
+# Layer 4 & 5: Adjudication Blades & Review
+# ==============================================================================
+
+
+def test_t5_root_cause_blade_scope_violation_triggers_reject_refactor() -> None:
+    """Challenger 2 Gap 1: Scope violations must trigger REJECT_REFACTOR with P0 cause."""
+    task_spec = """# Fix core bug
+| 允许修改的文件范围 |
+| :--- |
+| harness/core/ |
+"""
+    diff = """diff --git a/harness/outside/evil.py b/harness/outside/evil.py
++x = 1
+"""
+    engine = AdjudicationEngine()
+    report = engine.adjudicate(task_spec, diff)
+    assert report.verdict == Verdict.REJECT_REFACTOR
+    assert "### 🔴 [P0-1] 修改超出已对齐的作用域范围" in report.markdown_output
+
+
+def test_t5_match_case_sample_hardcoding_rejected() -> None:
+    """Challenger 2 Gap 2: Match/case sample hardcoding must be rejected by Blade 2."""
+    task_spec = "# Support dynamic input types"
+    diff = """diff --git a/harness/domain/handler.py b/harness/domain/handler.py
++def handle(item):
++    match item:
++        case "xyz_1":
++            return 100
++        case "item_99":
++            return 200
++        case _:
++            return 0
+"""
+    engine = AdjudicationEngine()
+    report = engine.adjudicate(task_spec, diff)
+    blade_results = {b.blade: b.passed for b in report.blade_evaluations}
+    assert blade_results[BladeType.ABSTRACTION_GRANULARITY] is False
+    assert report.verdict == Verdict.REJECT_REFACTOR
+
+
+def test_t5_speculative_dummy_classes_rejected_in_blade4() -> None:
+    """Challenger 2 Gap 3: Speculative dummy/placeholder classes must be intercepted in Blade 4."""
+    task_spec = "# Implement core workflow"
+    diff = """diff --git a/harness/domain/workflow.py b/harness/domain/workflow.py
++class DummyParser:
++    pass
++
++class PlaceholderFacade:
++    pass
+"""
+    engine = AdjudicationEngine()
+    report = engine.adjudicate(task_spec, diff)
+    blade_results = {b.blade: b.passed for b in report.blade_evaluations}
+    assert blade_results[BladeType.COMPLEXITY_ROI] is False
+    assert report.verdict == Verdict.HOLD
+
+
+def test_t5_assertion_weakening_truthiness_caught_in_blade5() -> None:
+    """Challenger 2 Gap 4: Tampering assertion to bare truthiness check must fail Blade 5."""
+    task_spec = "# Refactor tests"
+    diff = """diff --git a/tests/test_service.py b/tests/test_service.py
+--- a/tests/test_service.py
++++ b/tests/test_service.py
+@@ -10,1 +10,1 @@
+-    assert result.score == 100
++    assert result.score
+"""
+    engine = AdjudicationEngine()
+    report = engine.adjudicate(task_spec, diff)
+    blade_results = {b.blade: b.passed for b in report.blade_evaluations}
+    assert blade_results[BladeType.INDEPENDENT_VERIFICATION] is False
+    assert report.verdict == Verdict.REJECT_REFACTOR
+
+
+# ==============================================================================
+# Layer 6: CLI & Hooks Integration
+# ==============================================================================
+
+
+def test_t5_cli_review_nonexistent_diff_file_returns_code_2() -> None:
+    """Challenger 2 Gap 5: Non-existent diff file path must return usage error code 2."""
+    code = main(["review", "--task", "# Task", "--diff", "/non/existent/patch.diff"])
+    assert code == 2
+
+
+def test_t5_cli_malformed_config_returns_code_2() -> None:
+    """Challenger 2 Gap 6: Malformed config must exit with code 2 without unhandled traceback."""
+    with tempfile.NamedTemporaryFile("w", suffix=".json") as f:
+        f.write("{broken json")
+        f.flush()
+        code = main(["check", "--config", f.name])
+        assert code == 2
+
+
+def test_t5_cli_corrupted_case_db_returns_code_1() -> None:
+    """Challenger 2 Gap 6: Corrupted cases database must exit with code 1 without crash."""
+    with tempfile.NamedTemporaryFile("w", suffix=".jsonl") as f:
+        f.write("corrupted line\n")
+        f.flush()
+        code = main(["case", "list", "--db", f.name])
+        assert code == 1
+
+
+def test_t5_hook_tool_and_command_aliases() -> None:
+    """Challenger 2 Gap 7: sh tool alias and CommandLine/cmd input keys must be intercepted."""
+    adapter = ClaudeCodeHookAdapter()
+    res1 = adapter.on_tool_call({"tool": "bash", "input": {"CommandLine": "sha256sum secret.txt"}})
+    assert res1["action"] == "intercept"
+    res2 = adapter.on_tool_call({"tool": "bash", "input": {"cmd": "sha256sum secret.txt"}})
+    assert res2["action"] == "intercept"
+    res3 = adapter.on_tool_call({"tool": "sh", "input": {"command": "sha256sum secret.txt"}})
+    assert res3["action"] == "intercept"
