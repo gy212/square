@@ -37,6 +37,8 @@ from harness.foundation.types import (
     Verdict,
 )
 
+_REPO_ROOT = Path(__file__).resolve().parents[3]
+
 
 # ===========================================================================
 # Feature 15: CLI & Agent Hooks Boundaries (F15, 5 Tests)
@@ -469,7 +471,7 @@ def test_t2_f18_bva_concurrent_case_adds(
 
 def test_t2_f19_bva_framework_root_init_clean() -> None:
     """F19.BVA.1: Framework root harness/__init__.py contains zero executable logic or functions."""
-    init_path = Path("/home/square/harness/__init__.py")
+    init_path = _REPO_ROOT / "harness" / "__init__.py"
     assert init_path.is_file()
     tree = ast.parse(init_path.read_text(encoding="utf-8"))
 
@@ -492,7 +494,7 @@ def test_t2_f19_bva_circular_import_detection_on_framework(
     """F19.BVA.2: Tarjan SCC circular dependency check on harness/ reports exactly 0 cycle violations."""
     engine_cls = harness_api.rules_engine_cls
     engine = engine_cls()
-    violations = engine.check_cycles(Path("/home/square/harness"))
+    violations = engine.check_cycles(_REPO_ROOT / "harness")
     assert len(violations) == 0
 
 
@@ -533,7 +535,7 @@ def test_t2_f19_bva_framework_no_tk_dependency() -> None:
         "wx",
         "kivy",
     }
-    harness_dir = Path("/home/square/harness")
+    harness_dir = _REPO_ROOT / "harness"
     for py_file in harness_dir.rglob("*.py"):
         tree = ast.parse(py_file.read_text(encoding="utf-8"))
         for node in ast.walk(tree):
@@ -654,7 +656,7 @@ def test_t2_f20_bva_full_lifecycle_time_budget(
     # Step 1: Interception check
     ctx = ExecutionContext(
         command="sha256sum code.py",
-        working_dir="/home/square",
+        working_dir=str(_REPO_ROOT),
         modified_files=(),
         history_commands=(),
     )

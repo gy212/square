@@ -11,11 +11,15 @@ This module implements category-partition feature coverage tests for:
 
 from __future__ import annotations
 
-import re
 import time
 from pathlib import Path
 from typing import Any, Dict
 
+from harness.adjudication.baseline_modeler import AdjudicationEngine, BaselineModeler
+from harness.adjudication.contract_parser import (
+    extract_comparison_rows,
+    validate_issue_title,
+)
 from harness.foundation.exceptions import (
     ConfigurationError,
     HarnessError,
@@ -27,6 +31,8 @@ from harness.foundation.types import (
     GateStatus,
     Verdict,
 )
+
+_REPO_ROOT = Path(__file__).resolve().parents[3]
 
 
 # ===========================================================================
@@ -43,7 +49,7 @@ def test_t1_f1_core_rigor_rejects_hash_obsession(
     interceptor = interceptor_cls()
     ctx = ExecutionContext(
         command="sha256sum harness/foundation/types.py",
-        working_dir="/home/square",
+        working_dir=str(_REPO_ROOT),
         modified_files=(),
         history_commands=("git status",),
     )
@@ -63,7 +69,7 @@ def test_t1_f1_core_rigor_approves_focused_execution(
     interceptor = interceptor_cls()
     ctx = ExecutionContext(
         command="pytest tests/unit/test_config.py -k test_empty_yaml",
-        working_dir="/home/square",
+        working_dir=str(_REPO_ROOT),
         modified_files=("harness/config/loader.py",),
         history_commands=(),
     )
@@ -74,7 +80,7 @@ def test_t1_f1_core_rigor_approves_focused_execution(
 
 def test_t1_f1_core_rigor_cognitive_spec_mapping() -> None:
     """F1.3: Cognitive scaffolding spec maps DEFENSIVE_ANXIETY to positive/negative criteria."""
-    spec_path = Path("/home/square/specs/cognitive_scaffolding.md")
+    spec_path = _REPO_ROOT / "specs" / "cognitive_scaffolding.md"
     assert spec_path.is_file(), "specs/cognitive_scaffolding.md must exist"
     content = spec_path.read_text(encoding="utf-8")
 
@@ -97,12 +103,40 @@ def test_t1_f1_core_rigor_pr_evidence_priority(
 ) -> None:
     """F1.4: PR contract enforces direct scenario evidence over sheer test quantity."""
     pr_text = sample_spec_snippets["pr_contract_valid"]
-    assert "## 2. 变更前后行为对照" in pr_text
-    assert "**触发场景**：空 YAML" in pr_text
-    assert "**同级场景**：空 JSON" in pr_text
+    rows = extract_comparison_rows(pr_text)
+    assert len(rows) == 3
+    assert any("触发场景" in r[0] and "空 YAML" in r[0] for r in rows)
+    assert any("同级场景" in r[0] and "空 JSON" in r[0] for r in rows)
 
-    pr_spec = Path("/home/square/specs/pr_contract.md").read_text(encoding="utf-8")
-    assert "测试数字注水" in pr_spec or "严禁堆砌测试计数与免责套话" in pr_spec
+    baseline = BaselineModeler().model_baseline(pr_text)
+    assert baseline.contract_defects == ()
+    assert "空 YAML" in baseline.sibling_scenarios
+    assert "空 JSON" in baseline.sibling_scenarios
+
+    valid_diff = (
+        "diff --git a/harness/config/loader.py b/harness/config/loader.py\n"
+        "--- a/harness/config/loader.py\n"
+        "+++ b/harness/config/loader.py\n"
+        "@@ -40,2 +40,4 @@\n"
+        "-    if content == '': raise ValueError()\n"
+        "+    if not content or not content.strip():\n"
+        "+        return HarnessConfig()\n"
+        "diff --git a/tests/unit/test_config_empty.py b/tests/unit/test_config_empty.py\n"
+        "--- a/tests/unit/test_config_empty.py\n"
+        "+++ b/tests/unit/test_config_empty.py\n"
+        "@@ -1,2 +1,5 @@\n"
+        "+def test_empty_yaml_and_json():\n"
+        "+    assert load_config_from_str('', 'yaml') == HarnessConfig()\n"
+    )
+    ok_report = AdjudicationEngine().adjudicate(pr_text, valid_diff)
+    assert ok_report.verdict == Verdict.MERGE
+
+    empty_sibling_pr = pr_text.replace(
+        "- **同级场景覆盖**：空 YAML、空 JSON、纯空白字符文件",
+        "- **同级场景覆盖**：   ",
+    )
+    bad_report = AdjudicationEngine().adjudicate(empty_sibling_pr, valid_diff)
+    assert bad_report.verdict in (Verdict.HOLD, Verdict.REJECT_REFACTOR)
 
 
 def test_t1_f1_core_rigor_no_performance_overhead(
@@ -166,7 +200,7 @@ def test_t1_f2_adjudication_rejects_case_patch(
 
 def test_t1_f2_concept_attribution_questions() -> None:
     """F2.3: Cognitive scaffolding codifies Concept Attribution Three Questions."""
-    content = Path("/home/square/specs/cognitive_scaffolding.md").read_text(
+    content = (_REPO_ROOT / "specs" / "cognitive_scaffolding.md").read_text(
         encoding="utf-8"
     )
     assert "第一问（本质概念层级）" in content
@@ -178,12 +212,11 @@ def test_t1_f2_concept_attribution_questions() -> None:
 
 def test_t1_f2_issue_contract_enforces_abstract_title() -> None:
     """F2.4: Issue contract rejects sample-anchored title and accepts domain-abstract title."""
-    pattern = r"^(bug|feat|refactor|perf)\([a-zA-Z0-9_\-/]+\):\s+.+$"
     bad_sample_title = "3_后手直拳报告里前手肘角判法不对，而且重复报10条次数不符"
     good_abstract_title = "bug(rules): 直拳肘角判定标准未统一"
 
-    assert not (re.match(pattern, bad_sample_title) and len(bad_sample_title) <= 35)
-    assert re.match(pattern, good_abstract_title) and len(good_abstract_title) <= 35
+    assert validate_issue_title(bad_sample_title) is False
+    assert validate_issue_title(good_abstract_title) is True
 
 
 def test_t1_f2_pr_contract_requires_sibling_scenarios(
@@ -224,18 +257,28 @@ def test_t1_f3_detects_legacy_dual_track_branch(
 def test_t1_f3_pr_contract_integrity_red_line(
     sample_spec_snippets: Dict[str, str],
 ) -> None:
-    """F3.2: PR contract strictly enforces the integrity red line row."""
+    """F3.2: PR contract strictly enforces the integrity red line item."""
     valid_pr = sample_spec_snippets["pr_contract_valid"]
-    assert "未覆盖项与保留分支" in valid_pr
+    modeler = BaselineModeler()
+    assert modeler.model_baseline(valid_pr).contract_defects == ()
 
-    pr_spec = Path("/home/square/specs/pr_contract.md").read_text(encoding="utf-8")
-    assert "未覆盖项与保留分支" in pr_spec
-    assert "严禁隐藏已知未覆盖场景" in pr_spec
+    honest_none_pr = valid_pr.replace(
+        "- **未覆盖项与保留分支**：远程 URL 配置拉取维持独立下载器职责，不在本地加载器覆盖",
+        "- **未覆盖项与保留分支**：无",
+    )
+    assert modeler.model_baseline(honest_none_pr).contract_defects == ()
+
+    evasive_pr = valid_pr.replace(
+        "- **未覆盖项与保留分支**：远程 URL 配置拉取维持独立下载器职责，不在本地加载器覆盖",
+        "- **未覆盖项与保留分支**：部分场景待后续补充",
+    )
+    evasive_baseline = modeler.model_baseline(evasive_pr)
+    assert any("未覆盖项与保留分支" in d for d in evasive_baseline.contract_defects)
 
 
 def test_t1_f3_ssot_enforcement() -> None:
     """F3.3: Cognitive scaffolding codifies Single Source of Truth (SSOT) iron rule."""
-    content = Path("/home/square/specs/cognitive_scaffolding.md").read_text(
+    content = (_REPO_ROOT / "specs" / "cognitive_scaffolding.md").read_text(
         encoding="utf-8"
     )
     assert "单一事实来源" in content
@@ -299,7 +342,7 @@ def test_t1_f4_detects_one_round_blocked_deadlock(
     interceptor = interceptor_cls()
     ctx = ExecutionContext(
         command="pytest tests/unit/test_fsm.py",
-        working_dir="/home/square",
+        working_dir=str(_REPO_ROOT),
         modified_files=(),
         history_commands=("pytest tests/unit/test_fsm.py",),
     )
@@ -316,7 +359,7 @@ def test_t1_f4_stop_loss_circuit_breaker_prompt(
     interceptor = interceptor_cls()
     ctx = ExecutionContext(
         command="python brute_force_solver.py",
-        working_dir="/home/square",
+        working_dir=str(_REPO_ROOT),
         modified_files=(),
         history_commands=("python brute_force_solver.py",),
     )
@@ -358,7 +401,7 @@ def test_t1_f4_adjudication_flags_overcomplicated_fsm(
 
 def test_t1_f4_cognitive_spec_physical_commonsense() -> None:
     """F4.4: Scaffolding mandates physical commonsense intuition and Occam's razor."""
-    content = Path("/home/square/specs/cognitive_scaffolding.md").read_text(
+    content = (_REPO_ROOT / "specs" / "cognitive_scaffolding.md").read_text(
         encoding="utf-8"
     )
     assert "第一性原理" in content
@@ -369,10 +412,10 @@ def test_t1_f4_cognitive_spec_physical_commonsense() -> None:
 
 def test_t1_f4_minimal_counterexample_reporting() -> None:
     """F4.5: Stop-loss reporting format requires minimal runnable counterexample scripts."""
-    issue_spec = Path("/home/square/specs/issue_contract.md").read_text(
+    issue_spec = (_REPO_ROOT / "specs" / "issue_contract.md").read_text(
         encoding="utf-8"
     )
-    review_spec = Path("/home/square/specs/review_contract.md").read_text(
+    review_spec = (_REPO_ROOT / "specs" / "review_contract.md").read_text(
         encoding="utf-8"
     )
     assert "最小可运行复现" in issue_spec or "最小复现" in issue_spec
@@ -386,7 +429,7 @@ def test_t1_f4_minimal_counterexample_reporting() -> None:
 
 def test_t1_f5_four_element_admission_validation() -> None:
     """F5.1: Cognitive scaffolding enforces 4 elements of inspection admission."""
-    content = Path("/home/square/specs/cognitive_scaffolding.md").read_text(
+    content = (_REPO_ROOT / "specs" / "cognitive_scaffolding.md").read_text(
         encoding="utf-8"
     )
     assert "待回答问题" in content
@@ -404,7 +447,7 @@ def test_t1_f5_intercepts_unprompted_final_sweep(
     interceptor = interceptor_cls()
     ctx = ExecutionContext(
         command="pytest",
-        working_dir="/home/square",
+        working_dir=str(_REPO_ROOT),
         modified_files=("harness/config/loader.py",),
         history_commands=("pytest tests/unit/test_config.py",),
     )
@@ -424,7 +467,7 @@ def test_t1_f5_allows_minimal_target_test(
     interceptor = interceptor_cls()
     ctx = ExecutionContext(
         command="pytest tests/unit/test_config.py -k test_default_harness_and_rules",
-        working_dir="/home/square",
+        working_dir=str(_REPO_ROOT),
         modified_files=("harness/config/loader.py",),
         history_commands=(),
     )
@@ -440,7 +483,7 @@ def test_t1_f5_default_trust_existing_state(
     interceptor = interceptor_cls()
     ctx = ExecutionContext(
         command="git status",
-        working_dir="/home/square",
+        working_dir=str(_REPO_ROOT),
         modified_files=(),
         history_commands=("git status",),
     )
@@ -451,7 +494,7 @@ def test_t1_f5_default_trust_existing_state(
 
 def test_t1_f5_distinguishes_real_block_vs_theoretical() -> None:
     """F5.5: Scaffolding explicitly separates real blockers from theoretical possibilities."""
-    content = Path("/home/square/specs/cognitive_scaffolding.md").read_text(
+    content = (_REPO_ROOT / "specs" / "cognitive_scaffolding.md").read_text(
         encoding="utf-8"
     )
     assert "区分真实阻塞与理论可能" in content

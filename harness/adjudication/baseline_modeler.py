@@ -55,13 +55,15 @@ class BaselineModeler:
         first = lines[0].lstrip("#").strip()
         if first == "摘要":
             for candidate in lines[1:]:
+                if candidate.startswith("#"):
+                    break
                 if (
                     not candidate.startswith("-")
                     and not candidate.startswith("*")
-                    and not candidate.startswith("#")
                     and not candidate.startswith("|")
                 ):
                     return candidate
+            return "未命名任务"
         return first or "未命名任务"
 
     @staticmethod
@@ -75,32 +77,27 @@ class BaselineModeler:
             return "general_domain"
         return first_part
 
-    def model_baseline(
-        self,
-        task_spec: str,
-        context: ReviewContext | None = None,
-    ) -> CounterfactualBaseline:
-        """Construct counterfactual design baseline unanchored from submission diff."""
-        if not task_spec or not task_spec.strip():
-            raise AdjudicationError("Task specification must be a non-empty string")
-
-        cleaned_spec = strip_html_comments(task_spec).strip()
-        task_goal = self._extract_task_goal(cleaned_spec)
-        problem_type = self._extract_problem_type(cleaned_spec)
-
-        defects: list[str] = []
-        allowed_scopes: list[str] = []
-        sibling_scenarios: list[str] = []
-
+    @staticmethod
+    def _resolve_scope_layer(
+        cleaned_spec: str,
+    ) -> tuple[str, list[str]]:
+        """Resolve expected layer description with aligned module scopes."""
         has_scope, scope_items = extract_contract_items(cleaned_spec, "目标公共层")
         if has_scope and scope_items:
-            expected_layer = ", ".join(scope_items)
-            allowed_scopes.extend(extract_scope_paths(scope_items))
-        else:
-            _, root_mod_items = extract_contract_items(cleaned_spec, "归属模块")
-            expected_layer = (
-                ", ".join(root_mod_items) if root_mod_items else "foundation/domain"
-            )
+            return ", ".join(scope_items), extract_scope_paths(scope_items)
+
+        _, root_mod_items = extract_contract_items(cleaned_spec, "归属模块")
+        if root_mod_items:
+            return ", ".join(root_mod_items), extract_scope_paths(root_mod_items)
+        return "foundation/domain", []
+
+    @staticmethod
+    def _collect_siblings_and_defects(
+        cleaned_spec: str,
+    ) -> tuple[list[str], list[str]]:
+        """Extract sibling scenarios alongside contract integrity defects."""
+        defects: list[str] = []
+        sibling_scenarios: list[str] = []
 
         has_siblings, sibling_items = extract_contract_items(
             cleaned_spec, "同级影响范围"
@@ -111,20 +108,23 @@ class BaselineModeler:
             else:
                 sibling_scenarios.extend(sibling_items)
         else:
-            _, pr_sibling_items = extract_contract_items(
+            has_pr_siblings, raw_pr_siblings = extract_contract_field(
                 cleaned_spec, "同级场景覆盖"
             )
-            sibling_scenarios.extend(pr_sibling_items)
+            if has_pr_siblings:
+                _, pr_sibling_items = extract_contract_items(
+                    cleaned_spec, "同级场景覆盖"
+                )
+                if not pr_sibling_items and not is_none_declaration(raw_pr_siblings):
+                    defects.append("同级场景覆盖为空")
+                else:
+                    sibling_scenarios.extend(pr_sibling_items)
 
         comparison_rows = extract_comparison_rows(cleaned_spec)
         if not sibling_scenarios and comparison_rows:
             for scenario_col, _, _ in comparison_rows:
                 if "同级场景" in scenario_col:
                     sibling_scenarios.append(scenario_col.replace("*", "").strip())
-
-        _, expected_removals = extract_contract_items(cleaned_spec, "待移除旧路径")
-        if not expected_removals:
-            _, expected_removals = extract_contract_items(cleaned_spec, "已移除旧路径")
 
         has_retained_diff, raw_retained = extract_contract_field(
             cleaned_spec, "未覆盖项与保留分支"
@@ -153,6 +153,27 @@ class BaselineModeler:
                     defects.append("熔断停手汇报未提供最小复现反例代码")
             else:
                 defects.append("熔断停手汇报未提供最小复现反例代码")
+
+        return sibling_scenarios, defects
+
+    def model_baseline(
+        self,
+        task_spec: str,
+        context: ReviewContext | None = None,
+    ) -> CounterfactualBaseline:
+        """Construct counterfactual design baseline unanchored from submission diff."""
+        if not task_spec or not task_spec.strip():
+            raise AdjudicationError("Task specification must be a non-empty string")
+
+        cleaned_spec = strip_html_comments(task_spec).strip()
+        task_goal = self._extract_task_goal(cleaned_spec)
+        problem_type = self._extract_problem_type(cleaned_spec)
+        expected_layer, allowed_scopes = self._resolve_scope_layer(cleaned_spec)
+        sibling_scenarios, defects = self._collect_siblings_and_defects(cleaned_spec)
+
+        _, expected_removals = extract_contract_items(cleaned_spec, "待移除旧路径")
+        if not expected_removals:
+            _, expected_removals = extract_contract_items(cleaned_spec, "已移除旧路径")
 
         forbidden: list[str] = [
             "严禁下游呈现层或消费端打补丁掩盖缺陷",

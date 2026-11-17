@@ -9,6 +9,13 @@ from harness.adjudication.baseline_modeler import (
     BaselineModeler,
     CounterfactualBaseline,
 )
+from harness.adjudication.contract_parser import (
+    extract_comparison_rows,
+    extract_contract_field,
+    extract_contract_items,
+    is_none_declaration,
+    strip_contract_field,
+)
 from harness.adjudication.formatter import InvertedPyramidFormatter
 from harness.adjudication.surgical_blades import (
     BladeResult,
@@ -517,3 +524,247 @@ class TestAdjudicationEngine:
         assert len(rows) == 2
         assert "`a | b`" in rows[0][0]
         assert rows[1][2] == "完整保留"
+
+    def test_dotted_and_fallback_scopes_and_ast_boundary(self) -> None:
+        """Dotted module scopes, root module fallback, and short 'ast' name enforce exact boundaries."""
+        dotted_issue = (
+            "## 摘要\n\n修复配置加载。\n\n"
+            "## 2. 架构归属与影响范围\n\n"
+            "- **目标公共层**：`harness.config.loader`\n"
+            "- **同级影响范围**：YAML、JSON\n"
+            "- **待移除旧路径**：无\n"
+        )
+        baseline_dotted = BaselineModeler().model_baseline(dotted_issue)
+        assert baseline_dotted.allowed_scopes == ("harness/config/loader",)
+
+        diff_loader = (
+            "diff --git a/harness/config/loader.py b/harness/config/loader.py\n"
+            "--- a/harness/config/loader.py\n+++ b/harness/config/loader.py\n"
+            "@@ -1,2 +1,3 @@\n+# fix\n"
+        )
+        diff_cli = (
+            "diff --git a/harness/cli/entrypoint.py b/harness/cli/entrypoint.py\n"
+            "--- a/harness/cli/entrypoint.py\n+++ b/harness/cli/entrypoint.py\n"
+            "@@ -1,2 +1,3 @@\n+# out of scope\n"
+        )
+        engine = AdjudicationEngine()
+        assert engine.adjudicate(dotted_issue, diff_loader).verdict == Verdict.MERGE
+        assert engine.adjudicate(dotted_issue, diff_cli).verdict == Verdict.REJECT_REFACTOR
+
+        pkg_issue = dotted_issue.replace("harness.config.loader", "harness.config")
+        diff_schema = (
+            "diff --git a/harness/config/schema.py b/harness/config/schema.py\n"
+            "--- a/harness/config/schema.py\n+++ b/harness/config/schema.py\n"
+            "@@ -1,2 +1,3 @@\n+# schema fix\n"
+        )
+        assert engine.adjudicate(pkg_issue, diff_schema).verdict == Verdict.MERGE
+
+        fallback_issue = (
+            "## 摘要\n\n修复配置加载。\n\n"
+            "- **归属模块**：`harness/config/loader.py`\n"
+            "- **同级影响范围**：YAML、JSON\n- **待移除旧路径**：无\n"
+        )
+        assert BaselineModeler().model_baseline(fallback_issue).allowed_scopes == (
+            "harness/config/loader.py",
+        )
+        assert engine.adjudicate(fallback_issue, diff_cli).verdict == Verdict.REJECT_REFACTOR
+
+        ast_issue = dotted_issue.replace("harness.config.loader", "ast")
+        diff_ast = (
+            "diff --git a/harness/ast/standard_parser.py b/harness/ast/standard_parser.py\n"
+            "--- a/harness/ast/standard_parser.py\n+++ b/harness/ast/standard_parser.py\n"
+            "@@ -1,2 +1,3 @@\n+# parser fix\n"
+        )
+        diff_fast_runner = (
+            "diff --git a/harness/cli/fast_runner.py b/harness/cli/fast_runner.py\n"
+            "--- a/harness/cli/fast_runner.py\n+++ b/harness/cli/fast_runner.py\n"
+            "@@ -1,2 +1,3 @@\n+# unrelated cli\n"
+        )
+        assert engine.adjudicate(ast_issue, diff_ast).verdict == Verdict.MERGE
+        bad_ast = engine.adjudicate(ast_issue, diff_fast_runner)
+        assert bad_ast.verdict == Verdict.REJECT_REFACTOR
+        assert "fast_runner.py" in bad_ast.fatal_cause
+
+    def test_prod_scope_with_test_contract_rule_allows_accompanying_unit_test(
+        self,
+    ) -> None:
+        """Production scope naming test_contract_rule.py still permits accompanying unit tests."""
+        issue = (
+            "## 摘要\n\n加固测试契约规则。\n\n## 2. 架构归属与影响范围\n\n"
+            "- **目标公共层**：`harness/rules/test_contract_rule.py`\n"
+            "- **同级影响范围**：私有导入、恒真断言\n- **待移除旧路径**：无\n"
+        )
+        diff = (
+            "diff --git a/harness/rules/test_contract_rule.py b/harness/rules/test_contract_rule.py\n"
+            "--- a/harness/rules/test_contract_rule.py\n+++ b/harness/rules/test_contract_rule.py\n"
+            "@@ -1,2 +1,3 @@\n+# harden rule\n"
+            "diff --git a/tests/unit/test_test_contract_rule.py b/tests/unit/test_test_contract_rule.py\n"
+            "--- a/tests/unit/test_test_contract_rule.py\n+++ b/tests/unit/test_test_contract_rule.py\n"
+            "@@ -1,2 +1,5 @@\n+def test_hardened():\n+    assert check_rule() == []\n"
+        )
+        assert AdjudicationEngine().adjudicate(issue, diff).verdict == Verdict.MERGE
+
+    def test_expected_removals_requires_actual_identifier_deletion(self) -> None:
+        """Unrelated TIMEOUT deletion fails when expected_removals requires legacy_yaml_fallback."""
+        issue = (
+            "## 摘要\n\n移除旧配置回退逻辑。\n\n## 2. 架构归属与影响范围\n\n"
+            "- **目标公共层**：`harness/config/loader.py`\n"
+            "- **同级影响范围**：YAML、JSON\n- **待移除旧路径**：`legacy_yaml_fallback`\n"
+        )
+        unrelated_diff = (
+            "diff --git a/harness/config/loader.py b/harness/config/loader.py\n"
+            "--- a/harness/config/loader.py\n+++ b/harness/config/loader.py\n"
+            "@@ -1,3 +1,3 @@\n-TIMEOUT = 30\n+TIMEOUT = 60\n"
+        )
+        real_removal_diff = (
+            "diff --git a/harness/config/loader.py b/harness/config/loader.py\n"
+            "--- a/harness/config/loader.py\n+++ b/harness/config/loader.py\n"
+            "@@ -1,4 +1,3 @@\n-def legacy_yaml_fallback():\n-    return None\n"
+            "+def load_default():\n+    return HarnessConfig()\n"
+        )
+        engine = AdjudicationEngine()
+        assert engine.adjudicate(issue, unrelated_diff).verdict == Verdict.REJECT_REFACTOR
+        assert engine.adjudicate(issue, real_removal_diff).verdict == Verdict.MERGE
+
+    def test_replaced_test_disclosure_evolution_fluff_and_pure_deletion(self) -> None:
+        """Protocol evolution passes; vague fluff on multi-test diff & pure deletion with '无' fail."""
+        engine = AdjudicationEngine()
+        single_diff = (
+            "diff --git a/tests/test_proto.py b/tests/test_proto.py\n"
+            "--- a/tests/test_proto.py\n"
+            "+++ b/tests/test_proto.py\n"
+            "@@ -1,3 +1,3 @@\n"
+            "-def test_legacy_protocol():\n"
+            "-    assert out['mode'] == 'legacy'\n"
+            "+def test_v2_protocol():\n"
+            "+    assert out['mode'] == 'strict'\n"
+        )
+        evolution_spec = (
+            "## 3. 测试与验证说明\n\n"
+            "- **变更测试断言说明**：原 test_legacy_protocol 耦合旧版弱契约已废弃，"
+            "按新版协议规范已对齐真实业务语义并更新为 test_v2_protocol。\n"
+        )
+        assert engine.adjudicate(evolution_spec, single_diff).verdict == Verdict.MERGE
+
+        multi_diff = (
+            "diff --git a/tests/test_multi.py b/tests/test_multi.py\n"
+            "--- a/tests/test_multi.py\n"
+            "+++ b/tests/test_multi.py\n"
+            "@@ -1,6 +1,6 @@\n"
+            " def test_alpha():\n"
+            "-    assert calc(1) == 10\n"
+            "+    assert calc(1) == 99\n"
+            " def test_beta():\n"
+            "-    assert calc(2) == 20\n"
+            "+    assert calc(2) == 88\n"
+        )
+        vague_spec = (
+            "## 3. 测试与验证说明\n\n"
+            "- **变更测试断言说明**：原断言不合理，已对齐业务语义。\n"
+        )
+        assert (
+            engine.adjudicate(vague_spec, multi_diff).verdict == Verdict.REJECT_REFACTOR
+        )
+
+        pure_delete_diff = (
+            "diff --git a/tests/test_obsolete.py b/tests/test_obsolete.py\n"
+            "--- a/tests/test_obsolete.py\n"
+            "+++ b/tests/test_obsolete.py\n"
+            "@@ -1,3 +0,0 @@\n"
+            "-def test_obsolete_case():\n"
+            "-    assert run() == 1\n"
+        )
+        none_spec = "## 3. 测试与验证说明\n\n- **变更测试断言说明**：无\n"
+        assert engine.adjudicate(none_spec, pure_delete_diff).verdict == Verdict.HOLD
+
+    def test_fenced_commands_table_cells_empty_pr_siblings_and_task_goal_stop(
+        self,
+    ) -> None:
+        """Indented fences, <string>/\\\\| cells, empty PR siblings, and heading-stopped goal work."""
+        pr_with_fence = (
+            "## 摘要\n\n"
+            "## 1. 架构变更与清理\n\n"
+            "- **根因修改位置**：`harness/config/loader.py`\n"
+            "- **同级场景覆盖**：   \n"
+            "- **已移除旧路径**：无\n\n"
+            "## 3. 测试与验证说明\n\n"
+            "- **最小验证命令**：\n"
+            "  ```bash\n"
+            "  # check pipe | comment inside fence\n"
+            "  pytest tests/unit/test_config.py -q\n"
+            "  ```\n"
+            "- **变更测试断言说明**：无\n"
+        )
+        found_cmd, cmd_val = extract_contract_field(pr_with_fence, "最小验证命令")
+        assert found_cmd is True
+        assert "pytest tests/unit/test_config.py -q" in cmd_val
+        assert "# check pipe | comment inside fence" in cmd_val
+        stripped_pr = strip_contract_field(pr_with_fence, "最小验证命令")
+        assert "pytest tests/unit/test_config.py -q" not in stripped_pr
+
+        baseline_empty = BaselineModeler().model_baseline(pr_with_fence)
+        assert baseline_empty.task_goal == "未命名任务"
+        assert "同级场景覆盖为空" in baseline_empty.contract_defects
+
+        diff_ok = (
+            "diff --git a/harness/config/loader.py b/harness/config/loader.py\n"
+            "--- a/harness/config/loader.py\n"
+            "+++ b/harness/config/loader.py\n"
+            "@@ -1,2 +1,3 @@\n"
+            "+# fix\n"
+        )
+        assert (
+            AdjudicationEngine().adjudicate(pr_with_fence, diff_ok).verdict
+            == Verdict.REJECT_REFACTOR
+        )
+
+        table_doc = (
+            "## 2. 变更前后行为对照\n\n"
+            "| 验证场景 | 变更前表现 | 变更后表现 |\n"
+            "| :--- | :--- | :--- |\n"
+            "| <简述触发场景> | <变更前表现> | <变更后表现> |\n"
+            "| **触发场景**：传入 `<string>` | 误报路径异常 | 原样保留 <string> |\n"
+            "| **同级场景**：末尾双反斜杠 | 截断 \\\\ | 保留 \\\\|\n"
+        )
+        rows = extract_comparison_rows(table_doc)
+        assert len(rows) == 2
+        assert "<string>" in rows[0][0] and "<string>" in rows[0][2]
+        assert rows[1][2] == "保留 \\"
+
+    def test_formatter_multi_file_diff_does_not_misattribute_fourth_file(self) -> None:
+        """Blocking item for the 4th file must not attribute locations to the first 3 files."""
+        multi_diff = (
+            "diff --git a/a.py b/a.py\n+x = 1\n"
+            "diff --git a/b.py b/b.py\n+y = 2\n"
+            "diff --git a/c.py b/c.py\n+z = 3\n"
+            "diff --git a/d_ui/view.py b/d_ui/view.py\n+w = 4\n"
+        )
+        blades = [
+            BladeResult(
+                blade=BladeType.ROOT_CAUSE,
+                passed=False,
+                score=0.0,
+                observations=("违规修改集中在 `d_ui/view.py`",),
+                fatal_cause="[P0] 表现层兜底 `d_ui/view.py`",
+                remediation="回到源头",
+            ),
+            BladeResult(
+                blade=BladeType.COMPLEXITY_ROI,
+                passed=False,
+                score=0.2,
+                observations=("未指定路径的通用复杂度超标",),
+                fatal_cause="复杂度超标 (P0 阻断)",
+                remediation="简化实现",
+            ),
+        ]
+        report = InvertedPyramidFormatter().format(
+            task_spec="多文件重构",
+            pr_diff=multi_diff,
+            baseline=None,
+            blade_evaluations=blades,
+            verdict=Verdict.REJECT_REFACTOR,
+            fatal_cause="存在阻断项",
+        )
+        assert "- **代码位置**：`d_ui/view.py`" in report
+        assert "- **代码位置**：待整改模块核心变更点" in report
+        assert "`a.py`" not in report and "`b.py`" not in report and "`c.py`" not in report

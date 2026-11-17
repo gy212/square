@@ -18,7 +18,7 @@ from harness.rules.layering_rule import (
     PrimitivesRule,
     PrivateSymbolRule,
 )
-from harness.rules.ratchet import ratchet
+from harness.rules.ratchet import RatchetEngine, ratchet
 from harness.rules.test_contract_rule import TestContractRule
 from tests import architecture_allowlist as AL
 
@@ -35,6 +35,7 @@ def test_entry_ceiling_is_zero() -> None:
     assert AL.ENTRY_CEILING == 0, f"ENTRY_CEILING must be 0, got {AL.ENTRY_CEILING}"
     for table in AL.ALL_TABLES:
         assert len(table) == 0, f"Allowlist table must be empty, found {len(table)} entries: {table}"
+    assert RatchetEngine(AL.ENTRY_CEILING).verify_ceiling(AL.ALL_TABLES) == []
 
 
 def test_monodirectional_layering(project_context: ProjectContext) -> None:

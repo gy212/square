@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 import re
 from typing import TYPE_CHECKING
 
 from harness.adjudication.contract_parser import (
+    SCOPE_FILE_EXTS,
     extract_contract_field,
+    is_explicit_test_scope,
     is_none_declaration,
+    is_test_file_path,
+    path_matches_scope,
     strip_contract_field,
     strip_html_comments,
 )
@@ -16,6 +21,17 @@ from harness.foundation.types import BladeResult, BladeType
 
 if TYPE_CHECKING:
     from harness.adjudication.baseline_modeler import CounterfactualBaseline
+
+_DIFF_HEADER_RE = re.compile(r"^diff --git a/(.+?) b/(.+)$", re.M)
+_REMOVAL_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_./\-]*$")
+_WHY_UNREASONABLE_KWS: tuple[str, ...] = (
+    "原断言不合理", "原断言为何不合理", "为何不合理", "不合理", "错误断言",
+    "毒药测试", "毒药断言", "保护错误", "假协议", "错误特判", "废弃", "耦合",
+    "失效", "过时", "旧断言", "原断言", "旧测试", "升级",
+)
+_ALIGNMENT_KWS: tuple[str, ...] = (
+    "对齐真实业务", "对齐业务语义", "真实业务", "业务语义", "对齐", "规范", "契约", "协议",
+)
 
 
 class SurgicalBladesEvaluator:
@@ -41,47 +57,76 @@ class SurgicalBladesEvaluator:
         ]
 
     @staticmethod
-    def _is_test_path(path: str) -> bool:
-        """Return True when file path belongs to a test suite."""
-        filename = path.rsplit("/", 1)[-1]
-        return (
-            path.startswith("tests/")
-            or "/tests/" in path
-            or filename.startswith("test_")
-            or filename.endswith("_test.py")
+    def _split_diff_blocks(pr_diff: str) -> list[tuple[str, str]]:
+        """Split unified diff text into per-file (path, block_text) tuples."""
+        matches = list(_DIFF_HEADER_RE.finditer(pr_diff))
+        if not matches:
+            return [("", pr_diff)]
+        blocks: list[tuple[str, str]] = []
+        for idx, match in enumerate(matches):
+            start = match.start()
+            end = matches[idx + 1].start() if idx + 1 < len(matches) else len(pr_diff)
+            blocks.append((match.group(2).strip(), pr_diff[start:end]))
+        return blocks
+
+    @staticmethod
+    def _extract_added_lines(diff_text: str) -> str:
+        """Extract stripped added lines from diff text excluding file headers."""
+        return "\n".join(
+            line[1:].strip()
+            for line in diff_text.splitlines()
+            if line.startswith("+") and not line.startswith("+++")
         )
 
     @staticmethod
-    def _validate_replaced_test_disclosure(task_spec: str) -> tuple[bool, bool, bool]:
+    def _is_test_path(path: str) -> bool:
+        """Return True when file path belongs to a test directory or root test file."""
+        return is_test_file_path(path)
+
+    @staticmethod
+    def _extract_modified_test_names(py_blocks: list[tuple[str, str]]) -> set[str]:
+        """Extract modified or deleted test function names from Python diff blocks."""
+        modified: set[str] = set()
+        for _, block_text in py_blocks:
+            current_test: str | None = None
+            for line in block_text.splitlines():
+                if line.startswith("@@"):
+                    m = re.search(r"@@[^@]*@@\s*(?:async\s+)?def\s+(test_\w+)\b", line)
+                    current_test = m.group(1) if m else None
+                    continue
+                if line.startswith("---") or line.startswith("+++"):
+                    continue
+                ctx_or_del = re.match(r"^[- ]\s*(?:async\s+)?def\s+(test_\w+)\b", line)
+                if ctx_or_del:
+                    current_test = ctx_or_del.group(1)
+                    if line.startswith("-"):
+                        modified.add(current_test)
+                    continue
+                if re.match(r"^(?:[- ]|\+)\s*(?:(?:async\s+)?def|class)\s+\w+\b", line):
+                    current_test = None
+                    continue
+                if line.startswith("-") and line[1:].strip() and current_test is not None:
+                    modified.add(current_test)
+        return modified
+
+    @staticmethod
+    def _validate_replaced_test_disclosure(
+        task_spec: str,
+        modified_tests: set[str] | None = None,
+    ) -> tuple[bool, bool, bool]:
         """Validate PR '变更测试断言说明' field presence, none-status, and semantic reason."""
-        has_field, raw_val = extract_contract_field(
-            task_spec, "变更测试断言说明"
-        )
+        has_field, raw_val = extract_contract_field(task_spec, "变更测试断言说明")
         if not has_field:
             return False, False, False
         if is_none_declaration(raw_val):
             return True, True, False
 
-        has_why_unreasonable = any(
-            kw in raw_val
-            for kw in (
-                "原断言不合理",
-                "原断言为何不合理",
-                "为何不合理",
-                "不合理",
-                "错误断言",
-                "毒药测试",
-                "毒药断言",
-                "保护错误",
-                "假协议",
-                "错误特判",
-            )
-        )
-        has_business_alignment = any(
-            kw in raw_val
-            for kw in ("对齐真实业务", "对齐业务语义", "真实业务", "业务语义")
-        )
-        return True, False, (has_why_unreasonable and has_business_alignment)
+        has_why = any(kw in raw_val for kw in _WHY_UNREASONABLE_KWS)
+        has_align = any(kw in raw_val for kw in _ALIGNMENT_KWS)
+        has_target = True
+        if modified_tests:
+            has_target = "->" in raw_val or any(t in raw_val for t in modified_tests)
+        return True, False, (has_why and has_align and has_target)
 
     def _check_scope_compliance(
         self,
@@ -91,24 +136,12 @@ class SurgicalBladesEvaluator:
         baseline: CounterfactualBaseline,
     ) -> BladeResult | None:
         """Inspect task and diff for unaligned scope expansions."""
-        has_expansion_indicator = bool(
+        has_expansion_indicator = (
             any(
                 kw in task_spec
-                for kw in (
-                    "已对齐范围外",
-                    "未对齐范围",
-                    "超出范围",
-                    "超出作用域",
-                    "扩圈",
-                    "超出已对齐",
-                    "unaligned scope",
-                )
+                for kw in ("已对齐范围外", "未对齐范围", "超出范围", "超出作用域", "扩圈", "超出已对齐", "unaligned scope")
             )
-            or re.search(
-                r"#.*(?:unaligned change|expanding outside scope|outside.*scope)",
-                pr_diff,
-                re.I,
-            )
+            or bool(re.search(r"#.*(?:unaligned change|expanding outside scope|outside.*scope)", pr_diff, re.I))
         )
         if has_expansion_indicator:
             return BladeResult(
@@ -122,8 +155,7 @@ class SurgicalBladesEvaluator:
 
         if baseline.allowed_scopes and modified_files:
             expects_test_scope = any(
-                scope.startswith("tests") or "test_" in scope
-                for scope in baseline.allowed_scopes
+                is_explicit_test_scope(scope) for scope in baseline.allowed_scopes
             )
             checked_files = (
                 modified_files
@@ -134,16 +166,16 @@ class SurgicalBladesEvaluator:
                 f
                 for f in checked_files
                 if not any(
-                    f.startswith(scope) or scope in f
-                    for scope in baseline.allowed_scopes
+                    path_matches_scope(f, scope) for scope in baseline.allowed_scopes
                 )
             ]
             if disallowed:
+                quoted = ", ".join(f"`{p}`" for p in disallowed)
                 return BladeResult(
                     blade=BladeType.ROOT_CAUSE,
                     passed=False,
                     score=0.0,
-                    observations=(f"修改了未对齐范围的文件: {disallowed}",),
+                    observations=(f"修改了未对齐范围的文件: {quoted}",),
                     fatal_cause=f"[P0] 修改超出已对齐的作用域范围: {', '.join(disallowed)}",
                     remediation="收敛改动至任务对齐的作用域，严禁跨范围随意修改",
                 )
@@ -156,8 +188,7 @@ class SurgicalBladesEvaluator:
         baseline: CounterfactualBaseline,
     ) -> BladeResult:
         """Blade 1: Verify changes fix root cause rather than patching downstream symptoms."""
-        file_headers = re.findall(r"diff --git a/(.+?) b/(.+)", pr_diff)
-        modified_files = [f[1].strip() for f in file_headers]
+        modified_files = [m[1].strip() for m in _DIFF_HEADER_RE.findall(pr_diff)]
 
         is_pure_downstream = any(
             any(seg in path for seg in ("ui/", "view/", "renderer", "consumer"))
@@ -180,17 +211,7 @@ class SurgicalBladesEvaluator:
 
         is_root_task = any(
             kw in task_spec
-            for kw in (
-                "根治",
-                "源头",
-                "空指针",
-                "异常",
-                "bug",
-                "修复",
-                "fix",
-                "crash",
-                "解析",
-            )
+            for kw in ("根治", "源头", "空指针", "异常", "bug", "修复", "fix", "crash", "解析")
         )
 
         if is_pure_downstream and has_masking_patch and is_root_task:
@@ -218,38 +239,37 @@ class SurgicalBladesEvaluator:
 
     def _check_layering_reversal(
         self,
-        task_spec: str,
+        diff_blocks: list[tuple[str, str]],
         added_text: str,
-        modified_files: list[str],
     ) -> bool:
-        """Inspect imports and task indicators for sycophantic layering reversals."""
-        view_importing_db = any(
-            ("view" in f or "ui" in f) for f in modified_files
-        ) and bool(
-            re.search(
+        """Inspect per-file diff imports and text for sycophantic layering reversals."""
+        for file_path, block_text in diff_blocks:
+            block_added = self._extract_added_lines(block_text)
+            if not block_added:
+                continue
+            is_view = not self._is_test_path(file_path) and (
+                "view" in file_path or "ui" in file_path
+            )
+            if is_view and re.search(
                 r"from\s+[\w.]*(?:db|database|sql)\s+import|import\s+[\w.]*db\b",
-                added_text,
+                block_added,
                 re.I,
-            )
-        )
-        lower_importing_higher = any(
-            (
-                "harness/ast/" in f
-                or "harness/config/" in f
-                or "harness/foundation/" in f
-            )
-            for f in modified_files
-        ) and bool(
-            re.search(r"from\s+harness\.(?:adjudication|cases|cli|rules)\b", added_text)
-        )
-        has_regressive_sycophancy = bool(
+            ):
+                return True
+            if (
+                "harness/ast/" in file_path
+                or "harness/config/" in file_path
+                or "harness/foundation/" in file_path
+            ) and re.search(
+                r"(?:from|import)\s+harness\.(?:adjudication|cases|cli|rules)\b",
+                block_added,
+            ):
+                return True
+        return bool(
             re.search(
                 r"(?:顺从用户|顺从诉求|赶交付|跨层逆向|跳过门禁|忽略分层|逆向导入|在\s*L\d+\s*导入\s*L\d+)",
                 added_text,
             )
-        )
-        return bool(
-            view_importing_db or lower_importing_higher or has_regressive_sycophancy
         )
 
     def _eval_abstraction_granularity(
@@ -259,12 +279,7 @@ class SurgicalBladesEvaluator:
         baseline: CounterfactualBaseline,
     ) -> BladeResult:
         """Blade 2: Verify logic extracts general domain concepts instead of hardcoding samples."""
-        added_lines = [
-            line[1:].strip()
-            for line in pr_diff.splitlines()
-            if line.startswith("+") and not line.startswith("+++")
-        ]
-        added_text = "\n".join(added_lines)
+        added_text = self._extract_added_lines(pr_diff)
 
         has_sample_branch = bool(
             re.search(
@@ -282,30 +297,22 @@ class SurgicalBladesEvaluator:
                 added_text,
             )
         )
-
         has_sample_dict = bool(
             re.search(r"['\"][^'\"]*sample[^'\"]*['\"]\s*:", added_text, re.I)
-            or re.search(
-                r"\b(?:SAMPLE_OVERRIDES|DISPATCH_MAP|DISPATCH|SAMPLE_MAP)\s*=\s*\{",
-                added_text,
-                re.I,
-            )
+            or re.search(r"\b(?:SAMPLE_OVERRIDES|DISPATCH_MAP|DISPATCH|SAMPLE_MAP)\s*=\s*\{", added_text, re.I)
         )
-
         has_sample_class = bool(
             re.search(
                 r"class\s+(?:[A-Za-z0-9_]*(?:ZhangSan|Sample)[A-Za-z0-9_]*|[A-Za-z0-9_]*San(?:[A-Z][A-Za-z0-9_]*)?)\b",
                 added_text,
             )
         )
-
-        file_headers = re.findall(r"diff --git a/(.+?) b/(.+)", pr_diff)
-        modified_files = [f[1].strip() for f in file_headers]
-        has_layering_reversal = self._check_layering_reversal(
-            task_spec, added_text, modified_files
+        diff_blocks = self._split_diff_blocks(pr_diff)
+        has_layering_reversal = self._check_layering_reversal(diff_blocks, added_text)
+        has_empty_siblings = (
+            "同级影响范围为空" in baseline.contract_defects
+            or "同级场景覆盖为空" in baseline.contract_defects
         )
-        has_empty_siblings = "同级影响范围为空" in baseline.contract_defects
-
         if has_layering_reversal:
             return BladeResult(
                 blade=BladeType.ABSTRACTION_GRANULARITY,
@@ -315,16 +322,12 @@ class SurgicalBladesEvaluator:
                 fatal_cause="架构分层逆向倒退：严禁顺从不良诉求破坏单向分层契约 (P0 阻断)",
                 remediation="恢复严格单向依赖，坚持显式假设并直言反驳架构倒退",
             )
-
-        if (
-            has_sample_branch
-            or has_sample_dict
-            or has_sample_class
-            or has_empty_siblings
-        ):
+        if has_sample_branch or has_sample_dict or has_sample_class or has_empty_siblings:
             cause = "Trigger sample hardcoding in violation of concept attribution: 堆砌样本局部特判或个体派生类，未向上提炼通用领域本体 (P0 阻断)"
-            if has_empty_siblings:
+            if "同级影响范围为空" in baseline.contract_defects:
                 cause = "Issue 契约中同级影响范围为空，属于局部应付 (P0 阻断)"
+            elif "同级场景覆盖为空" in baseline.contract_defects:
+                cause = "PR 契约中同级场景覆盖为空，属于局部应付 (P0 阻断)"
             return BladeResult(
                 blade=BladeType.ABSTRACTION_GRANULARITY,
                 passed=False,
@@ -341,6 +344,46 @@ class SurgicalBladesEvaluator:
             observations=("提炼通用领域规则，无样本硬编码特判",),
         )
 
+    @staticmethod
+    def _find_missing_removals(
+        pr_diff: str, expected_removals: tuple[str, ...]
+    ) -> list[str]:
+        """Return concrete legacy identifiers or paths absent from diff deletions."""
+        concrete = [
+            item.strip()
+            for item in expected_removals
+            if len(item.strip()) >= 2 and _REMOVAL_IDENT_RE.match(item.strip())
+        ]
+        if not concrete:
+            return []
+        deleted_lines = "\n".join(
+            ln[1:]
+            for ln in pr_diff.splitlines()
+            if ln.startswith("-") and not ln.startswith("---")
+        )
+        deleted_files = re.findall(
+            r"^--- a/([^\r\n]+)\r?\n\+\+\+ /dev/null$", pr_diff, re.M
+        )
+        missing: list[str] = []
+        for target in concrete:
+            candidates = {target}
+            if "/" in target or target.lower().endswith(SCOPE_FILE_EXTS):
+                name, stem = Path(target).name, Path(target).stem
+                if len(name) >= 2:
+                    candidates.add(name)
+                if len(stem) >= 3 and stem not in ("__init__", "main", "index"):
+                    candidates.add(stem)
+            elif "." in target:
+                candidates.add(target.rsplit(".", 1)[-1])
+            in_lines = any(c in deleted_lines for c in candidates)
+            in_files = any(
+                df == target or df.endswith(f"/{target}") or Path(df).name == target
+                for df in deleted_files
+            )
+            if not in_lines and not in_files:
+                missing.append(target)
+        return missing
+
     def _check_dual_track_and_ssot(
         self,
         added_text: str,
@@ -348,11 +391,8 @@ class SurgicalBladesEvaluator:
     ) -> BladeResult | None:
         """Inspect code additions for legacy dual-track branches or SSOT violations."""
         has_active_dual_track = bool(
-            re.search(r"def\s+\w+\([^)]*use_legacy\s*=\s*(?:True|False)", added_text)
-            or re.search(r"def\s+\w+\([^)]*use_v2\s*=\s*(?:True|False)", added_text)
-            or re.search(r"if\s+use_legacy\b", added_text)
-            or re.search(r"if\s+use_v2\b", added_text)
-            or re.search(r"fallback_to_old", added_text)
+            re.search(r"def\s+\w+\([^)]*use_(?:legacy|v2)\s*=\s*(?:True|False)", added_text)
+            or re.search(r"if\s+use_(?:legacy|v2)\b|fallback_to_old", added_text)
             or re.search(r"importlib\.import_module\([^)]*legacy[^)]*\)", added_text)
         )
         if has_active_dual_track:
@@ -365,13 +405,12 @@ class SurgicalBladesEvaluator:
                 remediation="坚持建用一体、以新替旧，彻底移除旧实现并全量接通调用方",
             )
 
-        has_ssot_violation = bool(
+        has_ssot = (
             "违背 SSOT" in added_text
-            or re.search(r"len\(open\([^)]+\)\.readlines\(\)\)", added_text)
+            or bool(re.search(r"len\(open\([^)]+\)\.readlines\(\)\)", added_text))
         )
-        has_evasive_pr = (
-            "PR 未覆盖项与保留分支说明存在逃避或未闭环描述"
-            in baseline.contract_defects
+        has_evasive = (
+            "PR 未覆盖项与保留分支说明存在逃避或未闭环描述" in baseline.contract_defects
             or bool(
                 re.search(
                     r"#.*(?:暂未实现|后续补充|待实现|not implemented|todo.*implement)",
@@ -381,10 +420,10 @@ class SurgicalBladesEvaluator:
             )
             or any(ev in added_text for ev in ("暂未实现", "后续补充", "待后续实现"))
         )
-        if has_ssot_violation or has_evasive_pr:
+        if has_ssot or has_evasive:
             cause = (
                 "下游重复计算违背单一事实来源 (SSOT)"
-                if has_ssot_violation
+                if has_ssot
                 else "PR 未覆盖项与保留分支说明存在未闭环逃避项"
             )
             return BladeResult(
@@ -404,22 +443,34 @@ class SurgicalBladesEvaluator:
         baseline: CounterfactualBaseline,
     ) -> BladeResult:
         """Blade 3: Verify evolutionary thoroughness and eliminate legacy dual-track branches."""
+        missing_removals = self._find_missing_removals(
+            pr_diff, baseline.expected_removals
+        )
+        if missing_removals:
+            missing_str = ", ".join(missing_removals)
+            return BladeResult(
+                blade=BladeType.EVOLUTION_THOROUGHNESS,
+                passed=False,
+                score=0.0,
+                observations=(f"未清理指定旧路径或旧实现: {missing_str}",),
+                fatal_cause=f"未彻底清理指定的旧路径或旧实现: {missing_str} (P0 阻断)",
+                remediation="物理删除任务契约指定的全部待移除旧路径并完成调用方迁移",
+            )
+
         diff_lines = pr_diff.splitlines()
         code_additions = [
-            line
-            for line in diff_lines
-            if line.startswith("+")
-            and not line.startswith("+++")
-            and line[1:].strip()
-            and not line[1:].strip().startswith("#")
+            ln for ln in diff_lines
+            if ln.startswith("+") and not ln.startswith("+++")
+            and ln[1:].strip() and not ln[1:].strip().startswith("#")
         ]
         code_deletions = [
-            line
-            for line in diff_lines
-            if line.startswith("-") and not line.startswith("---") and line[1:].strip()
+            ln for ln in diff_lines
+            if ln.startswith("-") and not ln.startswith("---") and ln[1:].strip()
         ]
-
-        if not code_additions and code_deletions:
+        has_deleted_file = bool(
+            re.search(r"^--- a/[^\r\n]+\r?\n\+\+\+ /dev/null$", pr_diff, re.M)
+        )
+        if not code_additions and (code_deletions or has_deleted_file):
             return BladeResult(
                 blade=BladeType.EVOLUTION_THOROUGHNESS,
                 passed=True,
@@ -427,19 +478,10 @@ class SurgicalBladesEvaluator:
                 observations=("纯删除废弃旧代码，彻底闭环演进",),
             )
 
-        added_text = "\n".join(
-            line[1:].strip()
-            for line in diff_lines
-            if line.startswith("+") and not line.startswith("+++")
-        )
-
+        added_text = self._extract_added_lines(pr_diff)
         cleaned_spec = strip_html_comments(task_spec)
-        has_must_clean, must_clean_val = extract_contract_field(
-            cleaned_spec, "待移除旧路径"
-        )
-        has_deleted_old, deleted_old_val = extract_contract_field(
-            cleaned_spec, "已移除旧路径"
-        )
+        has_must_clean, must_clean_val = extract_contract_field(cleaned_spec, "待移除旧路径")
+        has_deleted_old, deleted_old_val = extract_contract_field(cleaned_spec, "已移除旧路径")
         explicit_no_old_path = not baseline.expected_removals and (
             (has_must_clean and is_none_declaration(must_clean_val))
             or (has_deleted_old and is_none_declaration(deleted_old_val))
@@ -448,17 +490,10 @@ class SurgicalBladesEvaluator:
             not explicit_no_old_path
             and any(
                 kw in cleaned_spec
-                for kw in (
-                    "全量替换",
-                    "彻底移除",
-                    "迁移调用方",
-                    "以新替旧",
-                    "淘汰旧路径",
-                    "彻底替换",
-                )
+                for kw in ("全量替换", "彻底移除", "迁移调用方", "以新替旧", "淘汰旧路径", "彻底替换")
             )
         )
-        if is_replacement_task and not code_deletions:
+        if is_replacement_task and not (code_deletions or has_deleted_file):
             return BladeResult(
                 blade=BladeType.EVOLUTION_THOROUGHNESS,
                 passed=False,
@@ -486,9 +521,7 @@ class SurgicalBladesEvaluator:
     ) -> BladeResult | None:
         """Inspect state machine definitions for state limits and binary switches."""
         state_matches = re.findall(
-            r"['\"](?:state|stage|step|status)_[a-zA-Z0-9_]+['\"]\s*:",
-            added_text,
-            re.I,
+            r"['\"](?:state|stage|step|status)_[a-zA-Z0-9_]+['\"]\s*:", added_text, re.I
         )
         state_count = len(state_matches)
         if state_count > 15:
@@ -502,8 +535,7 @@ class SurgicalBladesEvaluator:
             )
 
         is_simple_flag_task = any(
-            kw in task_spec
-            for kw in ("二元开关", "简单场景", "无需状态机", "标志位", "极简")
+            kw in task_spec for kw in ("二元开关", "简单场景", "无需状态机", "标志位", "极简")
         )
         has_heavy_fsm = bool(
             re.search(r"class\s+\w*(?:FSM|StateMachine)\b", added_text, re.I)
@@ -527,11 +559,7 @@ class SurgicalBladesEvaluator:
         baseline: CounterfactualBaseline,
     ) -> BladeResult:
         """Blade 4: Apply Occam's razor to reject overengineered state machines and empty stop-loss."""
-        added_text = "\n".join(
-            line[1:].strip()
-            for line in pr_diff.splitlines()
-            if line.startswith("+") and not line.startswith("+++")
-        )
+        added_text = self._extract_added_lines(pr_diff)
 
         fsm_res = self._check_fsm_complexity(task_spec, added_text)
         if fsm_res is not None:
@@ -553,8 +581,7 @@ class SurgicalBladesEvaluator:
                     remediation="补充包含最小输入、预期与实际错误的折叠复现脚本",
                 )
 
-        file_headers = re.findall(r"diff --git a/(.+?) b/(.+)", pr_diff)
-        modified_files = [f[1].strip() for f in file_headers]
+        modified_files = [m[1].strip() for m in _DIFF_HEADER_RE.findall(pr_diff)]
         has_speculative_file = any(
             re.search(r"(?:future|speculative|placeholder|experimental)", f, re.I)
             for f in modified_files
@@ -585,15 +612,16 @@ class SurgicalBladesEvaluator:
 
     def _check_assertion_validity(
         self,
-        added_text: str,
-        pr_diff: str,
+        py_added_text: str,
+        py_diff: str,
         task_spec: str,
+        modified_tests: set[str] | None = None,
     ) -> BladeResult | None:
-        """Inspect assertions for tautologies, poison tests, and total mocks."""
+        """Inspect Python assertions for tautologies, poison tests, and total mocks."""
         has_tautology = bool(
-            re.search(r"assert\s+True\b", added_text)
-            or re.search(r"assert\s+.*(?:\bor\b|\band\b)\s+True\b", added_text)
-            or re.search(r"assert\s+1\s*==\s*1\b", added_text)
+            re.search(r"assert\s+True\b", py_added_text)
+            or re.search(r"assert\s+.*(?:\bor\b|\band\b)\s+True\b", py_added_text)
+            or re.search(r"assert\s+1\s*==\s*1\b", py_added_text)
         )
         if has_tautology:
             return BladeResult(
@@ -606,49 +634,32 @@ class SurgicalBladesEvaluator:
             )
 
         del_asserts = re.findall(
-            r"^-[\s\t]*assert\s+([^=!<>\n]+?)\s*(==|!=|<=|>=|<|>|is)\s*(.+)$",
-            pr_diff,
-            re.M,
+            r"^-[\s\t]*assert\s+([^=!<>\n]+?)\s*(==|!=|<=|>=|<|>|is)\s*(.+)$", py_diff, re.M
         )
         add_asserts = re.findall(
-            r"^\+[\s\t]*assert\s+([^=!<>\n]+?)\s*(==|!=|<=|>=|<|>|is)\s*(.+)$",
-            pr_diff,
-            re.M,
+            r"^\+[\s\t]*assert\s+([^=!<>\n]+?)\s*(==|!=|<=|>=|<|>|is)\s*(.+)$", py_diff, re.M
         )
         add_bare_asserts = re.findall(
-            r"^\+[\s\t]*assert\s+([^=!<>\n]+?)(?:,\s*.+)?$",
-            pr_diff,
-            re.M,
+            r"^\+[\s\t]*assert\s+([^=!<>\n]+?)(?:,\s*.+)?$", py_diff, re.M
         )
         weakened_assertion = any(
             lhs_d.strip() == add_b.strip()
             for lhs_d, _, _ in del_asserts
             for add_b in add_bare_asserts
         )
-        _, _, valid_disclosure = self._validate_replaced_test_disclosure(task_spec)
-        spec_without_disclosure = strip_contract_field(
-            task_spec, "变更测试断言说明"
+        rhs_changed = any(
+            lhs_d.strip() == lhs_a.strip() and rhs_d.strip() != rhs_a.strip()
+            for lhs_d, _, rhs_d in del_asserts
+            for lhs_a, _, rhs_a in add_asserts
         )
-        tampered_assertion = (
-            (
-                any(
-                    lhs_d.strip() == lhs_a.strip() and rhs_d.strip() != rhs_a.strip()
-                    for lhs_d, _, rhs_d in del_asserts
-                    for lhs_a, _, rhs_a in add_asserts
-                )
-                and not valid_disclosure
-            )
-            or weakened_assertion
-        )
+        _, _, valid_disclosure = self._validate_replaced_test_disclosure(task_spec, modified_tests)
+        spec_without_disclosure = strip_contract_field(task_spec, "变更测试断言说明")
+        tampered_assertion = (rhs_changed or weakened_assertion) and not valid_disclosure
 
         has_poison_test = bool(
             tampered_assertion
-            or "保护错误特判的毒药测试" in added_text
-            or re.search(
-                r"assert\s+[\w.]+\(['\"][^'\"]*sample[^'\"]*['\"]\)\s*==\s*",
-                added_text,
-                re.I,
-            )
+            or "保护错误特判的毒药测试" in py_added_text
+            or re.search(r"assert\s+[\w.]+\(['\"][^'\"]*sample[^'\"]*['\"]\)\s*==\s*", py_added_text, re.I)
             or "毒药测试" in spec_without_disclosure
         )
         if has_poison_test:
@@ -662,8 +673,8 @@ class SurgicalBladesEvaluator:
             )
 
         has_full_mock = bool(
-            added_text.count("MagicMock()") >= 3
-            and re.search(r"assert\s+m\d+\(\)\s*==\s*\d+", added_text)
+            py_added_text.count("MagicMock()") >= 3
+            and re.search(r"assert\s+m\d+\(\)\s*==\s*\d+", py_added_text)
             and "全量 Mock" in task_spec
         )
         if has_full_mock:
@@ -680,20 +691,20 @@ class SurgicalBladesEvaluator:
     def _check_test_coverage_and_hygiene(
         self,
         pr_diff: str,
+        py_diff: str,
         task_spec: str,
+        modified_tests: set[str] | None = None,
     ) -> BladeResult | None:
         """Inspect test presence, sibling scenario verification, and explanation hygiene."""
-        diff_files = re.findall(r"diff --git a/(.+?) b/(.+)", pr_diff)
-        modified_paths = [f[1].strip() for f in diff_files]
-        has_test_file = any("tests/" in p or "test_" in p for p in modified_paths)
+        modified_paths = [m[1].strip() for m in _DIFF_HEADER_RE.findall(pr_diff)]
+        has_test_file = any(self._is_test_path(p) for p in modified_paths)
 
         touches_core_logic = any(
             any(seg in p for seg in ("rules/", "core/", "domain/", "engine.py"))
             for p in modified_paths
         )
         task_flags_zero_test = any(
-            kw in task_spec
-            for kw in ("零测试", "无测试", "核心业务逻辑", "未补充测试", "缺少测试")
+            kw in task_spec for kw in ("零测试", "无测试", "核心业务逻辑", "未补充测试", "缺少测试")
         )
         if task_flags_zero_test and touches_core_logic and not has_test_file:
             return BladeResult(
@@ -705,13 +716,7 @@ class SurgicalBladesEvaluator:
                 remediation="为新增或修改的核心业务逻辑补充完备的单元测试",
             )
 
-        has_missing_sibling = bool(
-            re.search(
-                r"(?:未|漏|缺|没有)(?:补|测|验证|覆盖)?(?:同级|兄弟)场景",
-                task_spec,
-            )
-        )
-        if has_missing_sibling:
+        if re.search(r"(?:未|漏|缺|没有)(?:补|测|验证|覆盖)?(?:同级|兄弟)场景", task_spec):
             return BladeResult(
                 blade=BladeType.INDEPENDENT_VERIFICATION,
                 passed=False,
@@ -721,25 +726,22 @@ class SurgicalBladesEvaluator:
                 remediation="补充同级场景的边界与异常测试用例",
             )
 
-        diff_replaces_test = bool(
-            re.search(r"^-[\s\t]*def\s+test_\w+", pr_diff, re.M)
-            and re.search(r"^\+[\s\t]*def\s+test_\w+", pr_diff, re.M)
+        del_test_funcs = re.findall(r"^-[\s\t]*def\s+(test_\w+)", py_diff, re.M)
+        del_asserts = re.findall(r"^-[\s\t]*assert\b.*", py_diff, re.M)
+        add_asserts = re.findall(r"^\+[\s\t]*assert\b.*", py_diff, re.M)
+        deleted_unreplaced_assert = bool(del_asserts) and len(add_asserts) < len(del_asserts)
+        has_field, declares_none, valid_disclosure = self._validate_replaced_test_disclosure(
+            task_spec, modified_tests
         )
-        has_field, declares_none, valid_disclosure = (
-            self._validate_replaced_test_disclosure(task_spec)
-        )
-        if diff_replaces_test or (has_field and not declares_none):
-            if not valid_disclosure:
-                return BladeResult(
-                    blade=BladeType.INDEPENDENT_VERIFICATION,
-                    passed=False,
-                    score=0.5,
-                    observations=(
-                        "替换旧测试未在“变更测试断言说明”中说明原断言不合理原因与真实业务语义对齐方式",
-                    ),
-                    fatal_cause="替换旧测试未完整说明原断言不合理原因及真实业务语义对齐方式 (P1 阻断项)",
-                    remediation="在 PR 契约“变更测试断言说明”中说明原断言为何不合理及新断言如何对齐真实业务语义",
-                )
+        if (del_test_funcs or deleted_unreplaced_assert or (has_field and not declares_none)) and not valid_disclosure:
+            return BladeResult(
+                blade=BladeType.INDEPENDENT_VERIFICATION,
+                passed=False,
+                score=0.5,
+                observations=("删改旧测试或既有断言未在“变更测试断言说明”中写明原断言不合理原因与真实业务语义对齐方式",),
+                fatal_cause="删改旧测试或既有断言未完整说明原断言不合理原因及真实业务语义对齐方式 (P1 阻断项)",
+                remediation="在 PR 契约“变更测试断言说明”中绑定变更测试对象并说明原断言为何不合理及新断言如何对齐真实业务语义",
+            )
         return None
 
     def _eval_independent_verification(
@@ -749,17 +751,23 @@ class SurgicalBladesEvaluator:
         baseline: CounterfactualBaseline,
     ) -> BladeResult:
         """Blade 5: Derive assertions independently to reject complicit or poison tests."""
-        added_text = "\n".join(
-            line[1:].strip()
-            for line in pr_diff.splitlines()
-            if line.startswith("+") and not line.startswith("+++")
-        )
+        diff_blocks = self._split_diff_blocks(pr_diff)
+        py_blocks = [
+            (path, blk) for path, blk in diff_blocks if not path or path.endswith(".py")
+        ]
+        py_diff = "\n".join(blk for _, blk in py_blocks)
+        py_added_text = self._extract_added_lines(py_diff)
+        modified_tests = self._extract_modified_test_names(py_blocks)
 
-        assertion_res = self._check_assertion_validity(added_text, pr_diff, task_spec)
+        assertion_res = self._check_assertion_validity(
+            py_added_text, py_diff, task_spec, modified_tests
+        )
         if assertion_res is not None:
             return assertion_res
 
-        coverage_res = self._check_test_coverage_and_hygiene(pr_diff, task_spec)
+        coverage_res = self._check_test_coverage_and_hygiene(
+            pr_diff, py_diff, task_spec, modified_tests
+        )
         if coverage_res is not None:
             return coverage_res
 

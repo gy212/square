@@ -29,7 +29,7 @@ class TestAntiPatternCaseModels:
             fatal_cause_analysis="Violates abstraction",
             tags=("test", "shortcut"),
         )
-        validate_case(case)
+        assert validate_case(case) is None
 
     def test_validate_case_non_instance_raises(self) -> None:
         with pytest.raises(CaseRegistryError):

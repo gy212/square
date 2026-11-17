@@ -207,7 +207,7 @@ class TestTestContractWarningRules:
         ungrounded = [v for v in violations if v.rule_name == "test_ungrounded_case"]
         assert len(ungrounded) == 2
         assert all(v.severity == Severity.WARNING for v in ungrounded)
-        assert {v.lineno for v in ungrounded} == {3, 6}
+        assert {v.lineno for v in ungrounded} == {3, 7}
 
     def test_module_line_budget_warning(self, tmp_path: Path) -> None:
         """Test module exceeding warn_test_module_lines emits test_module_budget WARNING."""
@@ -359,3 +359,231 @@ class TestTestContractEngineAndCliIntegration:
         )
         assert main(["check", str(tmp_path)]) == 0
         assert main(["check", str(tmp_path / "tests")]) == 0
+
+    def test_project_root_named_test_still_enforces_production_rules(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """A repository whose directory name is 'test' must classify harness/ as production."""
+        marked_repo = tmp_path / "marked" / "test"
+        (marked_repo / ".harness.json").parent.mkdir(parents=True, exist_ok=True)
+        (marked_repo / ".harness.json").write_text("{}", encoding="utf-8")
+        (marked_repo / "harness").mkdir()
+        (marked_repo / "harness" / "utils.py").write_text(
+            '"""Utils."""\ndef bad() -> None:\n    pass\n', encoding="utf-8"
+        )
+        ctx_marked = build_project_context(marked_repo, scan_dirs=(".",))
+        assert "harness.utils" in ctx_marked.modules
+        assert ctx_marked.test_modules == {}
+        assert main(["check", str(marked_repo)]) == 1
+        assert "junk_drawer" in capsys.readouterr().out
+
+        unmarked_repo = tmp_path / "unmarked" / "test"
+        (unmarked_repo / "harness").mkdir(parents=True)
+        (unmarked_repo / "harness" / "utils.py").write_text(
+            '"""Utils."""\ndef bad() -> None:\n    pass\n', encoding="utf-8"
+        )
+        ctx_unmarked = build_project_context(unmarked_repo, scan_dirs=(".",))
+        assert "harness.utils" in ctx_unmarked.modules
+        assert ctx_unmarked.test_modules == {}
+        assert main(["check", str(unmarked_repo)]) == 1
+        assert "junk_drawer" in capsys.readouterr().out
+
+    def test_check_nested_tests_subdir_consistent_with_tests_root(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """Scanning tests/unit classifies files as test_modules and blocks ERRORs like tests/."""
+        for label, with_marker in (("marked", True), ("unmarked", False)):
+            repo = tmp_path / label
+            (repo / "harness").mkdir(parents=True)
+            (repo / "harness" / "svc.py").write_text(
+                '"""Service."""\ndef ok() -> int:\n    return 1\n', encoding="utf-8"
+            )
+            if with_marker:
+                (repo / ".harness.json").write_text("{}", encoding="utf-8")
+            bad = repo / "tests" / "unit" / "test_bad.py"
+            bad.parent.mkdir(parents=True, exist_ok=True)
+            bad.write_text(
+                "from harness.svc import _priv\n"
+                "def test_bad() -> None:\n"
+                "    assert True\n",
+                encoding="utf-8",
+            )
+
+            ctx_sub = build_project_context(repo / "tests" / "unit", scan_dirs=(".",))
+            ctx_root = build_project_context(repo / "tests", scan_dirs=(".",))
+            assert "tests/unit/test_bad.py" in ctx_sub.test_modules
+            assert "tests/unit/test_bad.py" in ctx_root.test_modules
+            assert ctx_sub.modules == {}
+
+            assert main(["check", str(repo / "tests")]) == 1
+            out_tests = capsys.readouterr().out
+            assert "test_private_import" in out_tests
+            assert main(["check", str(repo / "tests" / "unit")]) == 1
+            out_unit = capsys.readouterr().out
+            assert "test_private_import" in out_unit
+            assert "test_vacuous_assertion" in out_unit
+
+
+class TestTestContractHardeningRegressions:
+    """Regression coverage for private imports, tautologies, skip markers, and fixed-point grounding."""
+
+    def test_private_module_imports_blocked_while_dunder_getattr_allowed(
+        self, tmp_path: Path
+    ) -> None:
+        """import pkg._priv and from pkg._internal import PublicApi fail; __name__ getattr passes."""
+        code_bad_import = (
+            "import pkg._priv\n"
+            "from pkg._internal import PublicApi\n"
+            "def test_imports() -> None:\n"
+            "    assert PublicApi() is not None\n"
+        )
+        code_dunder_getattr = (
+            "from pkg.api import PublicApi\n"
+            "def test_dunder_name() -> None:\n"
+            '    assert getattr(PublicApi, "__name__", "") == "PublicApi"\n'
+        )
+        violations = _run_rule(
+            tmp_path,
+            {
+                "tests/test_bad_imports.py": code_bad_import,
+                "tests/test_dunder_getattr.py": code_dunder_getattr,
+            },
+        )
+        priv = [v for v in violations if v.rule_name == "test_private_import"]
+        assert len(priv) == 2
+        assert all(v.path == "tests/test_bad_imports.py" for v in priv)
+        assert {v.lineno for v in priv} == {1, 2}
+
+    def test_nonempty_container_not_false_ne_tautologies_and_check_call_blocked(
+        self, tmp_path: Path
+    ) -> None:
+        """PublicApi().check() without assert and assert [1]/not False/1 != 2 are blocked."""
+        code = (
+            "from pkg.api import PublicApi\n\n"
+            "def test_no_assert_check_call() -> None:\n"
+            "    PublicApi().check()\n\n"
+            "def test_tautologies() -> None:\n"
+            "    _ = PublicApi()\n"
+            "    assert [1]\n"
+            "    assert not False\n"
+            "    assert 1 != 2\n"
+        )
+        violations = _run_rule(tmp_path, {"tests/test_hard_vacuous.py": code})
+        vac = [
+            v
+            for v in violations
+            if v.rule_name == "test_vacuous_assertion" and v.severity == Severity.ERROR
+        ]
+        assert {v.lineno for v in vac} == {3, 8, 9, 10}
+
+    def test_path_join_specs_read_warns_while_tmp_path_non_spec_passes(
+        self, tmp_path: Path
+    ) -> None:
+        """(Path('specs') / 'pr_contract.md').read_text() warns; tmp_path README does not."""
+        code_spec_join = (
+            "from pathlib import Path\n"
+            "from pkg.api import PublicApi\n"
+            "def test_div_spec() -> None:\n"
+            '    raw = (Path("specs") / "pr_contract.md").read_text(encoding="utf-8")\n'
+            "    assert PublicApi.parse(raw) is not None\n"
+        )
+        code_tmp_doc = (
+            "from pathlib import Path\n"
+            "from pkg.api import PublicApi\n"
+            "def test_tmp_readme(tmp_path: Path) -> None:\n"
+            '    p = tmp_path / "README.md"\n'
+            '    p.write_text("# hi", encoding="utf-8")\n'
+            "    assert PublicApi.parse(p.read_text(encoding='utf-8')) is not None\n"
+        )
+        violations = _run_rule(
+            tmp_path,
+            {
+                "tests/test_spec_join.py": code_spec_join,
+                "tests/test_tmp_doc.py": code_tmp_doc,
+            },
+        )
+        doc_warns = [v for v in violations if v.rule_name == "test_raw_doc_assertion"]
+        assert len(doc_warns) == 1
+        assert doc_warns[0].path == "tests/test_spec_join.py"
+        assert doc_warns[0].lineno == 4
+
+    def test_parametrize_ungrounded_and_skip_arg_not_exempted(
+        self, tmp_path: Path
+    ) -> None:
+        """Parametrized args do not count as custom fixtures and skip_value args do not skip."""
+        code = (
+            "import pytest\n\n"
+            "skip_value = 1\n\n"
+            '@pytest.mark.parametrize("x", [1])\n'
+            "def test_param_ungrounded(x: int) -> None:\n"
+            "    assert x == 1\n\n"
+            '@pytest.mark.parametrize("v", [skip_value])\n'
+            "def test_param_empty_not_exempt(v: int) -> None:\n"
+            "    pass\n"
+        )
+        violations = _run_rule(tmp_path, {"tests/test_param.py": code})
+        ungrounded = [v for v in violations if v.rule_name == "test_ungrounded_case"]
+        vacuous = [v for v in violations if v.rule_name == "test_vacuous_assertion"]
+        assert {v.lineno for v in ungrounded} == {6, 10}
+        assert [v.lineno for v in vacuous] == [10]
+
+    def test_nested_uncalled_helper_and_bare_pytest_raises_blocked(
+        self, tmp_path: Path
+    ) -> None:
+        """Nested uncalled def helper assert and bare pytest.raises reference are rejected."""
+        code = (
+            "import pytest\n"
+            "from pkg.svc import run\n\n"
+            "def test_nested_uncalled() -> None:\n"
+            "    _ = run()\n"
+            "    def helper() -> None:\n"
+            "        assert run() == 1\n\n"
+            "def test_bare_raises() -> None:\n"
+            "    _ = pytest.raises\n"
+            "    _ = run()\n"
+        )
+        violations = _run_rule(tmp_path, {"tests/test_nested_bare.py": code})
+        vac = [v for v in violations if v.rule_name == "test_vacuous_assertion"]
+        assert {v.lineno for v in vac} == {4, 9}
+
+    def test_class_and_module_skip_markers_and_four_hop_grounding_pass(
+        self, tmp_path: Path
+    ) -> None:
+        """Class-level/module-level skip exempts empty tests; 4-hop helper chain grounds."""
+        code_cls_skip = (
+            "import pytest\n"
+            "from pkg.svc import run\n\n"
+            '@pytest.mark.skip(reason="pending")\n'
+            "class TestSkipped:\n"
+            "    def test_empty(self) -> None:\n"
+            "        _ = run()\n"
+        )
+        code_mod_skip = (
+            "import pytest\n"
+            "from pkg.svc import run\n\n"
+            'pytestmark = pytest.mark.skip(reason="module disabled")\n\n'
+            "def test_empty() -> None:\n"
+            "    _ = run()\n"
+        )
+        code_four_hops = (
+            "from pkg.svc import run\n\n"
+            "def d() -> int:\n"
+            "    return run()\n\n"
+            "def c() -> int:\n"
+            "    return d()\n\n"
+            "def b() -> int:\n"
+            "    return c()\n\n"
+            "def a() -> int:\n"
+            "    return b()\n\n"
+            "def test_chain() -> None:\n"
+            "    assert a() == 1\n"
+        )
+        violations = _run_rule(
+            tmp_path,
+            {
+                "tests/test_cls_skip.py": code_cls_skip,
+                "tests/test_mod_skip.py": code_mod_skip,
+                "tests/test_chain.py": code_four_hops,
+            },
+        )
+        assert violations == []

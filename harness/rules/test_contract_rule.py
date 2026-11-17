@@ -1,266 +1,344 @@
 """Static test contract rules enforcing test hygiene and equivalence boundaries."""
 
 import ast
+from collections import deque
+from collections.abc import Iterator, Sequence
+import operator
 from pathlib import Path
 import re
 import sys
 import tokenize
+from typing import Any
 
 from harness.ast.standard_parser import StandardAstParser
 from harness.foundation.types import Severity, Violation
 from harness.rules.engine import ArchitectureRule, ModuleContext, ProjectContext
 
 _QUOTA_RE = re.compile(r"Total:\s*Exactly\s+\d+\s+tests", re.IGNORECASE)
-_EPHEMERAL_STEM_RE = re.compile(
-    r"(?:^|_)(?:m\d+|it\d+|chal\d*|challenger|phase\d+|round\d+|blindspots?|probes?|tmp|temp)(?:_|$)",
-    re.IGNORECASE,
-)
-_SPECS_DOC_RE = re.compile(r"(?:^|[/\\])specs[/\\][^/\\\s]+\.md", re.IGNORECASE)
+_EPHEMERAL_STEM_RE = re.compile(r"(?:^|_)(?:m\d+|it\d+|chal\d*|challenger|phase\d+|round\d+|blindspots?|probes?|tmp|temp)(?:_|$)", re.IGNORECASE)
+_DOC_NAMES_RE = re.compile(r"(?:^|[/\\])(?:specs[/\\][^/\\\s]+\.md|AGENTS\.md|CLAUDE\.md|README\.md)$", re.IGNORECASE)
+_SPECS_SEG_RE = re.compile(r"(?:^|[/\\])specs(?:$|[/\\])", re.IGNORECASE)
 _ALLOW_PRIV_IMPORT_TOP = frozenset({"tests", "test", "pytest", "_pytest", "unittest", "__future__"})
 _ALLOW_PRIV_CALL_RECV = frozenset({"self", "cls", "sys", "os", "pytest", "monkeypatch"})
-_STD_TEST_PARAMS = frozenset({"self", "cls", "tmp_path", "capsys", "monkeypatch", "caplog", "recwarn"})
-_NON_GROUNDED_TOP = sys.stdlib_module_names | frozenset({"pytest", "_pytest", "unittest", "__future__"})
+_STD_TEST_PARAMS = frozenset({"self", "cls", "tmp_path", "tmp_path_factory", "tmpdir", "capsys", "capsysbinary", "capfd", "capfdbinary", "monkeypatch", "caplog", "recwarn", "request", "pytestconfig", "cache", "doctest_namespace"})
+_TEMP_DOC_FIXTURES = frozenset({"tmp_path", "tmpdir", "sandbox_env"})
+_NON_GROUNDED_TOP = sys.stdlib_module_names | frozenset({"pytest", "_pytest", "unittest", "__future__", "tests", "test"})
 _EXEMPT_CALL_NAMES = frozenset({"skip", "skipif", "skiptest", "xfail", "fail"})
-_ASSERT_CALL_TOKENS = ("assert", "check", "verify", "validate")
+_SETUP_NAMES = frozenset({"setup_method", "setup", "setUp", "setup_class", "setUpClass", "setup_module"})
+_NESTED_DEFS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
+_FN_TYPES = (ast.FunctionDef, ast.AsyncFunctionDef)
+_SENTINEL = object()
+_CMP_OPS: dict[type[ast.cmpop], Any] = {ast.Eq: operator.eq, ast.NotEq: operator.ne, ast.Lt: operator.lt, ast.LtE: operator.le, ast.Gt: operator.gt, ast.GtE: operator.ge, ast.Is: operator.is_, ast.IsNot: operator.is_not, ast.In: lambda a, b: a in b, ast.NotIn: lambda a, b: a not in b}
 
-
-def _err(rule: str, path: str, lineno: int, msg: str) -> Violation:
-    """Construct an ERROR-level architecture violation."""
-    return Violation(rule_name=rule, path=path, lineno=lineno, message=msg, severity=Severity.ERROR)
-
-
-def _warn(rule: str, path: str, lineno: int, msg: str) -> Violation:
-    """Construct a WARNING-level architecture violation."""
-    return Violation(rule_name=rule, path=path, lineno=lineno, message=msg, severity=Severity.WARNING)
-
+def _v(sev: Severity, rule: str, path: str, lineno: int, msg: str) -> Violation:
+    """Construct a Violation instance."""
+    return Violation(rule_name=rule, path=path, lineno=lineno, message=msg, severity=sev)
 
 def _is_single_private(name: str) -> bool:
     """Return True when name starts with single underscore and is not a dunder symbol."""
     return name.startswith("_") and not (name.startswith("__") and name.endswith("__"))
 
+def _callee_name(call: ast.Call) -> str:
+    """Extract bare function or attribute name from a Call node."""
+    if isinstance(call.func, ast.Name):
+        return call.func.id
+    return call.func.attr if isinstance(call.func, ast.Attribute) else ""
 
-def _check_quota_padding(mod_ctx: ModuleContext) -> list[Violation]:
-    """Detect hardcoded test quota declarations in module docstrings, comments, or TIER_QUOTAS."""
+def _assign_rhs_targets(stmt: ast.AST) -> tuple[ast.expr | None, Sequence[ast.expr]]:
+    """Return assigned RHS expression and target nodes for Assign or AnnAssign."""
+    if isinstance(stmt, ast.Assign):
+        return stmt.value, stmt.targets
+    if isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
+        return stmt.value, (stmt.target,)
+    return None, ()
+
+def _iter_exec_nodes(root: ast.AST) -> Iterator[ast.AST]:
+    """Yield execution nodes in root without descending into nested definitions."""
+    seed = [n for n in root.body if not isinstance(n, _NESTED_DEFS)] if isinstance(root, _FN_TYPES) else [root]
+    queue: deque[ast.AST] = deque(seed)
+    while queue:
+        node = queue.popleft()
+        yield node
+        for child in ast.iter_child_nodes(node):
+            if not isinstance(child, _NESTED_DEFS):
+                queue.append(child)
+
+def _check_blocking_hygiene(mod_ctx: ModuleContext) -> list[Violation]:
+    """Detect quota padding, cross-module private imports, and defensive getattr probing."""
     violations: list[Violation] = []
     doc = ast.get_docstring(mod_ctx.tree)
     if doc and _QUOTA_RE.search(doc):
-        lineno = mod_ctx.tree.body[0].lineno if mod_ctx.tree.body else 1
-        violations.append(_err("test_quota_padding", mod_ctx.rel_path, lineno, "Hardcoded test quota declaration in module docstring is forbidden."))
-
-    tokens = mod_ctx.tokens or (tuple(StandardAstParser().get_tokens_from_source(mod_ctx.raw_code)) if mod_ctx.raw_code else ())
-    for tok in tokens:
+        violations.append(_v(Severity.ERROR, "test_quota_padding", mod_ctx.rel_path, mod_ctx.tree.body[0].lineno if mod_ctx.tree.body else 1, "Hardcoded test quota declaration in module docstring is forbidden."))
+    for tok in mod_ctx.tokens or (tuple(StandardAstParser().get_tokens_from_source(mod_ctx.raw_code)) if mod_ctx.raw_code else ()):
         if tok.type == tokenize.COMMENT and tok.string.lstrip().startswith("#") and _QUOTA_RE.search(tok.string):
-            violations.append(_err("test_quota_padding", mod_ctx.rel_path, tok.start[0], "Hardcoded test quota declaration in comment line is forbidden."))
-
+            violations.append(_v(Severity.ERROR, "test_quota_padding", mod_ctx.rel_path, tok.start[0], "Hardcoded test quota declaration in comment line is forbidden."))
     for stmt in mod_ctx.tree.body:
-        if (isinstance(stmt, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "TIER_QUOTAS" for t in stmt.targets)) or (
-            isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and stmt.target.id == "TIER_QUOTAS"
-        ):
-            violations.append(_err("test_quota_padding", mod_ctx.rel_path, stmt.lineno, "Top-level TIER_QUOTAS assignment is forbidden."))
-    return violations
-
-
-def _check_private_imports_and_getattr(mod_ctx: ModuleContext) -> list[Violation]:
-    """Detect cross-module private imports and three-argument getattr fallback probing."""
-    violations: list[Violation] = []
+        if any(isinstance(t, ast.Name) and t.id == "TIER_QUOTAS" for t in _assign_rhs_targets(stmt)[1]):
+            violations.append(_v(Severity.ERROR, "test_quota_padding", mod_ctx.rel_path, stmt.lineno, "Top-level TIER_QUOTAS assignment is forbidden."))
     for node in ast.walk(mod_ctx.tree):
-        if isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
-            if node.module.split(".")[0] not in _ALLOW_PRIV_IMPORT_TOP:
-                for alias in node.names:
-                    if _is_single_private(alias.name):
-                        violations.append(_err("test_private_import", mod_ctx.rel_path, node.lineno, f"Cross-module private import '{alias.name}' from '{node.module}' is forbidden in tests."))
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name.split(".")[0] not in _ALLOW_PRIV_IMPORT_TOP and any(_is_single_private(p) for p in alias.name.split(".")):
+                    violations.append(_v(Severity.ERROR, "test_private_import", mod_ctx.rel_path, node.lineno, f"Cross-module private import '{alias.name}' is forbidden in tests."))
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module and node.module.split(".")[0] not in _ALLOW_PRIV_IMPORT_TOP:
+            if any(_is_single_private(p) for p in node.module.split(".")):
+                violations.append(_v(Severity.ERROR, "test_private_import", mod_ctx.rel_path, node.lineno, f"Cross-module private import from '{node.module}' is forbidden in tests."))
+            for alias in node.names:
+                if _is_single_private(alias.name):
+                    violations.append(_v(Severity.ERROR, "test_private_import", mod_ctx.rel_path, node.lineno, f"Cross-module private import '{alias.name}' from '{node.module}' is forbidden in tests."))
         elif isinstance(node, ast.Call):
-            is_getattr = (isinstance(node.func, ast.Name) and node.func.id == "getattr") or (
-                isinstance(node.func, ast.Attribute) and node.func.attr == "getattr" and isinstance(node.func.value, ast.Name) and node.func.value.id == "builtins"
-            )
-            if is_getattr and len(node.args) >= 3:
-                attr_arg = node.args[1]
-                if isinstance(attr_arg, ast.Constant) and isinstance(attr_arg.value, str) and attr_arg.value.startswith("_"):
-                    violations.append(_err("test_private_import", mod_ctx.rel_path, node.lineno, f"Defensive getattr fallback for private attribute '{attr_arg.value}' is forbidden in tests."))
+            is_getattr = (isinstance(node.func, ast.Name) and node.func.id == "getattr") or (isinstance(node.func, ast.Attribute) and node.func.attr == "getattr" and isinstance(node.func.value, ast.Name) and node.func.value.id == "builtins")
+            if is_getattr and len(node.args) >= 3 and isinstance(node.args[1], ast.Constant) and isinstance(node.args[1].value, str) and _is_single_private(node.args[1].value):
+                violations.append(_v(Severity.ERROR, "test_private_import", mod_ctx.rel_path, node.lineno, f"Defensive getattr fallback for private attribute '{node.args[1].value}' is forbidden in tests."))
     return violations
 
-
-def _is_vacuous_assert_expr(test: ast.expr) -> bool:
-    """Return True when assert expression is tautologically true."""
-    if isinstance(test, ast.Constant) and bool(test.value):
-        return True
-    if isinstance(test, ast.Compare) and len(test.ops) == 1 and len(test.comparators) == 1:
-        left, right, op = test.left, test.comparators[0], test.ops[0]
-        if isinstance(left, ast.Constant) and isinstance(right, ast.Constant) and isinstance(op, (ast.Eq, ast.Is, ast.LtE, ast.GtE)) and type(left.value) is type(right.value) and left.value == right.value:
+def _const_truth(node: ast.expr) -> bool | None:
+    """Return static boolean truth value when expression is deterministically constant."""
+    def eval_const(expr: ast.expr) -> Any:
+        if isinstance(expr, ast.UnaryOp) and isinstance(expr.op, ast.Not):
+            truth = _const_truth(expr.operand)
+            return _SENTINEL if truth is None else (not truth)
+        try:
+            return ast.literal_eval(expr)
+        except (ValueError, TypeError):
+            return _SENTINEL
+    if isinstance(node, ast.Constant):
+        return bool(node.value)
+    if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+        return bool(node.elts)
+    if isinstance(node, ast.Dict):
+        return None if (node.keys and all(k is None for k in node.keys)) else bool(node.keys)
+    if isinstance(node, ast.Compare):
+        cur = eval_const(node.left)
+        if cur is not _SENTINEL:
+            for op, comp in zip(node.ops, node.comparators):
+                nxt, fn = eval_const(comp), _CMP_OPS.get(type(op))
+                if nxt is _SENTINEL or fn is None:
+                    return None
+                try:
+                    if not fn(cur, nxt):
+                        return False
+                except TypeError:
+                    return None
+                cur = nxt
             return True
-    if isinstance(test, ast.BoolOp) and isinstance(test.op, ast.Or):
-        return any(isinstance(v, ast.Constant) and bool(v.value) for v in test.values)
-    return False
+        return None
+    if isinstance(node, ast.BoolOp) and isinstance(node.op, (ast.Or, ast.And)):
+        vals = [_const_truth(v) for v in node.values]
+        target = isinstance(node.op, ast.Or)
+        if any(v is target for v in vals):
+            return target
+        return (not target) if all(v is (not target) for v in vals) else None
+    val = eval_const(node)
+    return None if val is _SENTINEL else bool(val)
 
+def _is_skip_marker_expr(expr: ast.expr) -> bool:
+    """Return True when decorator or pytestmark expression denotes skip or xfail."""
+    if isinstance(expr, (ast.List, ast.Tuple, ast.Set)):
+        return any(_is_skip_marker_expr(elt) for elt in expr.elts)
+    target = expr.func if isinstance(expr, ast.Call) else expr
+    ident = ""
+    if isinstance(target, ast.Name):
+        ident = target.id.lower()
+    elif isinstance(target, ast.Attribute):
+        ident = target.attr.lower()
+    return any(tok in ident for tok in ("skip", "skipif", "xfail", "skiptest"))
 
-def _callee_name(call: ast.Call) -> str:
-    """Extract the bare function or attribute name from a Call node."""
-    if isinstance(call.func, ast.Name):
-        return call.func.id
-    if isinstance(call.func, ast.Attribute):
-        return call.func.attr
-    return ""
-
-
-def _has_skip_marker(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
-    """Return True when test carries skip/xfail decorators or calls skip/xfail/fail."""
-    for dec in fn.decorator_list:
-        for sub in ast.walk(dec):
-            if isinstance(sub, ast.Name):
-                name = sub.id
-            elif isinstance(sub, ast.Attribute):
-                name = sub.attr
-            else:
-                continue
-            if any(tok in name.lower() for tok in ("skip", "xfail")):
-                return True
-    return any(isinstance(sub, ast.Call) and _callee_name(sub).lower() in _EXEMPT_CALL_NAMES for sub in ast.walk(fn))
-
-
-def _has_effective_check(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
-    """Return True when test function contains assert, raises/warns, or verification calls."""
-    for sub in ast.walk(fn):
+def _has_effective_check(fn: ast.FunctionDef | ast.AsyncFunctionDef, cls_name: str | None, v_funcs: set[str], v_methods: dict[str, set[str]], local_classes: dict[str, ast.ClassDef], mod_vars: dict[str, str]) -> bool:
+    """Return True when fn executes an assert, raises/warns call, or verified local helper."""
+    exec_nodes = list(_iter_exec_nodes(fn))
+    var_classes = dict(mod_vars)
+    for sub in exec_nodes:
+        val, targets = _assign_rhs_targets(sub)
+        if isinstance(val, ast.Call) and isinstance(val.func, ast.Name) and val.func.id in local_classes:
+            var_classes.update({t.id: val.func.id for t in targets if isinstance(t, ast.Name)})
+    for sub in exec_nodes:
         if isinstance(sub, ast.Assert):
             return True
-        if isinstance(sub, ast.Name) and sub.id in ("raises", "warns"):
-            return True
-        if isinstance(sub, ast.Attribute) and sub.attr in ("raises", "warns"):
-            return True
-        if isinstance(sub, ast.Call) and any(tok in _callee_name(sub).lower() for tok in _ASSERT_CALL_TOKENS):
-            return True
+        if isinstance(sub, ast.Call):
+            callee = _callee_name(sub).lower()
+            if callee in ("raises", "warns") or callee.startswith("assert") or (isinstance(sub.func, ast.Name) and sub.func.id in v_funcs):
+                return True
+            if isinstance(sub.func, ast.Attribute):
+                attr, recv, owner = sub.func.attr, sub.func.value, ""
+                if isinstance(recv, ast.Name):
+                    owner = cls_name if (cls_name and recv.id in ("self", "cls")) else var_classes.get(recv.id, recv.id)
+                elif isinstance(recv, ast.Call) and isinstance(recv.func, ast.Name):
+                    owner = recv.func.id
+                if attr in v_methods.get(owner, ()):
+                    return True
     return False
-
 
 def _check_vacuous_assertions(mod_ctx: ModuleContext) -> list[Violation]:
     """Detect tautological assert statements and assertion-free test functions."""
-    violations: list[Violation] = []
-    for node in ast.walk(mod_ctx.tree):
-        if isinstance(node, ast.Assert) and _is_vacuous_assert_expr(node.test):
-            violations.append(_err("test_vacuous_assertion", mod_ctx.rel_path, node.lineno, "Tautological assertion always evaluates to True."))
-        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test_") and not _has_skip_marker(node) and not _has_effective_check(node):
-            violations.append(_err("test_vacuous_assertion", mod_ctx.rel_path, node.lineno, f"Test function '{node.name}' lacks assertions or raises/warns verification."))
+    violations = [_v(Severity.ERROR, "test_vacuous_assertion", mod_ctx.rel_path, n.lineno, "Tautological assertion always evaluates to True.") for n in ast.walk(mod_ctx.tree) if isinstance(n, ast.Assert) and _const_truth(n.test) is True]
+    local_classes = {s.name: s for s in mod_ctx.tree.body if isinstance(s, ast.ClassDef)}
+    mod_vars: dict[str, str] = {}
+    for stmt in mod_ctx.tree.body:
+        val, tgts = _assign_rhs_targets(stmt)
+        if isinstance(val, ast.Call) and isinstance(val.func, ast.Name) and val.func.id in local_classes:
+            mod_vars.update({t.id: val.func.id for t in tgts if isinstance(t, ast.Name)})
+    v_funcs, v_methods = set(), {name: set() for name in local_classes}
+    while True:
+        changed = False
+        for fn in [s for s in mod_ctx.tree.body if isinstance(s, _FN_TYPES)]:
+            if fn.name not in v_funcs and _has_effective_check(fn, None, v_funcs, v_methods, local_classes, mod_vars):
+                v_funcs.add(fn.name)
+                changed = True
+        for cname, cnode in local_classes.items():
+            for base in cnode.bases:
+                if isinstance(base, ast.Name) and base.id in v_methods and not v_methods[base.id].issubset(v_methods[cname]):
+                    v_methods[cname].update(v_methods[base.id])
+                    changed = True
+            for m in cnode.body:
+                if isinstance(m, _FN_TYPES) and m.name not in v_methods[cname] and _has_effective_check(m, cname, v_funcs, v_methods, local_classes, mod_vars):
+                    v_methods[cname].add(m.name)
+                    changed = True
+        if not changed:
+            break
+    mod_skip = any(val is not None and any(isinstance(t, ast.Name) and t.id == "pytestmark" for t in tgts) and _is_skip_marker_expr(val) for s in mod_ctx.tree.body for val, tgts in [_assign_rhs_targets(s)])
+    checks: list[tuple[ast.FunctionDef | ast.AsyncFunctionDef, str | None, bool, str]] = []
+    for stmt in mod_ctx.tree.body:
+        if isinstance(stmt, _FN_TYPES) and stmt.name.startswith("test_"):
+            checks.append((stmt, None, mod_skip, f"Test function '{stmt.name}'"))
+        elif isinstance(stmt, ast.ClassDef):
+            cls_skip = mod_skip or any(_is_skip_marker_expr(d) for d in stmt.decorator_list) or any(val is not None and any(isinstance(t, ast.Name) and t.id == "pytestmark" for t in tgts) and _is_skip_marker_expr(val) for s in stmt.body for val, tgts in [_assign_rhs_targets(s)])
+            checks.extend((m, stmt.name, cls_skip, f"Test method '{stmt.name}.{m.name}'") for m in stmt.body if isinstance(m, _FN_TYPES) and m.name.startswith("test_"))
+    for fn, cname, inh_skip, label in checks:
+        skipped = inh_skip or any(_is_skip_marker_expr(d) for d in fn.decorator_list) or any(isinstance(s, ast.Call) and _callee_name(s).lower() in _EXEMPT_CALL_NAMES for s in _iter_exec_nodes(fn))
+        if not skipped and not _has_effective_check(fn, cname, v_funcs, v_methods, local_classes, mod_vars):
+            violations.append(_v(Severity.ERROR, "test_vacuous_assertion", mod_ctx.rel_path, fn.lineno, f"{label} lacks assertions or raises/warns verification."))
     return violations
-
 
 def _check_warning_patterns(mod_ctx: ModuleContext, warn_test_lines: int) -> list[Violation]:
     """Check ephemeral naming, private method calls, raw doc assertions, and test module budget."""
+    def path_str(expr: ast.expr) -> str | None:
+        if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
+            return expr.value
+        if isinstance(expr, ast.JoinedStr):
+            return "".join(v.value if isinstance(v, ast.Constant) and isinstance(v.value, str) else "_" for v in expr.values) or None
+        if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Div):
+            right = path_str(expr.right)
+            if right is None:
+                return None
+            left = path_str(expr.left)
+            return f"{left.rstrip('/\\')}/{right.lstrip('/\\')}" if left else right
+        if isinstance(expr, ast.Call) and _callee_name(expr) in ("Path", "PurePath", "PurePosixPath", "PosixPath", "join"):
+            parts = [p for arg in expr.args if (p := path_str(arg))]
+            if parts:
+                return "/".join(p.strip("/\\") if i > 0 or len(parts) < len(expr.args) else p.rstrip("/\\") for i, p in enumerate(parts))
+        return None
     violations: list[Violation] = []
-    stem = Path(mod_ctx.rel_path).stem
-    if _EPHEMERAL_STEM_RE.search(stem):
-        violations.append(_warn("test_ephemeral_naming", mod_ctx.rel_path, 1, f"Ephemeral test module name '{stem}' should be merged into its domain test file."))
+    if _EPHEMERAL_STEM_RE.search(stem := Path(mod_ctx.rel_path).stem):
+        violations.append(_v(Severity.WARNING, "test_ephemeral_naming", mod_ctx.rel_path, 1, f"Ephemeral test module name '{stem}' should be merged into its domain test file."))
     if mod_ctx.lines > warn_test_lines:
-        violations.append(_warn("test_module_budget", mod_ctx.rel_path, 1, f"Test module {mod_ctx.rel_path} has {mod_ctx.lines} lines, exceeding warning threshold {warn_test_lines}."))
-
+        violations.append(_v(Severity.WARNING, "test_module_budget", mod_ctx.rel_path, 1, f"Test module {mod_ctx.rel_path} has {mod_ctx.lines} lines, exceeding warning threshold {warn_test_lines}."))
     for node in ast.walk(mod_ctx.tree):
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and _is_single_private(node.func.attr):
-            recv = node.func.value
-            if not (isinstance(recv, ast.Name) and recv.id in _ALLOW_PRIV_CALL_RECV):
-                violations.append(_warn("test_private_access", mod_ctx.rel_path, node.lineno, f"Direct private method call '.{node.func.attr}()' couples tests to internal implementation."))
-        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test_"):
-            has_spec = any(isinstance(s, ast.Constant) and isinstance(s.value, str) and _SPECS_DOC_RE.search(s.value) for s in ast.walk(node))
-            read_lines = [s.lineno for s in ast.walk(node) if isinstance(s, ast.Call) and isinstance(s.func, ast.Attribute) and s.func.attr == "read_text"]
-            if has_spec and read_lines:
-                violations.append(_warn("test_raw_doc_assertion", mod_ctx.rel_path, read_lines[0], f"Test '{node.name}' reads specs markdown directly via .read_text()."))
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and _is_single_private(node.func.attr) and not (isinstance(node.func.value, ast.Name) and node.func.value.id in _ALLOW_PRIV_CALL_RECV):
+            violations.append(_v(Severity.WARNING, "test_private_access", mod_ctx.rel_path, node.lineno, f"Direct private method call '.{node.func.attr}()' couples tests to internal implementation."))
+        elif isinstance(node, _FN_TYPES) and node.name.startswith("test_"):
+            exec_nodes = list(_iter_exec_nodes(node))
+            path_strs = [p for sub in exec_nodes if (p := path_str(sub)) is not None]
+            read_lines = [s.lineno for s in exec_nodes if isinstance(s, ast.Call) and ((isinstance(s.func, ast.Attribute) and s.func.attr in ("read_text", "read_bytes")) or _callee_name(s) == "open")]
+            if read_lines and any(_DOC_NAMES_RE.search(p) for p in path_strs) and not (({a.arg for a in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs)} & _TEMP_DOC_FIXTURES) and not any(_SPECS_SEG_RE.search(p) for p in path_strs)):
+                violations.append(_v(Severity.WARNING, "test_raw_doc_assertion", mod_ctx.rel_path, min(read_lines), f"Test '{node.name}' reads documentation directly via file IO."))
     return violations
-
 
 def _extract_import_sets(node: ast.AST) -> tuple[set[str], set[str], set[str], bool]:
     """Extract non-stdlib/non-pytest symbols, subprocess/importlib aliases, and star flag."""
-    grounded, subp_names, implib_names, has_star = set(), set(), set(), False
+    grounded, subp, implib, has_star = set(), set(), set(), False
+    exec_map = {"subprocess": subp, "importlib": implib}
     for sub in ast.walk(node):
-        if isinstance(sub, ast.Import):
-            for alias in sub.names:
-                top = alias.name.split(".")[0]
-                bound = alias.asname or top
-                if top == "subprocess":
-                    subp_names.add(bound)
-                elif top == "importlib":
-                    implib_names.add(bound)
-                if top not in _NON_GROUNDED_TOP:
+        if not isinstance(sub, (ast.Import, ast.ImportFrom)):
+            continue
+        is_from = isinstance(sub, ast.ImportFrom)
+        if is_from and sub.level == 0 and not sub.module:
+            continue
+        is_rel = is_from and sub.level > 0
+        mod_top = (sub.module or "").split(".")[0] if (is_from and not is_rel) else ""
+        for a in sub.names:
+            top = mod_top if is_from else a.name.split(".")[0]
+            bound = a.asname or (a.name if is_from else top)
+            if top in exec_map:
+                exec_map[top].add(bound)
+            if is_rel or top not in _NON_GROUNDED_TOP:
+                has_star = has_star or a.name == "*"
+                if a.name != "*":
                     grounded.add(bound)
-        elif isinstance(sub, ast.ImportFrom):
-            if sub.level > 0:
-                for alias in sub.names:
-                    has_star = has_star or alias.name == "*"
-                    if alias.name != "*":
-                        grounded.add(alias.asname or alias.name)
-            elif sub.module:
-                top = sub.module.split(".")[0]
-                for alias in sub.names:
-                    bound = alias.asname or alias.name
-                    if top == "subprocess":
-                        subp_names.add(bound)
-                    elif top == "importlib":
-                        implib_names.add(bound)
-                    if top not in _NON_GROUNDED_TOP:
-                        has_star = has_star or alias.name == "*"
-                        if alias.name != "*":
-                            grounded.add(bound)
-    return grounded, subp_names, implib_names, has_star
+    return grounded, subp, implib, has_star
 
-
-def _node_uses_grounding(node: ast.AST, grounded: set[str], subp_names: set[str], implib_names: set[str]) -> bool:
+def _node_uses_grounding(node: ast.AST, grounded: set[str], subp: set[str], implib: set[str]) -> bool:
     """Return True when node uses grounded imports or calls subprocess/importlib."""
-    local_grounded, local_subp, local_implib, has_star = _extract_import_sets(node)
-    if local_grounded or has_star:
+    local_g, local_s, local_i, has_star = _extract_import_sets(node)
+    if local_g or has_star:
         return True
-    all_exec = subp_names | implib_names | local_subp | local_implib
-    for sub in ast.walk(node):
-        if isinstance(sub, ast.Name) and sub.id in grounded:
-            return True
-        if isinstance(sub, ast.Call):
-            fn = sub.func
-            if isinstance(fn, ast.Name) and fn.id in all_exec:
-                return True
-            if isinstance(fn, ast.Attribute) and isinstance(fn.value, ast.Name) and fn.value.id in all_exec:
-                return True
-    return False
+    all_exec = subp | implib | local_s | local_i
+    return any((isinstance(s, ast.Name) and s.id in grounded) or (isinstance(s, ast.Call) and ((isinstance(s.func, ast.Name) and s.func.id in all_exec) or (isinstance(s.func, ast.Attribute) and isinstance(s.func.value, ast.Name) and s.func.value.id in all_exec))) for s in ast.walk(node))
 
-
-def _collect_module_grounding(tree: ast.Module) -> tuple[set[str], set[str], set[str]]:
-    """Collect module-level grounded symbols including helpers wrapping grounded calls."""
-    import_mod = ast.Module(body=[s for s in tree.body if isinstance(s, (ast.Import, ast.ImportFrom))], type_ignores=[])
-    grounded, subp_names, implib_names, _ = _extract_import_sets(import_mod)
-    for _ in range(2):
-        for stmt in tree.body:
-            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)) and not stmt.name.startswith("test_") and _node_uses_grounding(stmt, grounded, subp_names, implib_names):
-                grounded.add(stmt.name)
-            elif isinstance(stmt, ast.ClassDef) and not stmt.name.startswith("Test") and _node_uses_grounding(stmt, grounded, subp_names, implib_names):
-                grounded.add(stmt.name)
-            elif isinstance(stmt, ast.Assign) and _node_uses_grounding(stmt.value, grounded, subp_names, implib_names):
-                grounded.update(t.id for t in stmt.targets if isinstance(t, ast.Name))
-            elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None and isinstance(stmt.target, ast.Name) and _node_uses_grounding(stmt.value, grounded, subp_names, implib_names):
-                grounded.add(stmt.target.id)
-    return grounded, subp_names, implib_names
-
-
-def _has_custom_fixture_param(stmt: ast.AST) -> bool:
-    """Return True when any test_* function in stmt accepts non-standard fixture parameters."""
-    nodes = [stmt] if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)) else list(ast.walk(stmt))
-    for sub in nodes:
-        if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef)) and sub.name.startswith("test_"):
-            params = (*sub.args.posonlyargs, *sub.args.args, *sub.args.kwonlyargs)
-            if any(arg.arg not in _STD_TEST_PARAMS for arg in params):
-                return True
-    return False
-
+def _extract_parametrize_names(node: ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef) -> set[str]:
+    """Extract parameter names declared by @pytest.mark.parametrize decorators."""
+    names: set[str] = set()
+    for dec in node.decorator_list:
+        if isinstance(dec, ast.Call) and _callee_name(dec) == "parametrize":
+            arg_expr = dec.args[0] if dec.args else next((kw.value for kw in dec.keywords if kw.arg == "argnames"), None)
+            if isinstance(arg_expr, ast.Constant) and isinstance(arg_expr.value, str):
+                names.update(p for p in re.split(r"[\s,]+", arg_expr.value.strip()) if p)
+            elif isinstance(arg_expr, (ast.List, ast.Tuple)):
+                names.update(e.value.strip() for e in arg_expr.elts if isinstance(e, ast.Constant) and isinstance(e.value, str) and e.value.strip())
+    return names
 
 def _check_ungrounded_cases(mod_ctx: ModuleContext) -> list[Violation]:
-    """Detect top-level test functions or Test* classes lacking production symbol grounding."""
+    """Detect top-level test functions and class test methods lacking production grounding."""
+    def uses_attr(node: ast.AST, attrs: set[str], cname: str) -> bool:
+        return bool(attrs) and any(isinstance(s, ast.Attribute) and s.attr in attrs and isinstance(s.value, ast.Name) and s.value.id in ("self", "cls", cname) for s in ast.walk(node))
     violations: list[Violation] = []
-    grounded, subp_names, implib_names = _collect_module_grounding(mod_ctx.tree)
+    grounded, subp, implib, _ = _extract_import_sets(ast.Module(body=[s for s in mod_ctx.tree.body if isinstance(s, (ast.Import, ast.ImportFrom))], type_ignores=[]))
+    while True:
+        before = len(grounded)
+        for stmt in mod_ctx.tree.body:
+            if ((isinstance(stmt, _FN_TYPES) and not stmt.name.startswith("test_")) or (isinstance(stmt, ast.ClassDef) and not stmt.name.startswith("Test"))) and _node_uses_grounding(stmt, grounded, subp, implib):
+                grounded.add(stmt.name)
+            elif (rhs := _assign_rhs_targets(stmt))[0] is not None and _node_uses_grounding(rhs[0], grounded, subp, implib):
+                grounded.update(t.id for t in rhs[1] if isinstance(t, ast.Name))
+        if len(grounded) == before:
+            break
+    checks: list[tuple[ast.FunctionDef | ast.AsyncFunctionDef, str, set[str], set[str], bool, str]] = []
     for stmt in mod_ctx.tree.body:
-        is_fn = isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)) and stmt.name.startswith("test_")
-        is_cls = isinstance(stmt, ast.ClassDef) and stmt.name.startswith("Test") and any(
-            isinstance(m, (ast.FunctionDef, ast.AsyncFunctionDef)) and m.name.startswith("test_") for m in stmt.body
-        )
-        if not (is_fn or is_cls):
-            continue
-        if _node_uses_grounding(stmt, grounded, subp_names, implib_names) or _has_custom_fixture_param(stmt):
-            continue
-        violations.append(_warn("test_ungrounded_case", mod_ctx.rel_path, stmt.lineno, f"Test target '{stmt.name}' does not reference production symbols, custom fixtures, or subprocess/importlib execution."))
+        if isinstance(stmt, _FN_TYPES) and stmt.name.startswith("test_"):
+            checks.append((stmt, "", set(), set(), False, f"Test target '{stmt.name}'"))
+        elif isinstance(stmt, ast.ClassDef) and stmt.name.startswith("Test"):
+            cls_params = _extract_parametrize_names(stmt)
+            base_ok = any(_node_uses_grounding(b, grounded, subp, implib) for b in stmt.bases)
+            cls_attrs: set[str] = set()
+            for member in stmt.body:
+                val, targets = _assign_rhs_targets(member)
+                if val is not None and _node_uses_grounding(val, grounded, subp, implib):
+                    cls_attrs.update(t.id for t in targets if isinstance(t, ast.Name))
+                elif isinstance(member, _FN_TYPES) and (member.name in _SETUP_NAMES or any((isinstance(d, ast.Name) and d.id == "fixture") or (isinstance(d, ast.Attribute) and d.attr == "fixture") or (isinstance(d, ast.Call) and _callee_name(d) == "fixture") for d in member.decorator_list)):
+                    local_g = set(grounded) | {a.arg for a in (*member.args.posonlyargs, *member.args.args, *member.args.kwonlyargs) if a.arg not in (_STD_TEST_PARAMS | cls_params)}
+                    while True:
+                        before = len(local_g) + len(cls_attrs)
+                        for sub in _iter_exec_nodes(member):
+                            sval, stgts = _assign_rhs_targets(sub)
+                            if sval is not None and _node_uses_grounding(sval, local_g, subp, implib):
+                                local_g.update(t.id for t in stgts if isinstance(t, ast.Name))
+                                cls_attrs.update(t.attr for t in stgts if isinstance(t, ast.Attribute) and isinstance(t.value, ast.Name) and t.value.id in ("self", "cls"))
+                        if len(local_g) + len(cls_attrs) == before:
+                            break
+            cls_methods: set[str] = set()
+            while True:
+                before = len(cls_methods)
+                for m in stmt.body:
+                    if isinstance(m, _FN_TYPES) and not m.name.startswith("test_") and (_node_uses_grounding(m, grounded, subp, implib) or uses_attr(m, cls_attrs | cls_methods, stmt.name)):
+                        cls_methods.add(m.name)
+                if len(cls_methods) == before:
+                    break
+            checks.extend((m, stmt.name, cls_params, cls_attrs | cls_methods, base_ok, f"Test method '{stmt.name}.{m.name}'") for m in stmt.body if isinstance(m, _FN_TYPES) and m.name.startswith("test_"))
+    for fn, cname, cls_params, g_attrs, base_ok, label in checks:
+        ignored = _STD_TEST_PARAMS | cls_params | _extract_parametrize_names(fn)
+        if not (base_ok or _node_uses_grounding(fn, grounded, subp, implib) or any(a.arg not in ignored for a in (*fn.args.posonlyargs, *fn.args.args, *fn.args.kwonlyargs)) or uses_attr(fn, g_attrs, cname)):
+            violations.append(_v(Severity.WARNING, "test_ungrounded_case", mod_ctx.rel_path, fn.lineno, f"{label} does not reference production symbols, custom fixtures, or subprocess/importlib execution."))
     return violations
-
 
 class TestContractRule(ArchitectureRule):
     """Enforces test contract boundaries on scanned test modules."""
@@ -271,17 +349,11 @@ class TestContractRule(ArchitectureRule):
 
     def check(self, context: ProjectContext) -> list[Violation]:
         """Execute static test contract rules across all test modules."""
-        if not context.config.enforce_test_contract:
-            return []
-
         violations: list[Violation] = []
-        warn_test_lines = context.config.warn_test_module_lines
-        for mod_ctx in context.test_modules.values():
-            if mod_ctx.is_pkg:
-                continue
-            violations.extend(_check_quota_padding(mod_ctx))
-            violations.extend(_check_private_imports_and_getattr(mod_ctx))
-            violations.extend(_check_vacuous_assertions(mod_ctx))
-            violations.extend(_check_warning_patterns(mod_ctx, warn_test_lines))
-            violations.extend(_check_ungrounded_cases(mod_ctx))
+        if context.config.enforce_test_contract:
+            for mod_ctx in context.test_modules.values():
+                if not mod_ctx.is_pkg:
+                    for fn in (_check_blocking_hygiene, _check_vacuous_assertions, _check_ungrounded_cases):
+                        violations.extend(fn(mod_ctx))
+                    violations.extend(_check_warning_patterns(mod_ctx, context.config.warn_test_module_lines))
         return sorted(violations, key=lambda v: (v.path, v.lineno, v.rule_name))

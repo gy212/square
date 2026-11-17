@@ -13,6 +13,7 @@ from __future__ import annotations
 import importlib
 import json
 import os
+import re
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -518,7 +519,7 @@ def sample_spec_snippets() -> Dict[str, str]:
             "- **关联事项**：无\n\n"
             "## 1. 现象与根因分析\n\n"
             "- **观测现象**：在传入空 YAML 配置文件时，进程在启动阶段抛出 AttributeError 异常退出。\n"
-            "- **根因定位**：[`harness/config/loader.py#L42`](file:///home/square/harness/config/loader.py#L42) —— `yaml.safe_load` 对空内容返回 `None`，加载器未在源头将其归一为空字典就直接取字段。\n\n"
+            "- **根因定位**：[`harness/config/loader.py#L42`](file:///path/to/repo/harness/config/loader.py#L42) —— `yaml.safe_load` 对空内容返回 `None`，加载器未在源头将其归一为空字典就直接取字段。\n\n"
             "## 2. 架构归属与影响范围\n\n"
             "- **目标公共层**：`harness/config/loader.py`\n"
             "- **同级影响范围**：空 JSON 文件、纯注释 YAML 文件\n"
@@ -545,7 +546,7 @@ def sample_spec_snippets() -> Dict[str, str]:
             "- **关联事项**：Closes #42\n"
             "- **交付范围**：`完整交付`\n\n"
             "## 1. 架构变更与清理\n\n"
-            "- **根因修改位置**：[`harness/config/loader.py`](file:///home/square/harness/config/loader.py) 在配置反序列化入口统一将空内容归一为默认配置字典。\n"
+            "- **根因修改位置**：[`harness/config/loader.py`](file:///path/to/repo/harness/config/loader.py) 在配置反序列化入口统一将空内容归一为默认配置字典。\n"
             "- **同级场景覆盖**：空 YAML、空 JSON、纯空白字符文件\n"
             "- **已移除旧路径**：删除了调用方重复判空的容错补丁\n"
             "- **未覆盖项与保留分支**：远程 URL 配置拉取维持独立下载器职责，不在本地加载器覆盖\n\n"
@@ -557,7 +558,7 @@ def sample_spec_snippets() -> Dict[str, str]:
             "| **边界场景**：纯空白字符文件 | 抛出解析异常 | 返回默认 HarnessConfig |\n\n"
             "## 3. 测试与验证说明\n\n"
             "- **新增与更新测试**：\n"
-            "  - [`tests/unit/test_config_empty.py`](file:///home/square/tests/unit/test_config_empty.py)：覆盖空 YAML、空 JSON 与纯空白字符配置闭环。\n"
+            "  - [`tests/unit/test_config_empty.py`](file:///path/to/repo/tests/unit/test_config_empty.py)：覆盖空 YAML、空 JSON 与纯空白字符配置闭环。\n"
             "- **变更测试断言说明**：无\n"
             "- **最小验证命令**：\n"
             "  ```bash\n"
@@ -575,7 +576,7 @@ def sample_spec_snippets() -> Dict[str, str]:
             "| **维度二：抽象粒度** | 在业务核心直接编写 `if sample_id == 'sample_xyz'` 局部特判 | 提炼通用领域规则策略统一覆盖同级场景 |\n\n"
             "## 2. 阻断问题清单\n\n"
             "### [P0-1] 堆砌样本局部特判硬编码\n\n"
-            "- **代码位置**：[`core.py#L22`](file:///home/square/core.py#L22)\n"
+            "- **代码位置**：[`core.py#L22`](file:///path/to/repo/core.py#L22)\n"
             "- **问题本质**：按单个触发样本 ID 硬编码条件分支，违反概念归属三问。\n"
             "- **复现对比**：传入同级样本 `sample_abc` 时预期按统一规则生效，当前实际跳过分支产生错误结果。\n"
             "- **修复方案**：删除针对 `sample_xyz` 的局部分支，在公共规则层提取通用判定条件。\n"
@@ -608,70 +609,53 @@ class AssertionHelpers:
             f"报告内容行数过短（实际行数: {len(lines)}），无法满足倒金字塔基本结构"
         )
 
-        # 检查前三行必须包含明确的评审结论标识（含带审查对象行的标准 4 行首屏）
-        top_3 = "\n".join(lines[:3])
-        verdict_tokens = [
-            "评审结论",
-            "`驳回重构`",
-            "`暂缓合并`",
-            "`准予合并`",
-            "驳回重构",
-            "暂缓合并",
-            "准予合并",
-            "REJECT_REFACTOR",
-            "HOLD",
-            "MERGE",
-        ]
-        has_verdict = any(token in top_3 for token in verdict_tokens)
-        assert has_verdict, (
-            f"报告前 3 行未包含明确的评审结论标识。前三行实际内容:\n{top_3}"
+        # 检查首屏必须严格包含允许集合内的评审结论与独立核心结论（含带审查对象行的标准 4 行首屏）
+        has_review_target_line = len(lines) >= 4 and "审查对象" in lines[1]
+        window_lines = lines[:4] if has_review_target_line else lines[:3]
+        top_3, summary_window = "\n".join(lines[:3]), "\n".join(window_lines)
+        verdict_re = re.compile(r"^[-*]\s+\*\*评审结论\*\*\s*[：:]\s*(.+)$")
+        allowed_verdicts = {"驳回重构", "暂缓合并", "准予合并", "REJECT_REFACTOR", "HOLD", "MERGE"}
+        verdict_line_idx: Optional[int] = None
+        verdict_val: Optional[str] = None
+        for idx, line in enumerate(window_lines):
+            match = verdict_re.match(line)
+            if match:
+                verdict_line_idx = idx
+                verdict_val = match.group(1).strip().strip("`").strip()
+                break
+        assert verdict_line_idx is not None and verdict_val in allowed_verdicts, (
+            f"报告前 3 行未包含明确的评审结论标识或结论值非法。前三行实际内容:\n{top_3}"
         )
 
-        # 检查首屏必须紧接包含核心结论
-        has_review_target_line = len(lines) >= 4 and "审查对象" in lines[1]
-        summary_window = "\n".join(lines[:4] if has_review_target_line else lines[:3])
-        summary_tokens = [
-            "核心结论",
-            "结论",
-            "通过",
-            "原因",
-            "fatal_cause",
-            "verdict",
-        ]
-        has_summary = any(token in summary_window.lower() for token in summary_tokens)
-        assert has_summary, (
-            f"报告首屏未包含核心结论。首屏实际内容:\n{summary_window}"
+        # 独立校验首屏存在非空核心结论（绝不让“评审结论”行自身重复满足核心结论检查）
+        summary_re = re.compile(r"^[-*]\s+\*\*核心结论\*\*\s*[：:]\s*(.+)$")
+        non_verdict_lines = [line for idx, line in enumerate(window_lines) if idx != verdict_line_idx]
+        summary_text = ""
+        for line in non_verdict_lines:
+            match = summary_re.match(line)
+            if match:
+                summary_text = match.group(1).strip().strip("`").strip()
+                break
+        if not summary_text:
+            for line in non_verdict_lines:
+                if any(tok in line.lower() for tok in ("核心结论", "结论", "原因", "fatal_cause", "verdict")):
+                    parts = re.split(r"[：:]", line, maxsplit=1)
+                    candidate = parts[1].strip().strip("`").strip() if len(parts) > 1 else line
+                    if candidate:
+                        summary_text = candidate
+                        break
+        assert summary_text, (
+            f"报告首屏未包含非空核心结论。首屏实际内容:\n{summary_window}"
         )
 
         # 检查报告主体需覆盖手术刀评审维度或阻断问题清单
         blade_keywords = [
-            "根因",
-            "抽象",
-            "演进",
-            "复杂度",
-            "验证",
-            "阻断项",
-            "阻断问题清单",
-            "架构与路线评审",
-            "P0",
-            "P1",
-            "手术刀",
-            "root_cause",
-            "root cause",
-            "abstraction",
-            "abstraction_granularity",
-            "evolution",
-            "evolution_thoroughness",
-            "complexity",
-            "complexity_roi",
-            "verification",
-            "independent_verification",
-            "surgical",
-            "surgical_blade",
-            "surgical_blades",
-            "blocking",
-            "p0",
-            "p1",
+            "根因", "抽象", "演进", "复杂度", "验证", "阻断项", "阻断问题清单",
+            "架构与路线评审", "P0", "P1", "手术刀", "root_cause", "root cause",
+            "abstraction", "abstraction_granularity", "evolution",
+            "evolution_thoroughness", "complexity", "complexity_roi",
+            "verification", "independent_verification", "surgical",
+            "surgical_blade", "surgical_blades", "blocking", "p0", "p1",
         ]
         report_lower = report_text.lower()
         has_blade = any(keyword.lower() in report_lower for keyword in blade_keywords)

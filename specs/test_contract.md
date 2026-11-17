@@ -53,13 +53,13 @@
    - **静态红线与预警执行**：可静态识别的禁测红线与组织纪律，由 `square check` 内置的测试契约规则 **`TestContractRule`**（规则名 `test_contract`）针对 `tests/`、`test/` 目录下的非包测试模块自动扫描执行（测试目录不套用生产模块的依赖分层约束）。
 2. **`TestContractRule` 硬阻断（`ERROR`）检查项**（命中任一项即阻断 `square check` 并返回非零退出码）：
    - **条数配额凑数**：在模块级 docstring 或 `#` 注释行中出现 `Total: Exactly <N> tests` 配额声明，或存在顶层 `TIER_QUOTAS` 配额表赋值。
-   - **跨模块私有导入与 `getattr` 兜底探测**：从外部包（排除 `tests`、`test`、`pytest`、`_pytest`、`unittest`、`__future__`）绝对导入单下划线 `_` 私有符号（不含 `__*__` 魔术符号），或调用三参数 `getattr(obj, "_...", default)` 探测私有属性。
-   - **永真断言与无断言空壳测试**：存在 `assert True`、常量真值、两侧同值常量比较（如 `1 == 1`）或顶层含常量真值的 `or` 表达式（如 `x or True`）等永真断言；或未标记 `skip` / `skipif` / `xfail` 且内部未调用 `skip` / `xfail` / `fail` 的 `test_*`（含 `async def test_*`）函数体内无任何 `assert`、`raises` / `warns` 校验或名称含 `assert` / `check` / `verify` 的断言调用。
+   - **跨模块私有导入与 `getattr` 兜底探测**：从外部包（排除 `tests`、`test`、`pytest`、`_pytest`、`unittest`、`__future__`）绝对导入单下划线 `_` 私有模块或私有符号（不含 `__*__` 魔术符号），或调用三参数 `getattr(obj, "_...", default)` 探测单下划线私有属性。
+   - **永真断言与无断言空壳测试**：存在 `assert True`、常量真值（含非空容器字面量与常量取反）、纯常量比较（如 `1 == 1`、`1 != 2`、`1 < 2`）或顶层含常量真值的 `or` 表达式（如 `x or True`）等永真断言；或未标记 `skip` / `skipif` / `xfail`（含模块/类级 `pytestmark` 与类装饰器）且内部未调用 `skip` / `xfail` / `fail` / `skipTest` 的 `test_*`（含 `async def test_*`）函数体内无任何 `assert`、`raises(...)` / `warns(...)` 调用、以 `assert` 开头的断言调用或已验证含断言的测试辅助方法。
 3. **`TestContractRule` 治理预警（`WARNING`）检查项**（输出退化治理预警，引导定期归口与清理）：
    - **轮次与临时探针命名**：测试文件名 `stem` 含按里程碑、迭代轮次、对抗批次、盲区或临时探针命名的片段（如 `m2`、`it3`、`chal`、`challenger`、`phase2`、`round1`、`blindspots`、`probes`、`tmp`、`temp`）。
    - **调用非白名单私有方法**：在测试中通过 `obj._attr(...)` 直接调用单下划线私有方法（豁免 `self`、`cls`、`sys`、`os`、`pytest`、`monkeypatch` 及 `__*__` 双下划线魔术方法）。
-   - **直读文档字面断言**：在 `test_*` 函数体中包含指向 `specs/*.md` 的路径字符串常量并同时调用 `.read_text(...)` 对自然语言文档做文本匹配。
-   - **零生产调用空转自测**：测试函数或测试类既未引用任何非标准库、非 `pytest` 的导入符号，也未接收除 `self`、`cls`、`tmp_path`、`capsys`、`monkeypatch`、`caplog`、`recwarn` 之外的夹具参数，且未通过 `subprocess` 或 `importlib` 触发被测生产代码。
+   - **直读文档字面断言**：在 `test_*` 函数体中包含指向仓库自然语言文档的路径表达式（`specs/*.md`、`AGENTS.md`、`CLAUDE.md`、`README.md`，含 `Path` 拼接）并同时调用 `.read_text(...)` / `.read_bytes(...)` / `open(...)` 对说明文档做文本匹配（使用 `tmp_path`/`tmpdir`/`sandbox_env` 夹具且不含 `specs` 字面段的临时文件测试除外）。
+   - **零生产调用空转自测**：测试函数或测试类方法既未引用任何非标准库、非 `pytest` 的导入符号（不含 `tests`/`test` 包与 `@pytest.mark.parametrize` 参数），也未接收除内置标准夹具之外的自定义夹具参数，且未通过 `subprocess` 或 `importlib` 触发被测生产代码。
    - **测试模块行数超限预警**：单个非包测试模块总行数超过配置的预警阈值，提示按领域拆分归口或清理失效、重复测试。
 4. **`.harness.json` 配置说明（`rules` 配置段）**：
    - `enforce_test_contract`（`bool`，默认 `true`）：控制是否启用 `TestContractRule` 测试契约静态检查；设为 `false` 时跳过该规则检查，正常研发必须保持开启。

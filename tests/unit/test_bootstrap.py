@@ -405,7 +405,9 @@ class TestHookStdinCLI:
             "toolCall": {
                 "id": "toolu_04",
                 "name": "view_file",
-                "args": {"AbsolutePath": "/home/square/README.md"},
+                "args": {
+                    "AbsolutePath": str(Path(__file__).resolve().parents[2] / "README.md")
+                },
             }
         }
         monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(non_shell_payload)))

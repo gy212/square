@@ -11,9 +11,12 @@ This module implements category-partition feature coverage tests for:
 from __future__ import annotations
 
 import time
+from pathlib import Path
 from typing import Any, Dict
 
 from harness.foundation.types import ExecutionContext
+
+_REPO_ROOT = Path(__file__).resolve().parents[3]
 
 
 # ===========================================================================
@@ -239,7 +242,7 @@ def test_t1_f13_intercepts_unconstrained_full_test_run(
     interceptor = interceptor_cls()
     ctx = ExecutionContext(
         command="pytest",
-        working_dir="/home/square",
+        working_dir=str(_REPO_ROOT),
         modified_files=("harness/config/loader.py",),
     )
     result = interceptor.intercept("pytest", ctx)

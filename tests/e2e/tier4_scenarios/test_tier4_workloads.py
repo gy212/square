@@ -32,6 +32,8 @@ from harness.foundation.types import (
     Verdict,
 )
 
+_REPO_ROOT = Path(__file__).resolve().parents[3]
+
 
 # ===========================================================================
 # Scenario 1 ~ 5: Psychological Reformation Workloads
@@ -598,7 +600,7 @@ def test_t4_s09_multi_project_malleable_configuration_and_trophy_sync(
     sandbox_env.write_file("backend.yaml", backend_yaml)
     sandbox_env.write_file("prototype.yaml", prototype_yaml)
 
-    lines = ["# line"] * 500 + ["def compute(): return 42"]
+    lines = ["# line"] * 500 + ["def compute():", "    return 42"]
     sandbox_env.write_file(
         "service.py", '"""Service logic."""\n\n' + "\n".join(lines) + "\n"
     )
@@ -639,14 +641,14 @@ def test_t4_s10_full_harness_dogfooding_and_bootstrap_verification(
     engine = rule_engine_cls()
 
     # 1. Architecture self-guards on repository
-    violations_layering = engine.check_layering("/home/square")
+    violations_layering = engine.check_layering(str(_REPO_ROOT))
     assert len(violations_layering) == 0
 
-    violations_cycles = engine.check_cycles("/home/square")
+    violations_cycles = engine.check_cycles(str(_REPO_ROOT))
     assert len(violations_cycles) == 0
 
     # Cleanliness check: zero junk drawer modules in framework
-    harness_dir = Path("/home/square/harness")
+    harness_dir = _REPO_ROOT / "harness"
     assert harness_dir.is_dir()
     for py_file in harness_dir.rglob("*.py"):
         assert not any(
@@ -663,7 +665,7 @@ def test_t4_s10_full_harness_dogfooding_and_bootstrap_verification(
             ), f"Impure definition found in {init_file}"
 
     # Ratchet ceiling check
-    allowlist_path = Path("/home/square/tests/architecture_allowlist.py")
+    allowlist_path = _REPO_ROOT / "tests" / "architecture_allowlist.py"
     assert allowlist_path.is_file()
     assert "ENTRY_CEILING: int = 0" in allowlist_path.read_text(encoding="utf-8")
 

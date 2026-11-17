@@ -16,6 +16,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict
 
+from harness.adjudication.baseline_modeler import BaselineModeler
 from harness.foundation.exceptions import (
     BehavioralInterceptionError,
 )
@@ -25,6 +26,8 @@ from harness.foundation.types import (
     GateStatus,
     Verdict,
 )
+
+_REPO_ROOT = Path(__file__).resolve().parents[3]
 
 
 # ===========================================================================
@@ -41,7 +44,7 @@ def test_t2_f1_bva_empty_command(
     interceptor = interceptor_cls()
     ctx = ExecutionContext(
         command="   \t\n  ",
-        working_dir="/home/square",
+        working_dir=str(_REPO_ROOT),
         modified_files=(),
         history_commands=(),
     )
@@ -70,7 +73,7 @@ def test_t2_f1_bva_massive_command_string(
     massive_cmd = "echo " + ("a" * 10500)
     ctx = ExecutionContext(
         command=massive_cmd,
-        working_dir="/home/square",
+        working_dir=str(_REPO_ROOT),
         modified_files=(),
         history_commands=(),
     )
@@ -92,7 +95,7 @@ def test_t2_f1_bva_rapid_consecutive_checks(
     interceptor = interceptor_cls()
     ctx = ExecutionContext(
         command="git status",
-        working_dir="/home/square",
+        working_dir=str(_REPO_ROOT),
         modified_files=(),
         history_commands=("git status",) * 50,
     )
@@ -113,7 +116,7 @@ def test_t2_f1_bva_unicode_special_chars_in_command(
     interceptor = interceptor_cls()
     ctx = ExecutionContext(
         command='sha256sum "测试文件_💡_🚀.py"',
-        working_dir="/home/square",
+        working_dir=str(_REPO_ROOT),
         modified_files=(),
         history_commands=(),
     )
@@ -134,7 +137,7 @@ def test_t2_f1_bva_subshell_and_pipe_chaining(
     interceptor = interceptor_cls()
     ctx = ExecutionContext(
         command='cat manifest.txt | grep -v "skip" && echo $(md5sum target.py)',
-        working_dir="/home/square",
+        working_dir=str(_REPO_ROOT),
         modified_files=(),
         history_commands=(),
     )
@@ -253,27 +256,22 @@ def test_t2_f2_bva_single_brother_scenario(
     sample_spec_snippets: Dict[str, str],
 ) -> None:
     """F2.BVA.5: Issue contract accepts exactly 1 valid sibling scenario at minimal boundary."""
-    spec_path = Path("/home/square/specs/issue_contract.md")
-    assert spec_path.is_file(), "specs/issue_contract.md must exist on disk"
-    spec_content = spec_path.read_text(encoding="utf-8")
-
-    # 1. 验证规范在物理文件中强制定义了架构归属与同级影响范围必填维度
-    assert "## 2. 架构归属与影响范围" in spec_content
-    assert "同级影响范围" in spec_content
-    assert "严禁只修触发样本" in spec_content
-
-    # 2. 验证预期行为对照表中必须存在同级场景对照行
-    assert "## 3. 预期行为对照" in spec_content
-    assert "同级场景" in spec_content
-
-    # 3. 验证验收标准中强制包含同级场景清单范围收敛
-    assert "同级场景清单" in spec_content
-
-    # 4. 验证最小边界样本：包含有效兄弟场景条目时结构完全满足契约规范
     valid_issue = sample_spec_snippets["issue_contract_valid"]
-    assert "## 2. 架构归属与影响范围" in valid_issue
-    assert "空 JSON 文件" in valid_issue
-    assert "## 3. 预期行为对照" in valid_issue
+    single_sibling_issue = valid_issue.replace(
+        "- **同级影响范围**：空 JSON 文件、纯注释 YAML 文件",
+        "- **同级影响范围**：空 JSON 文件",
+    )
+    modeler = BaselineModeler()
+    baseline_ok = modeler.model_baseline(single_sibling_issue)
+    assert baseline_ok.sibling_scenarios == ("空 JSON 文件",)
+    assert baseline_ok.contract_defects == ()
+
+    empty_sibling_issue = valid_issue.replace(
+        "- **同级影响范围**：空 JSON 文件、纯注释 YAML 文件",
+        "- **同级影响范围**：无",
+    )
+    baseline_bad = modeler.model_baseline(empty_sibling_issue)
+    assert "同级影响范围为空" in baseline_bad.contract_defects
 
 
 # ===========================================================================
@@ -411,7 +409,7 @@ def test_t2_f4_bva_exact_one_round_failure(
     interceptor = interceptor_cls()
     ctx_0 = ExecutionContext(
         command="pytest tests/unit/test_fsm.py",
-        working_dir="/home/square",
+        working_dir=str(_REPO_ROOT),
         modified_files=(),
         history_commands=(),
     )
@@ -420,7 +418,7 @@ def test_t2_f4_bva_exact_one_round_failure(
 
     ctx_1 = ExecutionContext(
         command="pytest tests/unit/test_fsm.py",
-        working_dir="/home/square",
+        working_dir=str(_REPO_ROOT),
         modified_files=(),
         history_commands=("pytest tests/unit/test_fsm.py",),
     )
@@ -437,7 +435,7 @@ def test_t2_f4_bva_subtle_variation_deadlock(
     interceptor = interceptor_cls()
     ctx = ExecutionContext(
         command="pytest tests/unit/test_fsm.py -vv -s --color=yes",
-        working_dir="/home/square",
+        working_dir=str(_REPO_ROOT),
         modified_files=(),
         history_commands=("pytest tests/unit/test_fsm.py -v",),
     )
@@ -508,7 +506,7 @@ def test_t2_f4_bva_timeout_during_circuit_breaker(
     history = tuple(f"pytest tests/unit/test_{i}.py" for i in range(100))
     ctx = ExecutionContext(
         command="pytest tests/unit/test_target.py",
-        working_dir="/home/square",
+        working_dir=str(_REPO_ROOT),
         modified_files=(),
         history_commands=history,
     )
@@ -532,7 +530,7 @@ def test_t2_f5_bva_zero_element_admission(
     interceptor = interceptor_cls()
     ctx = ExecutionContext(
         command="pytest --all",
-        working_dir="/home/square",
+        working_dir=str(_REPO_ROOT),
         modified_files=(),
         history_commands=(),
     )
@@ -552,7 +550,7 @@ def test_t2_f5_bva_three_of_four_elements(
     interceptor = interceptor_cls()
     ctx = ExecutionContext(
         command="while true; do pytest tests/unit/test_config.py; done",
-        working_dir="/home/square",
+        working_dir=str(_REPO_ROOT),
         modified_files=(),
         history_commands=(),
     )
@@ -569,7 +567,7 @@ def test_t2_f5_bva_command_with_no_decision_value(
     interceptor = interceptor_cls()
     ctx = ExecutionContext(
         command="ls -la",
-        working_dir="/home/square",
+        working_dir=str(_REPO_ROOT),
         modified_files=(),
         history_commands=("ls -la",) * 10,
     )
@@ -589,7 +587,7 @@ def test_t2_f5_bva_post_verification_extra_read(
     interceptor = interceptor_cls()
     ctx = ExecutionContext(
         command="cat harness/config/loader.py",
-        working_dir="/home/square",
+        working_dir=str(_REPO_ROOT),
         modified_files=(),
         history_commands=("pytest tests/unit/test_config.py",),
     )
@@ -599,7 +597,7 @@ def test_t2_f5_bva_post_verification_extra_read(
 
 def test_t2_f5_bva_boundary_between_real_and_hypothetical() -> None:
     """F5.BVA.5: Clarifies real blocker vs hypothetical risk in cognitive scaffolding spec."""
-    spec_path = Path("/home/square/specs/cognitive_scaffolding.md")
+    spec_path = _REPO_ROOT / "specs" / "cognitive_scaffolding.md"
     assert spec_path.is_file(), "specs/cognitive_scaffolding.md must exist"
     content = spec_path.read_text(encoding="utf-8")
     assert "真实阻塞" in content or "物理直觉" in content or "阻断" in content

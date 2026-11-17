@@ -5,9 +5,10 @@ multiline comments, subshell compounding, hash rituals, obsolete test paths,
 and duplicate verification normalization.
 """
 
+from pathlib import Path
 import sys
 
-sys.path.insert(0, "/home/square")
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, "/usr/lib/python3/dist-packages")
 
 from harness.foundation.types import (

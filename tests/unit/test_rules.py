@@ -51,7 +51,9 @@ def _create_module_context(
 def _create_project_context(modules: dict[str, ModuleContext]) -> ProjectContext:
     """Helper to build a ProjectContext from a dict of modules."""
     return ProjectContext(
-        root_path=Path("/home/square"), modules=modules, config=RuleConfig()
+        root_path=Path(__file__).resolve().parents[2],
+        modules=modules,
+        config=RuleConfig(),
     )
 
 

@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import fnmatch
+from pathlib import Path
 import re
 
 _HTML_COMMENT_RE = re.compile(r"<!--[\s\S]*?-->")
 _MARKDOWN_LINK_RE = re.compile(r"\[([^\]]+)\]\([^)]+\)")
-_TOP_BULLET_KEY_RE = re.compile(
-    r"^\s*[-*]\s+\*\*[^*\n]+?(?:\*\*\s*[：:]|[：:]\s*\*\*)"
-)
+_FENCE_OPEN_RE = re.compile(r"^(`{3,}|~{3,})(.*)$")
+_ANGLE_PLACEHOLDER_RE = re.compile(r"<([^<>]+)>")
 _NONE_DECLARATION_RE = re.compile(
     r"^(?:无|暂无|none|n/a)(?:[。.,，、；;：:\s—\-]|$|[（(])",
     re.IGNORECASE,
@@ -20,9 +21,58 @@ _PLACEHOLDER_PREFIXES: tuple[str, ...] = (
     "说明核心逻辑",
     "简述",
 )
+_TEMPLATE_PLACEHOLDER_MARKERS: tuple[str, ...] = (
+    "简述",
+    "具体",
+    "待移除",
+    "变更前",
+    "变更后",
+    "当前实际",
+    "当前输出",
+    "当前表现",
+    "预期表现",
+    "预期输出",
+    "同类入口",
+    "缺省或极端",
+    "所属",
+    "共享",
+    "修复后",
+    "补充",
+    "在此撰写",
+    "本次统一",
+    "本次物理",
+    "目标公共",
+    "同级场景清单",
+    "待补充",
+    "待填",
+    "issue编号",
+    "占位",
+    "placeholder",
+    "todo",
+    "tbd",
+)
+SCOPE_FILE_EXTS: tuple[str, ...] = (
+    ".py",
+    ".sh",
+    ".json",
+    ".yaml",
+    ".yml",
+    ".toml",
+    ".md",
+    ".txt",
+    ".rst",
+    ".ini",
+    ".cfg",
+)
 _COMPARISON_HEADERS: tuple[tuple[str, str, str], ...] = (
     ("验证场景", "当前表现", "预期表现"),
     ("验证场景", "变更前表现", "变更后表现"),
+)
+_ISSUE_TITLE_RE = re.compile(
+    r"^(bug|feat|refactor|perf)\([a-zA-Z0-9_\-/]+\):\s+.*[\u4e00-\u9fff].*$"
+)
+_PR_TITLE_RE = re.compile(
+    r"^(feat|fix|refactor|perf|docs|test|chore)\([a-zA-Z0-9_\-/]+\):\s+[\u4e00-\u9fff].*$"
 )
 
 
@@ -58,6 +108,35 @@ def _normalize_inline_token(token: str) -> str:
     return unbulleted.strip("`").strip()
 
 
+def _match_fence_open(stripped: str) -> str | None:
+    """Return fence delimiter prefix when stripped line opens a fenced code block."""
+    match = _FENCE_OPEN_RE.match(stripped)
+    if not match:
+        return None
+    marker, rest = match.group(1), match.group(2)
+    if marker[0] == "`" and "`" in rest:
+        return None
+    return marker
+
+
+def _is_fence_close(stripped: str, fence_prefix: str) -> bool:
+    """Return True when stripped line closes the active fenced code block."""
+    return bool(
+        stripped
+        and stripped.startswith(fence_prefix)
+        and not stripped.strip(fence_prefix[0])
+    )
+
+
+def _is_template_placeholder(text: str) -> bool:
+    """Return True when text contains a known angle-bracket contract placeholder."""
+    for inner in _ANGLE_PLACEHOLDER_RE.findall(text):
+        lowered = inner.strip().lower()
+        if any(marker in lowered for marker in _TEMPLATE_PLACEHOLDER_MARKERS):
+            return True
+    return False
+
+
 def extract_contract_field(text: str, key_name: str) -> tuple[bool, str]:
     """Extract raw value (including indented continuation lines) for '- **key_name**：value'."""
     cleaned_text = strip_html_comments(text)
@@ -75,22 +154,33 @@ def extract_contract_field(text: str, key_name: str) -> tuple[bool, str]:
         if inline_val:
             collected.append(inline_val)
 
+        fence_prefix: str | None = None
+        fence_indent = 0
         for next_line in lines[idx + 1 :]:
             stripped = next_line.strip()
+            next_indent = len(next_line) - len(next_line.lstrip(" \t"))
+            if fence_prefix is not None:
+                if not stripped:
+                    collected.append("")
+                    continue
+                collected.append(next_line[min(next_indent, fence_indent) :].rstrip())
+                if _is_fence_close(stripped, fence_prefix):
+                    fence_prefix = None
+                continue
+
             if not stripped:
                 continue
             if (
                 stripped.startswith("#")
                 or stripped.startswith("|")
                 or stripped.startswith("<details")
-                or stripped.startswith("```")
+                or next_indent <= base_indent
             ):
                 break
-            next_indent = len(next_line) - len(next_line.lstrip(" \t"))
-            if next_indent <= base_indent and _TOP_BULLET_KEY_RE.match(next_line):
-                break
-            if next_indent <= base_indent:
-                break
+            opened_fence = _match_fence_open(stripped)
+            if opened_fence is not None:
+                fence_prefix = opened_fence
+                fence_indent = next_indent
             collected.append(stripped)
 
         return True, "\n".join(collected).strip()
@@ -106,6 +196,7 @@ def strip_contract_field(text: str, key_name: str) -> str:
     kept: list[str] = []
     skipping = False
     base_indent = 0
+    fence_prefix: str | None = None
 
     for line in lines:
         if not skipping:
@@ -113,11 +204,17 @@ def strip_contract_field(text: str, key_name: str) -> str:
             if match:
                 skipping = True
                 base_indent = len(match.group(1))
+                fence_prefix = None
                 continue
             kept.append(line)
             continue
 
         stripped = line.strip()
+        if fence_prefix is not None:
+            if _is_fence_close(stripped, fence_prefix):
+                fence_prefix = None
+            continue
+
         if not stripped:
             kept.append(line)
             continue
@@ -130,6 +227,11 @@ def strip_contract_field(text: str, key_name: str) -> str:
         ):
             skipping = False
             kept.append(line)
+            continue
+
+        opened_fence = _match_fence_open(stripped)
+        if opened_fence is not None:
+            fence_prefix = opened_fence
 
     return "\n".join(kept)
 
@@ -147,7 +249,7 @@ def extract_contract_items(text: str, key_name: str) -> tuple[bool, list[str]]:
             continue
         if any(normalized_line.startswith(p) for p in _PLACEHOLDER_PREFIXES):
             continue
-        if normalized_line.startswith("<") and normalized_line.endswith(">"):
+        if _is_template_placeholder(normalized_line):
             continue
 
         for part in re.split(r"[,，、;；]", normalized_line):
@@ -156,7 +258,7 @@ def extract_contract_items(text: str, key_name: str) -> tuple[bool, list[str]]:
                 not item
                 or is_none_declaration(item)
                 or any(item.startswith(p) for p in _PLACEHOLDER_PREFIXES)
-                or (item.startswith("<") and item.endswith(">"))
+                or _is_template_placeholder(item)
             ):
                 continue
             items.append(item)
@@ -164,11 +266,28 @@ def extract_contract_items(text: str, key_name: str) -> tuple[bool, list[str]]:
     return True, items
 
 
+def _normalize_scope_token(token: str) -> str:
+    """Normalize dotted module scopes into slash paths while preserving file extensions."""
+    cleaned = token.split("#", 1)[0].strip()
+    if not cleaned:
+        return ""
+    lowered = cleaned.lower()
+    if "/" in cleaned or "*" in cleaned or lowered.endswith(SCOPE_FILE_EXTS):
+        return cleaned
+    if "." in cleaned and re.match(
+        r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+$", cleaned
+    ):
+        return cleaned.replace(".", "/")
+    return cleaned
+
+
 def extract_scope_paths(scope_items: list[str]) -> list[str]:
     """Extract concrete module or directory path scopes from '目标公共层' items."""
     scopes: list[str] = []
     path_token_re = re.compile(
-        r"([A-Za-z0-9_.\-]+/[A-Za-z0-9_.\-/*]*|[A-Za-z0-9_.\-/]+\.(?:py|sh|json|ya?ml|toml|md))"
+        r"([A-Za-z0-9_.\-]+/[A-Za-z0-9_.\-/*]*"
+        r"|[A-Za-z0-9_.\-/]+\.(?:py|sh|json|ya?ml|toml|md|txt|rst|ini|cfg)\b"
+        r"|\b[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+\b)"
     )
     module_token_re = re.compile(r"^[a-z_][a-z0-9_.]*$")
 
@@ -177,15 +296,101 @@ def extract_scope_paths(scope_items: list[str]) -> list[str]:
         if re.match(r"^[A-Za-z0-9_./\-*]+$", clean) and (
             "/" in clean or "." in clean or module_token_re.match(clean)
         ):
-            scopes.append(clean)
+            normalized = _normalize_scope_token(clean)
+            if normalized and normalized not in scopes:
+                scopes.append(normalized)
             continue
 
         for match in path_token_re.finditer(item):
-            token = match.group(1).split("#", 1)[0].strip()
-            if token and token not in scopes:
-                scopes.append(token)
+            normalized = _normalize_scope_token(match.group(1))
+            if normalized and normalized not in scopes:
+                scopes.append(normalized)
 
     return scopes
+
+
+def _normalize_rel_path(raw: str) -> str:
+    """Normalize separators, leading dot-slash, and trailing wildcard or slash."""
+    cleaned = raw.strip().replace("\\", "/")
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    if cleaned.endswith("/*"):
+        cleaned = cleaned[:-2]
+    return cleaned.rstrip("/")
+
+
+def is_test_file_path(path: str) -> bool:
+    """Return True when file path belongs to a test directory or root test file."""
+    normalized = path.strip().replace("\\", "/")
+    while normalized.startswith("./"):
+        normalized = normalized[2:]
+    parts = [part for part in normalized.split("/") if part]
+    if not parts:
+        return False
+    if any(seg in ("tests", "test") for seg in parts[:-1]):
+        return True
+    return len(parts) == 1 and (
+        parts[0].startswith("test_") or parts[0].endswith("_test.py")
+    )
+
+
+def is_explicit_test_scope(scope: str) -> bool:
+    """Return True when a declared scope explicitly targets test paths."""
+    normalized = scope.strip().replace("\\", "/")
+    while normalized.startswith("./"):
+        normalized = normalized[2:]
+    cleaned = normalized.strip("/*")
+    if not cleaned:
+        return False
+    parts = [part for part in cleaned.split("/") if part]
+    if not parts:
+        return False
+    if parts[0] in ("tests", "test"):
+        return True
+    if len(parts) > 1 and any(seg in ("tests", "test") for seg in parts):
+        return True
+    if "/" not in cleaned and (
+        cleaned.startswith("test_") or cleaned.endswith("_test.py")
+    ):
+        return True
+    return False
+
+
+def path_matches_scope(file_path: str, scope: str) -> bool:
+    """Return True when file_path falls within the normalized scope boundary."""
+    f = _normalize_rel_path(file_path)
+    s = _normalize_rel_path(scope)
+    if not f or not s:
+        return False
+    if "*" in s or "?" in s:
+        return fnmatch.fnmatchcase(f, s)
+    if f == s or f == f"{s}.py" or f.startswith(f"{s}/"):
+        return True
+    if "/" not in s and "." not in s:
+        f_parts = [part for part in f.split("/") if part]
+        if s in f_parts[:-1]:
+            return True
+        if len(f_parts) == 1 and Path(f).stem == s:
+            return True
+    return False
+
+
+def validate_issue_title(title: str) -> bool:
+    """Validate single-line Issue title format, Chinese subject, and 35-char limit."""
+    if not isinstance(title, str) or not title or "\n" in title or "\r" in title:
+        return False
+    if len(title) > 35:
+        return False
+    return bool(_ISSUE_TITLE_RE.fullmatch(title))
+
+
+def validate_pr_title(title: str) -> bool:
+    """Validate single-line PR title format, Chinese verb-object, and 35-char limit."""
+    if not isinstance(title, str) or not title or "\n" in title or "\r" in title:
+        return False
+    if len(title) > 35:
+        return False
+    return bool(_PR_TITLE_RE.fullmatch(title))
 
 
 def _split_markdown_row(line: str) -> list[str]:
@@ -193,8 +398,14 @@ def _split_markdown_row(line: str) -> list[str]:
     row = line.strip()
     if row.startswith("|"):
         row = row[1:]
-    if row.endswith("|") and not row.endswith(r"\|"):
-        row = row[:-1]
+    if row.endswith("|"):
+        backslash_count = 0
+        pos = len(row) - 2
+        while pos >= 0 and row[pos] == "\\":
+            backslash_count += 1
+            pos -= 1
+        if backslash_count % 2 == 0:
+            row = row[:-1]
 
     cells: list[str] = []
     buf: list[str] = []
@@ -268,7 +479,7 @@ def extract_comparison_rows(text: str) -> list[tuple[str, str, str]]:
             continue
 
         if len(cells) == 3 and all(cells):
-            if any(c.startswith("<") and c.endswith(">") for c in cells):
+            if any(_is_template_placeholder(c) for c in cells):
                 continue
             rows.append((cells[0], cells[1], cells[2]))
 

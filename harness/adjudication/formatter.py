@@ -8,6 +8,12 @@ from typing import Any
 from harness.foundation.types import BladeResult, BladeType, Verdict
 
 
+_LOCATION_PATH_RE = re.compile(
+    r"`([A-Za-z0-9_.\-/]+(?:/[A-Za-z0-9_.\-/]*|\.[A-Za-z][A-Za-z0-9]{0,7}))`"
+    r"|(?<![A-Za-z0-9_./\-])([A-Za-z0-9_.\-]+(?:/[A-Za-z0-9_.\-]+)+\.[A-Za-z][A-Za-z0-9]{0,7})(?![A-Za-z0-9_./\-])"
+)
+
+
 class InvertedPyramidFormatter:
     """Formats adjudication results into formal inverted pyramid review reports."""
 
@@ -109,12 +115,24 @@ class InvertedPyramidFormatter:
         return rows
 
     @staticmethod
-    def _extract_primary_location(pr_diff: str) -> str:
-        """Extract modified file path from diff header when available."""
-        matches = re.findall(r"diff --git a/(.+?) b/(.+)", pr_diff)
-        if matches:
-            paths = [f"`{m[1].strip()}`" for m in matches[:3]]
-            return "、".join(paths)
+    def _extract_blade_location(blade: BladeResult, pr_diff: str) -> str:
+        """Extract specific offending file paths from blade diagnostics or single-file diff."""
+        extracted: list[str] = []
+        for text in (blade.fatal_cause or "", *blade.observations):
+            for match in _LOCATION_PATH_RE.finditer(text):
+                candidate = (match.group(1) or match.group(2) or "").strip()
+                if candidate and candidate not in extracted:
+                    extracted.append(candidate)
+        if extracted:
+            return "、".join(f"`{path}`" for path in extracted)
+
+        diff_files: list[str] = []
+        for _, b_path in re.findall(r"diff --git a/(.+?) b/(.+)", pr_diff):
+            cleaned = b_path.strip()
+            if cleaned and cleaned not in diff_files:
+                diff_files.append(cleaned)
+        if len(diff_files) == 1:
+            return f"`{diff_files[0]}`"
         return "待整改模块核心变更点"
 
     def _render_blocking_items(
@@ -124,7 +142,6 @@ class InvertedPyramidFormatter:
     ) -> list[str]:
         """Render P0 -> P1 ordered blocking items with all five mandatory fields."""
         items: list[str] = []
-        location = self._extract_primary_location(pr_diff)
         ordered = sorted(
             failing_blades,
             key=lambda b: 0 if self._is_p0_blade(b) else 1,
@@ -139,6 +156,8 @@ class InvertedPyramidFormatter:
             else:
                 p1_count += 1
                 tag = f"[P1-{p1_count}]"
+
+            location = self._extract_blade_location(b, pr_diff)
 
             raw_title = b.fatal_cause or f"{b.blade.value} 违规"
             title = (

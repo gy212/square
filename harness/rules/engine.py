@@ -5,12 +5,46 @@ import ast
 from dataclasses import dataclass, field
 import importlib
 from pathlib import Path
+import tempfile
 from typing import Any, Sequence
 
 from harness.ast.standard_parser import StandardAstParser
 from harness.config.schema import RuleConfig
 from harness.foundation.exceptions import ArchitectureViolationError
 from harness.foundation.types import Severity, TokenInfo, Violation
+
+_PROJECT_ROOT_MARKERS: tuple[str, ...] = (
+    ".harness.json",
+    ".harness.yaml",
+    ".harness.yml",
+    "harness.json",
+    "harness.yaml",
+    "harness.yml",
+    "pyproject.toml",
+    "pytest.ini",
+    "setup.cfg",
+    "setup.py",
+    ".git",
+)
+_TEST_DIR_NAMES: frozenset[str] = frozenset({"tests", "test"})
+_IGNORED_SCAN_DIRS: frozenset[str] = frozenset(
+    {
+        "__pycache__",
+        ".git",
+        ".hg",
+        ".svn",
+        ".venv",
+        "venv",
+        ".agents",
+        ".claude",
+        "node_modules",
+        "dist",
+        "build",
+        ".pytest_cache",
+        ".mypy_cache",
+        ".ruff_cache",
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -49,6 +83,119 @@ class ArchitectureRule(ABC):
         """Execute architecture inspection on the project context."""
 
 
+def _is_test_filename(name: str) -> bool:
+    """Return True when filename matches test, conftest, or package init naming."""
+    return (
+        name == "__init__.py"
+        or name == "conftest.py"
+        or name.startswith("test_")
+        or name.endswith("_test.py")
+    )
+
+
+def _has_non_test_direct_py(directory: Path) -> bool:
+    """Return True when directory directly contains any non-test Python source file."""
+    try:
+        for child in directory.iterdir():
+            if (
+                child.is_file()
+                and child.suffix == ".py"
+                and not _is_test_filename(child.name)
+            ):
+                return True
+    except OSError:
+        return False
+    return False
+
+
+def _is_explicit_prod_root(directory: Path) -> bool:
+    """Return True when directory holds harness/src subdirectories or non-test root modules."""
+    if (directory / "harness").is_dir() or (directory / "src").is_dir():
+        return True
+    return _has_non_test_direct_py(directory)
+
+
+def _inspect_tree(directory: Path) -> tuple[bool, bool, bool]:
+    """Inspect subtree for production subdirectories, test files, and non-test Python files."""
+    has_prod_subdir = False
+    has_test_py = False
+    has_non_test_py = False
+    stack = [directory]
+    while stack:
+        cur = stack.pop()
+        try:
+            entries = list(cur.iterdir())
+        except OSError:
+            continue
+        for entry in entries:
+            if entry.is_dir():
+                if entry.name in _IGNORED_SCAN_DIRS:
+                    continue
+                if entry.name in ("harness", "src"):
+                    has_prod_subdir = True
+                stack.append(entry)
+            elif entry.is_file() and entry.suffix == ".py":
+                if _is_test_filename(entry.name):
+                    has_test_py = True
+                else:
+                    has_non_test_py = True
+    return has_prod_subdir, has_test_py, has_non_test_py
+
+
+def _resolve_project_root(scan_root: Path) -> Path:
+    """Resolve the effective project root above scan_root via markers or test heuristics."""
+    resolved = scan_root.resolve()
+    if resolved.is_file():
+        resolved = resolved.parent
+
+    temp_root = Path(tempfile.gettempdir()).resolve()
+    if resolved == temp_root:
+        return resolved
+
+    in_temp = temp_root in resolved.parents
+    candidates: list[Path] = []
+    for candidate in (resolved, *resolved.parents):
+        if in_temp and candidate == temp_root:
+            break
+        candidates.append(candidate)
+
+    for candidate in candidates:
+        if any((candidate / marker).exists() for marker in _PROJECT_ROOT_MARKERS):
+            return candidate
+
+    has_prod_subdir, has_test_py, has_non_test_py = _inspect_tree(resolved)
+    scan_is_prod = (
+        (resolved / "harness").is_dir()
+        or (resolved / "src").is_dir()
+        or (resolved / "tests").is_dir()
+        or (resolved / "test").is_dir()
+        or has_prod_subdir
+        or (has_non_test_py and not has_test_py)
+    )
+    test_only_scan = not scan_is_prod and not has_non_test_py
+
+    if not scan_is_prod:
+        for anc in candidates[1:]:
+            if anc == anc.parent or anc.name not in _TEST_DIR_NAMES:
+                continue
+            if (
+                (anc / "harness").is_dir()
+                or (anc / "src").is_dir()
+                or (anc / "tests").is_dir()
+                or (anc / "test").is_dir()
+            ):
+                continue
+            if not _has_non_test_direct_py(anc) or test_only_scan:
+                return anc.parent
+
+    if resolved.name in _TEST_DIR_NAMES:
+        if _is_explicit_prod_root(resolved):
+            return resolved
+        return resolved.parent
+
+    return resolved
+
+
 def build_project_context(
     root_path: Path | str,
     scan_dirs: tuple[str, ...] = ("harness",),
@@ -56,29 +203,12 @@ def build_project_context(
 ) -> ProjectContext:
     """Scan directory trees and build an immutable project context."""
     root = Path(root_path).resolve()
+    project_root = _resolve_project_root(root)
     config = rule_config or RuleConfig()
     parser = StandardAstParser()
     modules: dict[str, ModuleContext] = {}
     test_modules: dict[str, ModuleContext] = {}
     seen_paths: set[Path] = set()
-    test_dir_names = {"tests", "test"}
-
-    ignored_dirs = {
-        "__pycache__",
-        ".git",
-        ".hg",
-        ".svn",
-        ".venv",
-        "venv",
-        ".agents",
-        ".claude",
-        "node_modules",
-        "dist",
-        "build",
-        ".pytest_cache",
-        ".mypy_cache",
-        ".ruff_cache",
-    }
 
     for dir_name in scan_dirs:
         target_dir = root if dir_name in (".", "") else (root / dir_name)
@@ -89,10 +219,13 @@ def build_project_context(
             if py_path in seen_paths:
                 continue
             rel_parts = py_path.relative_to(root).parts
-            if any(part in ignored_dirs for part in rel_parts[:-1]):
+            if any(part in _IGNORED_SCAN_DIRS for part in rel_parts[:-1]):
                 continue
-            is_test_module = root.name in test_dir_names or any(
-                part in test_dir_names for part in rel_parts[:-1]
+            proj_rel_parts = py_path.relative_to(project_root).parts
+            if any(part in _IGNORED_SCAN_DIRS for part in proj_rel_parts[:-1]):
+                continue
+            is_test_module = any(
+                part in _TEST_DIR_NAMES for part in proj_rel_parts[:-1]
             )
             seen_paths.add(py_path)
 
@@ -100,8 +233,13 @@ def build_project_context(
             if not parse_res.syntax_valid or parse_res.tree is None:
                 continue
 
-            rel, mod_name, is_pkg = parser.resolve_module_info(py_path, base_dir=root)
-            if mod_name.startswith("src.") and not (root / "src" / "__init__.py").is_file():
+            rel, mod_name, is_pkg = parser.resolve_module_info(
+                py_path, base_dir=project_root
+            )
+            if (
+                mod_name.startswith("src.")
+                and not (project_root / "src" / "__init__.py").is_file()
+            ):
                 mod_name = mod_name[4:]
             tokens = tuple(parser.get_tokens_from_source(parse_res.raw_code))
 
@@ -120,7 +258,7 @@ def build_project_context(
                 modules[mod_name] = mod_ctx
 
     return ProjectContext(
-        root_path=root,
+        root_path=project_root,
         modules=modules,
         config=config,
         test_modules=test_modules,
@@ -145,6 +283,26 @@ class RuleEngine:
     def register_rules(self, rules: Sequence[ArchitectureRule]) -> None:
         """Register multiple architecture rules."""
         self._rules.extend(rules)
+
+    def default_rules(self) -> list[ArchitectureRule]:
+        """Build the canonical default architecture and test contract rule list."""
+        rules: list[ArchitectureRule] = [
+            self._create_rule("cleanliness_rule", "DocstringRule"),
+            self._create_rule("cleanliness_rule", "CleanlinessRule"),
+            self._create_rule("cleanliness_rule", "PureInitRule"),
+            self._create_rule("cleanliness_rule", "MechanicalSlicingRule"),
+            self._create_rule("fail_fast_rule", "FailFastRule"),
+            self._create_rule("layering_rule", "LayeringRule"),
+            self._create_rule("layering_rule", "CycleDetectionRule"),
+            self._create_rule("layering_rule", "PrivateSymbolRule"),
+            self._create_rule("layering_rule", "PrimitivesRule"),
+            self._create_rule("budget_rule", "ModuleBudgetRule"),
+            self._create_rule("budget_rule", "FunctionBudgetRule"),
+            self._create_rule("anti_cheat_rule", "AntiCheatRule"),
+        ]
+        if self._config.enforce_test_contract:
+            rules.append(self._create_rule("test_contract_rule", "TestContractRule"))
+        return rules
 
     def run(self, context: ProjectContext) -> list[Violation]:
         """Execute all registered rules across the project context."""
@@ -182,25 +340,9 @@ class RuleEngine:
         if self._rules:
             return self.run(ctx)
 
-        rules: list[ArchitectureRule] = [
-            self._create_rule("cleanliness_rule", "DocstringRule"),
-            self._create_rule("cleanliness_rule", "CleanlinessRule"),
-            self._create_rule("cleanliness_rule", "PureInitRule"),
-            self._create_rule("cleanliness_rule", "MechanicalSlicingRule"),
-            self._create_rule("fail_fast_rule", "FailFastRule"),
-            self._create_rule("layering_rule", "LayeringRule"),
-            self._create_rule("layering_rule", "CycleDetectionRule"),
-            self._create_rule("layering_rule", "PrivateSymbolRule"),
-            self._create_rule("layering_rule", "PrimitivesRule"),
-            self._create_rule("budget_rule", "ModuleBudgetRule"),
-            self._create_rule("budget_rule", "FunctionBudgetRule"),
-            self._create_rule("anti_cheat_rule", "AntiCheatRule"),
-        ]
-        if self._config.enforce_test_contract:
-            rules.append(self._create_rule("test_contract_rule", "TestContractRule"))
         violations: list[Violation] = []
-        for r in rules:
-            violations.extend(r.check(ctx))
+        for rule in self.default_rules():
+            violations.extend(rule.check(ctx))
         return sorted(violations, key=lambda v: (v.path, v.lineno, v.rule_name))
 
     def check_layering(self, root_dir: Path | str) -> list[Violation]:
