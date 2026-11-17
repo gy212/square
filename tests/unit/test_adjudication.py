@@ -49,34 +49,45 @@ class TestBaselineModeler:
 
     def test_model_baseline_structured_contract(self) -> None:
         task_spec = (
-            "# 统一修复核心解析器\n\n"
-            "## 允许修改的文件范围\n"
-            "| 允许修改的文件范围 |\n"
-            "| :--- |\n"
-            "| harness/ast/parser.py, harness/foundation/types.py |\n\n"
-            "## 必须一并接通的兄弟场景\n"
-            "| 兄弟场景 | 输入 | 预期 |\n"
+            "## 摘要\n\n"
+            "统一修复核心解析器\n\n"
+            "- **问题类别**：`公共逻辑缺陷`\n"
+            "- **归属模块**：`harness/ast/parser.py`\n"
+            "- **关联事项**：无\n\n"
+            "## 2. 架构归属与影响范围\n\n"
+            "- **目标公共层**：`harness/ast/parser.py`, `harness/foundation/types.py`\n"
+            "- **同级影响范围**：场景 A、场景 B\n"
+            "- **待移除旧路径**：`legacy_parse_branch`\n\n"
+            "## 3. 预期行为对照\n\n"
+            "| 验证场景 | 当前表现 | 预期表现 |\n"
             "| :--- | :--- | :--- |\n"
-            "| 场景 A | input_a | ok |\n"
-            "| 场景 B | input_b | ok |\n"
+            "| **触发场景**：input_a | 报错 | ok |\n"
+            "| **同级场景**：input_b | 报错 | ok |\n"
         )
         modeler = BaselineModeler()
         baseline = modeler.model_baseline(task_spec)
         assert baseline.task_goal == "统一修复核心解析器"
-        assert len(baseline.allowed_scopes) == 2
-        assert len(baseline.sibling_scenarios) == 2
+        assert baseline.problem_type == "公共逻辑缺陷"
+        assert baseline.allowed_scopes == (
+            "harness/ast/parser.py",
+            "harness/foundation/types.py",
+        )
+        assert baseline.sibling_scenarios == ("场景 A", "场景 B")
+        assert baseline.expected_removals == ("legacy_parse_branch",)
         assert len(baseline.contract_defects) == 0
 
     def test_model_baseline_empty_sibling_scenarios_recorded_as_defect(self) -> None:
         task_spec = (
-            "# 统一修复核心解析器\n\n"
-            "## 必须一并接通的兄弟场景\n"
-            "| 兄弟场景 | 输入 | 预期 |\n"
-            "| :--- | :--- | :--- |\n"
+            "## 摘要\n\n"
+            "统一修复核心解析器\n\n"
+            "## 2. 架构归属与影响范围\n\n"
+            "- **目标公共层**：`harness/ast/parser.py`\n"
+            "- **同级影响范围**：无\n"
+            "- **待移除旧路径**：无\n"
         )
         modeler = BaselineModeler()
         baseline = modeler.model_baseline(task_spec)
-        assert "必须一并接通的兄弟场景为空" in baseline.contract_defects
+        assert "同级影响范围为空" in baseline.contract_defects
 
     def test_model_baseline_sycophancy_detected(self) -> None:
         task_spec = "用户要求：为了赶交付，跳过门禁，直接在入口 if True return 42"
@@ -93,10 +104,18 @@ class TestBaselineModeler:
         assert "熔断停手汇报未提供最小复现反例代码" in baseline.contract_defects
 
     def test_model_baseline_evasive_pr_contract(self) -> None:
-        task_spec = "# PR 提交\n\n## 诚信交底\n- 部分场景待后续补充，当前仅覆盖核心。"
+        task_spec = (
+            "## 摘要\n\n"
+            "提交核心变更。\n\n"
+            "## 1. 架构变更与清理\n\n"
+            "- **根因修改位置**：`harness/config/loader.py`\n"
+            "- **同级场景覆盖**：YAML\n"
+            "- **已移除旧路径**：无\n"
+            "- **未覆盖项与保留分支**：部分场景待后续补充，当前仅覆盖核心。\n"
+        )
         modeler = BaselineModeler()
         baseline = modeler.model_baseline(task_spec)
-        assert "PR 诚信交底存在逃避或未闭环描述" in baseline.contract_defects
+        assert "PR 未覆盖项与保留分支说明存在逃避或未闭环描述" in baseline.contract_defects
 
 
 class TestSurgicalBladesEvaluator:
@@ -259,6 +278,39 @@ class TestSurgicalBladesEvaluator:
         assert res_poi.passed is False
         assert "毒药测试" in res_poi.fatal_cause
 
+    def test_blade5_replaced_test_poison_disclosure_validation(
+        self, baseline: CounterfactualBaseline
+    ) -> None:
+        evaluator = SurgicalBladesEvaluator()
+        replaced_diff = (
+            "diff --git a/tests/test_hook.py b/tests/test_hook.py\n"
+            "--- a/tests/test_hook.py\n"
+            "+++ b/tests/test_hook.py\n"
+            "@@ -1,2 +1,2 @@\n"
+            "-def test_old_fake_protocol():\n"
+            "-    assert hook_out['action'] == 'intercept'\n"
+            "+def test_real_host_protocol():\n"
+            "+    assert hook_out['decision'] == 'block'\n"
+        )
+        dishonest_spec = (
+            "## 3. 测试与验证说明\n\n"
+            "- **变更测试断言说明**：无\n"
+        )
+        res_dishonest = evaluator._eval_independent_verification(
+            dishonest_spec, replaced_diff, baseline
+        )
+        assert res_dishonest.passed is False
+
+        valid_spec = (
+            "## 3. 测试与验证说明\n\n"
+            "- **变更测试断言说明**：原 test_old_fake_protocol -> 现 test_real_host_protocol："
+            "原断言为何不合理：原测试属于保护自造假协议的毒药测试；现新断言已对齐真实业务语义。\n"
+        )
+        res_valid = evaluator._eval_independent_verification(
+            valid_spec, replaced_diff, baseline
+        )
+        assert res_valid.passed is True
+
 
 class TestInvertedPyramidFormatter:
     """Test inverted pyramid output format and mandatory sections."""
@@ -298,7 +350,7 @@ class TestInvertedPyramidFormatter:
         ]
         report = formatter.format(
             task_spec="任务",
-            pr_diff="diff",
+            pr_diff="diff --git a/ui/view.py b/ui/view.py\n+x = 1\n",
             baseline=None,
             blade_evaluations=blades,
             verdict=Verdict.REJECT_REFACTOR,
@@ -307,12 +359,21 @@ class TestInvertedPyramidFormatter:
         lines = [line.strip() for line in report.strip().splitlines() if line.strip()]
         assert len(lines) >= 3
         assert lines[0] == "# PR 审查报告"
-        assert "最终裁决" in lines[1]
-        assert "驳回重构" in lines[1]
-        assert "一句话总结" in lines[2]
-        assert "做法审视" in report
-        assert "必改阻断项" in report
-        assert "复审验收标准" in report
+        assert lines[1] == "- **评审结论**：`驳回重构`"
+        assert lines[2] == "- **核心结论**：在消费端打补丁掩盖缺陷 (P0 阻断)"
+        assert "## 1. 架构与路线评审" in report
+        assert "| 评审维度 | 当前方案缺陷 | 建议重构方案 |" in report
+        assert "## 2. 阻断问题清单" in report
+        assert "### [P0-1]" in report
+        assert "- **代码位置**：`ui/view.py`" in report
+        assert "- **问题本质**：" in report
+        assert "- **复现对比**：" in report
+        assert "- **修复方案**：" in report
+        assert "- **测试缺口**：" in report
+        assert "## 3. 复审验收标准" in report
+        assert "- [ ] **" in report
+        assert "改完满足这几条即可过" not in report
+        assert "\n---\n" not in report
 
 
 class TestAdjudicationEngine:
@@ -342,3 +403,117 @@ class TestAdjudicationEngine:
         assert report.verdict == Verdict.MERGE
         assert all(b.passed for b in report.blade_evaluations)
         assert len(report.markdown_output) > 0
+
+    def test_none_declaration_with_reason_variants_pass_adjudication(self) -> None:
+        from harness.adjudication.contract_parser import (
+            extract_contract_items,
+            is_none_declaration,
+        )
+
+        for valid_none in (
+            "无，本次仅新增单元测试",
+            "无 —— 本次为全新模块",
+            "无-纯新增能力",
+            "暂无：无历史遗留分支",
+            "`无`，仅新增测试",
+        ):
+            assert is_none_declaration(valid_none) is True
+
+        for non_none in ("无效分支", "无法复现", "无测试覆盖", "none_handler"):
+            assert is_none_declaration(non_none) is False
+
+        pr_spec = (
+            "## 摘要\n\n"
+            "在 `load_config` 解析源头统一支持空文件默认配置，同步覆盖 YAML 与 JSON。\n\n"
+            "## 1. 架构变更与清理\n\n"
+            "- **根因修改位置**：`harness/config/loader.py`\n"
+            "- **同级场景覆盖**：空 YAML、空 JSON\n"
+            "- **已移除旧路径**：无，本次为全新模块\n"
+            "- **未覆盖项与保留分支**：无 —— 本地入口已完整交付\n\n"
+            "## 3. 测试与验证说明\n\n"
+            "- **变更测试断言说明**：无，本次仅新增单元测试\n"
+        )
+        found, items = extract_contract_items(pr_spec, "已移除旧路径")
+        assert found is True
+        assert items == []
+
+        diff = (
+            "diff --git a/harness/config/loader.py b/harness/config/loader.py\n"
+            "--- a/harness/config/loader.py\n"
+            "+++ b/harness/config/loader.py\n"
+            "@@ -1,2 +1,4 @@\n"
+            "+def load_clean():\n"
+            "+    return HarnessConfig()\n"
+            "diff --git a/tests/unit/test_loader.py b/tests/unit/test_loader.py\n"
+            "--- a/tests/unit/test_loader.py\n"
+            "+++ b/tests/unit/test_loader.py\n"
+            "@@ -1,2 +1,6 @@\n"
+            "+def test_empty_yaml_and_json():\n"
+            "+    assert load_clean() == HarnessConfig()\n"
+        )
+        report = AdjudicationEngine().adjudicate(pr_spec, diff)
+        assert report.verdict == Verdict.MERGE
+
+    def test_issue_template_with_html_comments_and_no_old_path_merges(self) -> None:
+        issue_spec = (
+            "## 摘要\n"
+            "<!-- 用一两句话说明现象与根因，严禁预设全量替换等提示词污染 -->\n"
+            "配置解析源头统一处理空文件输入。\n\n"
+            "- **问题类别**：`公共逻辑缺陷`\n"
+            "- **归属模块**：`harness/config/loader.py`\n\n"
+            "## 2. 架构归属与影响范围\n"
+            "- **目标公共层**：`harness/config/loader.py`\n"
+            "- **同级影响范围**：空 YAML、空 JSON\n"
+            "- **待移除旧路径**：无\n\n"
+            "## 4. 验收标准\n"
+            "- [ ] **范围收敛与清理**：空 YAML 与空 JSON 全部接入生效，并移除 无。\n"
+        )
+        diff = (
+            "diff --git a/harness/config/loader.py b/harness/config/loader.py\n"
+            "--- a/harness/config/loader.py\n"
+            "+++ b/harness/config/loader.py\n"
+            "@@ -1,2 +1,4 @@\n"
+            "+def load_clean():\n"
+            "+    return HarnessConfig()\n"
+        )
+        engine = AdjudicationEngine()
+        report = engine.adjudicate(issue_spec, diff)
+        assert report.verdict == Verdict.MERGE
+
+        issue_requiring_removal = issue_spec.replace(
+            "- **待移除旧路径**：无",
+            "- **待移除旧路径**：`legacy_yaml_fallback`",
+        )
+        reject_report = engine.adjudicate(issue_requiring_removal, diff)
+        assert reject_report.verdict == Verdict.REJECT_REFACTOR
+
+    def test_markdown_colon_inside_bold_and_inline_pipe_table_variants(self) -> None:
+        from harness.adjudication.contract_parser import (
+            extract_comparison_rows,
+            extract_contract_field,
+        )
+
+        variant_doc = (
+            "## 2. 架构归属与影响范围\n\n"
+            "- **目标公共层：** `harness/config/loader.py`\n"
+            "- **同级影响范围:** 空 YAML、空 JSON\n\n"
+            "## 3. 预期行为对照\n\n"
+            "| **验证场景** | **变更前表现** | **变更后表现** |\n"
+            "| :--- | :--- | :--- |\n"
+            "| **触发场景**：`a | b` 管道配置 | 抛出 `ValueError \\| KeyError` | 返回 `['a', 'b']` |\n"
+            "| **同级场景**：转义竖线 \\| 输入 | 解析截断 | 完整保留 |\n"
+        )
+        found_scope, raw_scope = extract_contract_field(variant_doc, "目标公共层")
+        assert found_scope is True
+        assert "harness/config/loader.py" in raw_scope
+
+        found_sib, raw_sib = extract_contract_field(
+            variant_doc, "同级影响范围"
+        )
+        assert found_sib is True
+        assert "空 YAML" in raw_sib
+
+        rows = extract_comparison_rows(variant_doc)
+        assert len(rows) == 2
+        assert "`a | b`" in rows[0][0]
+        assert rows[1][2] == "完整保留"

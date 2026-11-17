@@ -164,10 +164,10 @@ def test_t1_f7_pre_align_scope_contract() -> None:
     issue_spec = Path("/home/square/specs/issue_contract.md").read_text(
         encoding="utf-8"
     )
-    assert "## 2. 抽象层级与连带作用域" in issue_spec
-    assert "应修改的公共层" in issue_spec
-    assert "必须一并接通的兄弟场景" in issue_spec
-    assert "必须清理的旧路径" in issue_spec
+    assert "## 2. 架构归属与影响范围" in issue_spec
+    assert "目标公共层" in issue_spec
+    assert "同级影响范围" in issue_spec
+    assert "待移除旧路径" in issue_spec
 
 
 def test_t1_f7_multi_meaning_full_statement() -> None:
@@ -328,13 +328,13 @@ def test_t1_f9_sibling_scenarios_must_be_tested(
 ) -> None:
     """F9.3: PR verification requires both trigger scenario and sibling scenarios."""
     valid_pr = sample_spec_snippets["pr_contract_valid"]
-    assert "空 YAML" in valid_pr
-    assert "兄弟场景: 空 JSON" in valid_pr
+    assert "**触发场景**：空 YAML" in valid_pr
+    assert "**同级场景**：空 JSON" in valid_pr
 
     missing_sibling_pr = valid_pr.replace(
-        "| 兄弟场景: 空 JSON | 抛 JSONDecodeError | 返回默认 HarnessConfig |\n", ""
+        "| **同级场景**：空 JSON | 抛 JSONDecodeError | 返回默认 HarnessConfig |\n", ""
     )
-    assert "兄弟场景: 空 JSON" not in missing_sibling_pr
+    assert "**同级场景**：空 JSON" not in missing_sibling_pr
 
 
 def test_t1_f9_replaced_old_tests_disclosure(
@@ -342,10 +342,11 @@ def test_t1_f9_replaced_old_tests_disclosure(
 ) -> None:
     """F9.4: PR contract mandates disclosure of why modified or replaced old tests changed."""
     valid_pr = sample_spec_snippets["pr_contract_valid"]
-    assert "验证命令与测试变更说明" in valid_pr
+    assert "## 3. 测试与验证说明" in valid_pr
+    assert "变更测试断言说明" in valid_pr
 
     pr_spec = Path("/home/square/specs/pr_contract.md").read_text(encoding="utf-8")
-    assert "被替换旧测试说明" in pr_spec or "测试变更说明" in pr_spec
+    assert "变更测试断言说明" in pr_spec
 
 
 def test_t1_f9_bans_metric_inflation_claims() -> None:
@@ -362,40 +363,45 @@ def test_t1_f9_bans_metric_inflation_claims() -> None:
 def test_t1_f10_issue_contract_schema_validation(
     sample_spec_snippets: Dict[str, str],
 ) -> None:
-    """F10.1: Schema validation for issue_contract.md: requires 4 mandatory sections."""
+    """F10.1: Schema validation for issue_contract.md: requires summary and 4 mandatory sections."""
     text = sample_spec_snippets["issue_contract_valid"]
     mandatory_sections = [
-        "## 1. 现象与根因定位（为什么错）",
-        "## 2. 抽象层级与连带作用域",
-        "## 3. 核心复现对照",
-        "## 4. 交付与验收标准（Done Criteria）",
+        "## 摘要",
+        "## 1. 现象与根因分析",
+        "## 2. 架构归属与影响范围",
+        "## 3. 预期行为对照",
+        "## 4. 验收标准",
     ]
     for sec in mandatory_sections:
         assert sec in text, f"Missing section: {sec}"
-    assert "问题定性" in text
-    assert "一句话本质" in text
+    assert "问题类别" in text
+    assert "归属模块" in text
+    assert "观测现象" in text
+    assert "根因定位" in text
 
 
 def test_t1_f10_pr_contract_schema_validation(
     sample_spec_snippets: Dict[str, str],
 ) -> None:
-    """F10.2: Schema validation for pr_contract.md: requires 3 sections and 4 table rows."""
+    """F10.2: Schema validation for pr_contract.md: requires 4 sections and mandatory disclosure keys."""
     text = sample_spec_snippets["pr_contract_valid"]
     mandatory_sections = [
-        "## 1. 架构破立交底表",
-        "## 2. 核心业务结果前后对比",
-        "## 3. 验证命令与测试变更说明",
+        "## 摘要",
+        "## 1. 架构变更与清理",
+        "## 2. 变更前后行为对照",
+        "## 3. 测试与验证说明",
     ]
     for sec in mandatory_sections:
         assert sec in text, f"Missing section: {sec}"
-    mandatory_rows = [
-        "源头根治位置",
-        "已接通的同级场景",
-        "已删除的旧路径",
-        "保留差异 / 未覆盖项",
+    mandatory_keys = [
+        "根因修改位置",
+        "同级场景覆盖",
+        "已移除旧路径",
+        "未覆盖项与保留分支",
+        "变更测试断言说明",
     ]
-    for row in mandatory_rows:
-        assert row in text, f"Missing table row: {row}"
+    for key in mandatory_keys:
+        assert key in text, f"Missing disclosure key: {key}"
 
 
 def test_t1_f10_review_contract_schema_validation(
@@ -407,21 +413,21 @@ def test_t1_f10_review_contract_schema_validation(
 
 
 def test_t1_f10_issue_title_regex_enforcement() -> None:
-    """F10.4: Issue title enforces type, module prefix, and length <= 35 chars."""
-    pattern = r"^\[(Bug|Refactor|Feat|Perf)\]\[[a-zA-Z0-9_\-/]+\]\s+.+$"
+    """F10.4: Issue title enforces type, scope prefix, and length <= 35 chars."""
+    pattern = r"^(bug|feat|refactor|perf)\([a-zA-Z0-9_\-/]+\):\s+.+$"
     valid_titles = [
-        "[Bug][config] 修复YAML空值降级问题",
-        "[Refactor][rules] 统一直拳规则标准并移除旧路径",
-        "[Feat][perception] 支持快速通道时延SLA压测",
-        "[Perf][ast] 优化TreeSitter语法解析缓存",
+        "bug(config): 修复YAML空值降级问题",
+        "refactor(rules): 统一直拳规则并移除旧路径",
+        "feat(perception): 支持快速通道时延SLA压测",
+        "perf(ast): 优化TreeSitter语法解析缓存",
     ]
     invalid_titles = [
-        "fix a bug in config",
-        "[Issue][config] 缺少前缀类型",
-        "[Bug] 缺少所属模块",
-        "[Bug][config] " + "超长" * 20,
-        "[Bug][rules]缺少空格紧贴着",
-        "[Bug][config]",
+        "fix(config): 不在允许枚举内的类型",
+        "[Bug][config] 旧方括号格式标题",
+        "bug: 缺少所属模块",
+        "bug(config): " + "超长" * 20,
+        "bug(rules):缺少空格紧贴着",
+        "bug(config):",
     ]
     for title in valid_titles:
         assert re.match(pattern, title) and len(title) <= 35, (

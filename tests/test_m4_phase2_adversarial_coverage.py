@@ -29,17 +29,22 @@ from harness.rules.fail_fast_rule import FailFastRule
 
 def test_scope_violation_verdict_demotion() -> None:
     """Remediated: Modifying out-of-scope files produces REJECT_REFACTOR verdict with P0 markdown item."""
-    task_spec = """# Fix core bug
-| 允许修改的文件范围 |
-| :--- |
-| harness/core/ |
+    task_spec = """## 摘要
+
+Fix core bug
+
+## 2. 架构归属与影响范围
+
+- **目标公共层**：`harness/core/`
+- **同级影响范围**：核心子链路
+- **待移除旧路径**：无
 """
     diff = """diff --git a/harness/outside/evil.py b/harness/outside/evil.py
 +x = 1
 """
     engine = AdjudicationEngine()
     report = engine.adjudicate(task_spec, diff)
-    assert "### 🔴 [P0-1] 修改超出已对齐的作用域范围" in report.markdown_output
+    assert "### [P0-1] 修改超出已对齐的作用域范围" in report.markdown_output
     assert report.verdict == Verdict.REJECT_REFACTOR
 
 

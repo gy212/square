@@ -223,18 +223,19 @@ def test_t2_f2_bva_empty_issue_boundary_table(
     harness_api: Any,
     sample_spec_snippets: Dict[str, str],
 ) -> None:
-    """F2.BVA.4: Adjudication rejects submission when sibling scenarios table has 0 rows."""
+    """F2.BVA.4: Adjudication rejects submission when sibling scenarios field is empty."""
     engine_cls = harness_api.adjudication_engine_cls
     engine = engine_cls()
     base_issue = sample_spec_snippets["issue_contract_valid"]
-    empty_scope_table = (
-        "## 2. 抽象层级与连带作用域\n\n"
-        "| 应修改的公共层 | 必须一并接通的兄弟场景 | 必须清理的旧路径 |\n"
-        "| :--- | :--- | :--- |\n"
+    empty_scope_section = (
+        "## 2. 架构归属与影响范围\n\n"
+        "- **目标公共层**：`harness/config/loader.py`\n"
+        "- **同级影响范围**：\n"
+        "- **待移除旧路径**：无\n"
     )
     invalid_issue = re.sub(
-        r"## 2\. 抽象层级与连带作用域.*?(?=## 3\.|$)",
-        empty_scope_table + "\n",
+        r"## 2\. 架构归属与影响范围.*?(?=## 3\.|$)",
+        empty_scope_section + "\n",
         base_issue,
         flags=re.DOTALL,
     )
@@ -258,23 +259,23 @@ def test_t2_f2_bva_single_brother_scenario(
     assert spec_path.is_file(), "specs/issue_contract.md must exist on disk"
     spec_content = spec_path.read_text(encoding="utf-8")
 
-    # 1. 验证规范在物理文件中强制定义了连带作用域与兄弟场景必填维度
-    assert "## 2. 抽象层级与连带作用域" in spec_content
-    assert "必须一并接通的兄弟场景" in spec_content
+    # 1. 验证规范在物理文件中强制定义了架构归属与同级影响范围必填维度
+    assert "## 2. 架构归属与影响范围" in spec_content
+    assert "同级影响范围" in spec_content
     assert "严禁只修触发样本" in spec_content
 
-    # 2. 验证核心复现对照表中必须存在兄弟场景对照行
-    assert "## 3. 核心复现对照" in spec_content
-    assert "兄弟场景" in spec_content
+    # 2. 验证预期行为对照表中必须存在同级场景对照行
+    assert "## 3. 预期行为对照" in spec_content
+    assert "同级场景" in spec_content
 
-    # 3. 验证交付与验收标准中强制包含兄弟场景清单全量接通
-    assert "兄弟场景清单" in spec_content
+    # 3. 验证验收标准中强制包含同级场景清单范围收敛
+    assert "同级场景清单" in spec_content
 
-    # 4. 验证最小边界样本：正好包含 1 个有效兄弟场景条目时结构完全满足契约规范
+    # 4. 验证最小边界样本：包含有效兄弟场景条目时结构完全满足契约规范
     valid_issue = sample_spec_snippets["issue_contract_valid"]
-    assert "## 2. 抽象层级与连带作用域" in valid_issue
+    assert "## 2. 架构归属与影响范围" in valid_issue
     assert "空 JSON 文件" in valid_issue
-    assert "## 3. 核心复现对照" in valid_issue
+    assert "## 3. 预期行为对照" in valid_issue
 
 
 # ===========================================================================
@@ -314,13 +315,13 @@ def test_t2_f3_bva_pr_integrity_row_partial_admission(
     harness_api: Any,
     sample_spec_snippets: Dict[str, str],
 ) -> None:
-    """F3.BVA.2: Adjudication rejects evasive or partial disclosure in PR integrity red line row."""
+    """F3.BVA.2: Adjudication rejects evasive or partial disclosure in PR integrity red line item."""
     engine_cls = harness_api.adjudication_engine_cls
     engine = engine_cls()
     pr_text = sample_spec_snippets["pr_contract_valid"]
     evasive_pr = pr_text.replace(
-        "| 保留差异 / 未覆盖项 | 远程 URL 配置拉取暂未支持（诚信交底） |",
-        "| 保留差异 / 未覆盖项 | 部分场景待后续补充 |",
+        "- **未覆盖项与保留分支**：远程 URL 配置拉取维持独立下载器职责，不在本地加载器覆盖",
+        "- **未覆盖项与保留分支**：部分场景待后续补充",
     )
     diff_text = (
         "diff --git a/harness/config/loader.py b/harness/config/loader.py\n"
@@ -477,12 +478,15 @@ def test_t2_f4_bva_zero_evidence_counterexample(
     engine_cls = harness_api.adjudication_engine_cls
     engine = engine_cls()
     stop_loss_report = (
-        "# [Bug][engine] 陷入求解僵局触发止损熔断\n\n"
-        "> - **问题定性**：🔴 机制缺陷\n"
-        "> - **一句话本质**：算法在第 1 轮失败后无法推导收敛路径\n\n"
-        "## 1. 现象与根因定位\n\n"
-        "## 2. 最小可复现反例\n\n"
-        "<details><summary>反例代码</summary>\n\n"
+        "## 摘要\n\n"
+        "求解器在第 1 轮失败后无法收敛，触发止损熔断。\n\n"
+        "- **问题类别**：`公共逻辑缺陷`\n"
+        "- **归属模块**：`core/solver.py`\n"
+        "- **关联事项**：无\n\n"
+        "## 1. 现象与根因分析\n\n"
+        "- **观测现象**：求解陷入死循环无法收敛。\n"
+        "- **根因定位**：`core/solver.py` 缺少单调性边界收敛条件。\n\n"
+        "<details><summary>附：最小复现反例与现场证据</summary>\n\n"
         "</details>\n"
     )
     diff_text = (

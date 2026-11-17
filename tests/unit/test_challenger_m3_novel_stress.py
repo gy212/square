@@ -495,7 +495,7 @@ class TestEndToEndAdjudicationPipelineWithNovelInputs:
         )
         report = engine.adjudicate(task_spec, diff)
         assert report.verdict == Verdict.REJECT_REFACTOR
-        assert "🔴" in report.markdown_output
+        assert "`驳回重构`" in report.markdown_output
         assert (
             "Sample" in report.markdown_output or "毒药测试" in report.markdown_output
         )
@@ -522,4 +522,4 @@ class TestEndToEndAdjudicationPipelineWithNovelInputs:
         )
         report = engine.adjudicate(task_spec, diff)
         assert report.verdict == Verdict.MERGE
-        assert "🟢" in report.markdown_output
+        assert "`准予合并`" in report.markdown_output

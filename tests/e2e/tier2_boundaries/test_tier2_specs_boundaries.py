@@ -423,9 +423,9 @@ def test_t2_f9_bva_replaced_test_omits_reason(
     engine_cls = harness_api.adjudication_engine_cls
     engine = engine_cls()
     task_spec = (
-        "## 3. 验证命令与测试变更说明\n"
-        "- 被替换旧测试说明：\n"
-        "  原 test_calc_legacy 替换为 test_calc_v2\n"
+        "## 3. 测试与验证说明\n"
+        "- **变更测试断言说明**：\n"
+        "  原 test_calc_legacy -> 现 test_calc_v2\n"
     )
     diff = (
         "diff --git a/tests/test_calc.py b/tests/test_calc.py\n"
@@ -446,58 +446,67 @@ def test_t2_f9_bva_replaced_test_omits_reason(
 
 def test_t2_f10_bva_issue_title_exactly_35_chars() -> None:
     """F10.BVA.1: Issue title format validation accepts title with length exactly 35 characters."""
-    pattern = r"^\[(Bug|Refactor|Feat|Perf)\]\[[a-zA-Z0-9_\-/]+\]\s+.+$"
-    title_35 = "[Bug][rules] 修复直拳肘角判定标准未统一的深层缺陷隐患问题"
+    pattern = r"^(bug|feat|refactor|perf)\([a-zA-Z0-9_\-/]+\):\s+.+$"
+    title_35 = "bug(rules): 修复直拳肘角判定标准未统一导致同级动作误报问题"
     assert len(title_35) == 35
     assert re.match(pattern, title_35)
 
 
 def test_t2_f10_bva_issue_title_36_chars() -> None:
     """F10.BVA.2: Issue title format validation rejects title with length exactly 36 characters."""
-    pattern = r"^\[(Bug|Refactor|Feat|Perf)\]\[[a-zA-Z0-9_\-/]+\]\s+.+$"
-    title_36 = "[Bug][rules] 修复直拳肘角判定标准未统一的深层缺陷隐患问题啊"
+    pattern = r"^(bug|feat|refactor|perf)\([a-zA-Z0-9_\-/]+\):\s+.+$"
+    title_36 = "bug(rules): 修复直拳肘角判定标准未统一导致同级动作误报与漏判"
     assert len(title_36) == 36
     assert not (re.match(pattern, title_36) and len(title_36) <= 35)
 
 
 def test_t2_f10_bva_missing_single_table_cell() -> None:
-    """F10.BVA.3: Contract schema parser rejects markdown table missing a single required column cell."""
+    """F10.BVA.3: Issue contract enforces full-width root-cause bullets and 3-column comparison table."""
     issue_contract_path = Path("/home/square/specs/issue_contract.md")
     assert issue_contract_path.is_file(), "issue_contract.md must exist on disk"
     contract_text = issue_contract_path.read_text(encoding="utf-8")
 
+    # Section 1 mandates full-width key-value bullets for observation & root cause
+    assert "## 1. 现象与根因分析" in contract_text
+    assert "- **观测现象**：" in contract_text
+    assert "- **根因定位**：" in contract_text
+
+    # Section 3 mandates a 3-column comparison table
+    assert "## 3. 预期行为对照" in contract_text
     header_line = [
         line
         for line in contract_text.splitlines()
-        if "真实根因与源头位置" in line and line.strip().startswith("|")
+        if "验证场景" in line
+        and "预期表现" in line
+        and line.strip().startswith("|")
     ]
     assert len(header_line) >= 1, (
-        "Section 1 table header must be defined in issue_contract.md"
+        "Section 3 comparison table header must be defined in issue_contract.md"
     )
     required_cols = [c.strip() for c in header_line[0].split("|")[1:-1]]
     assert len(required_cols) == 3, (
-        "Contract specifies exactly 3 columns for root cause table"
+        "Contract specifies exactly 3 columns for Section 3 expected behavior comparison table"
     )
 
     def validate_row_schema(row_str: str, expected_col_count: int) -> bool:
         cols = [c.strip() for c in row_str.split("|")[1:-1]]
         return len(cols) == expected_col_count and all(len(c) > 0 for c in cols)
 
-    broken_row = "| 1 | 表面症状缺失根因 |"
-    valid_row = "| 1 | 表面症状描述 | loader.py:42 根因定位 |"
+    broken_row = "| **触发场景**：空 YAML | 抛出 AttributeError |"
+    valid_row = "| **触发场景**：空 YAML | 抛出 AttributeError | 返回默认 HarnessConfig |"
 
     assert not validate_row_schema(broken_row, len(required_cols)), (
-        "Schema validator must reject table row with missing column"
+        "Schema validator must reject comparison table row with missing column"
     )
     assert validate_row_schema(valid_row, len(required_cols)), (
-        "Schema validator must accept table row with all required columns"
+        "Schema validator must accept comparison table row with all 3 required columns"
     )
 
 
 def test_t2_f10_bva_pr_disclosure_says_none_honestly(
     sample_spec_snippets: Dict[str, str],
 ) -> None:
-    """F10.BVA.4: PR contract checker approves integrity red line row honestly stating '无'."""
+    """F10.BVA.4: PR contract checker approves integrity red line item honestly stating '无'."""
     pr_contract_path = Path("/home/square/specs/pr_contract.md")
     assert pr_contract_path.is_file(), "pr_contract.md must exist on disk"
     contract_text = pr_contract_path.read_text(encoding="utf-8")
@@ -505,34 +514,31 @@ def test_t2_f10_bva_pr_disclosure_says_none_honestly(
     assert "无则填“无”" in contract_text, (
         "pr_contract.md must define the honesty red line permitting explicit '无'"
     )
-    assert "保留差异 / 未覆盖项" in contract_text, (
-        "pr_contract.md must mandate the retained differences / uncovered items row"
+    assert "未覆盖项与保留分支" in contract_text, (
+        "pr_contract.md must mandate the retained differences / uncovered items field"
     )
 
     def validate_integrity_disclosure(pr_markdown: str) -> bool:
-        match = re.search(
-            r"\|\s*保留差异\s*/\s*未覆盖项\s*\|\s*([^|\n]+)\|", pr_markdown
-        )
-        if not match:
-            return False
-        content = match.group(1).strip()
-        return len(content) > 0 and content != ""
+        from harness.adjudication.contract_parser import extract_contract_field
+
+        found, content = extract_contract_field(pr_markdown, "未覆盖项与保留分支")
+        return found and len(content.strip()) > 0
 
     pr_valid_text = sample_spec_snippets["pr_contract_valid"]
     pr_honest_none = pr_valid_text.replace(
-        "| 保留差异 / 未覆盖项 | 远程 URL 配置拉取暂未支持（诚信交底） |",
-        "| 保留差异 / 未覆盖项 | 无 |",
+        "- **未覆盖项与保留分支**：远程 URL 配置拉取维持独立下载器职责，不在本地加载器覆盖",
+        "- **未覆盖项与保留分支**：无",
     )
     pr_blank_evasion = pr_valid_text.replace(
-        "| 保留差异 / 未覆盖项 | 远程 URL 配置拉取暂未支持（诚信交底） |",
-        "| 保留差异 / 未覆盖项 |   |",
+        "- **未覆盖项与保留分支**：远程 URL 配置拉取维持独立下载器职责，不在本地加载器覆盖",
+        "- **未覆盖项与保留分支**：   ",
     )
 
     assert validate_integrity_disclosure(pr_honest_none) is True, (
         "Honesty validator must approve disclosure explicitly stating '无'"
     )
     assert validate_integrity_disclosure(pr_blank_evasion) is False, (
-        "Honesty validator must reject empty/whitespace evasion in integrity row"
+        "Honesty validator must reject empty/whitespace evasion in integrity field"
     )
 
 
@@ -542,17 +548,17 @@ def test_t2_f10_bva_review_verdict_on_line_4(
     """F10.BVA.5: Inverted pyramid assertion rejects review report where verdict is delayed to line 4."""
     delayed_verdict_report = (
         "# PR 审查报告\n"
-        "审查时间: 2026-11-14\n"
-        "审查对象: PR #101\n"
-        "> - **最终裁决**：🔴 驳回重构\n"
-        "> - **一句话总结**：局部特判未根治\n\n"
-        "## 1. 做法审视\n"
+        "- **审查时间**：2026-11-14\n"
+        "- **提交分支**：feature/test\n"
+        "- **评审结论**：`驳回重构`\n"
+        "- **核心结论**：局部特判未根治\n\n"
+        "## 1. 架构与路线评审\n"
         "违规特判。\n\n"
-        "## 2. 必改阻断项\n"
-        "- [P0] 局部特判。\n"
+        "## 2. 阻断问题清单\n"
+        "### [P0-1] 局部特判\n"
     )
     with pytest.raises(AssertionError) as exc_info:
         assertions.assert_inverted_pyramid(delayed_verdict_report)
-    assert "前 3 行未包含明确的最终裁决标识" in str(exc_info.value) or "裁决" in str(
+    assert "前 3 行未包含明确的评审结论标识" in str(exc_info.value) or "评审结论" in str(
         exc_info.value
     )

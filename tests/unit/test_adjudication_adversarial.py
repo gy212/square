@@ -495,23 +495,26 @@ class TestInvertedPyramidTopThreeLines:
         # Line 1: Title
         assert lines[0] == "# PR 审查报告"
         # Line 2: Verdict
-        assert lines[1].startswith("> - **最终裁决**：")
+        assert lines[1].startswith("- **评审结论**：")
         if verdict == Verdict.REJECT_REFACTOR:
-            assert "🔴" in lines[1]
-            assert "驳回重构" in lines[1]
+            assert "`驳回重构`" in lines[1]
         elif verdict == Verdict.HOLD:
-            assert "🟡" in lines[1]
-            assert "暂不合并" in lines[1]
+            assert "`暂缓合并`" in lines[1]
         else:
-            assert "🟢" in lines[1]
-            assert "直接合并" in lines[1]
-        # Line 3: Fatal Cause
-        assert lines[2] == "> - **一句话总结**：核心致命因果链点破"
+            assert "`准予合并`" in lines[1]
+        # Line 3: Summary
+        assert lines[2] == "- **核心结论**：核心致命因果链点破"
 
-        # Structural sections presence
-        assert "## 1. 做法审视：这样做真的对吗？" in output
-        assert "## 2. 必改阻断项（按 P0/P1 严重度排序，无阻断则省略本节）" in output
-        assert "## 3. 复审验收标准（改完满足这几条即可过）" in output
+        # Structural sections presence aligned with specs/review_contract.md §5
+        assert "## 1. 架构与路线评审" in output
+        assert "\n---\n" not in output
+        if verdict == Verdict.MERGE:
+            assert "## 2. 阻断问题清单" not in output
+            assert "## 3. 复审验收标准" not in output
+        else:
+            assert "## 2. 阻断问题清单" in output
+            assert "## 3. 复审验收标准" in output
+            assert "- [ ] **" in output
 
 
 class TestAdversarialEdgeCases:

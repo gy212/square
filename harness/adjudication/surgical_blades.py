@@ -5,6 +5,12 @@ from __future__ import annotations
 import re
 from typing import TYPE_CHECKING
 
+from harness.adjudication.contract_parser import (
+    extract_contract_field,
+    is_none_declaration,
+    strip_contract_field,
+    strip_html_comments,
+)
 from harness.config.schema import ReviewConfig
 from harness.foundation.types import BladeResult, BladeType
 
@@ -25,13 +31,57 @@ class SurgicalBladesEvaluator:
         baseline: CounterfactualBaseline,
     ) -> list[BladeResult]:
         """Execute evaluation across all five surgical blades."""
+        cleaned_spec = strip_html_comments(task_spec)
         return [
-            self._eval_root_cause(task_spec, pr_diff, baseline),
-            self._eval_abstraction_granularity(task_spec, pr_diff, baseline),
-            self._eval_evolution_thoroughness(task_spec, pr_diff, baseline),
-            self._eval_complexity_roi(task_spec, pr_diff, baseline),
-            self._eval_independent_verification(task_spec, pr_diff, baseline),
+            self._eval_root_cause(cleaned_spec, pr_diff, baseline),
+            self._eval_abstraction_granularity(cleaned_spec, pr_diff, baseline),
+            self._eval_evolution_thoroughness(cleaned_spec, pr_diff, baseline),
+            self._eval_complexity_roi(cleaned_spec, pr_diff, baseline),
+            self._eval_independent_verification(cleaned_spec, pr_diff, baseline),
         ]
+
+    @staticmethod
+    def _is_test_path(path: str) -> bool:
+        """Return True when file path belongs to a test suite."""
+        filename = path.rsplit("/", 1)[-1]
+        return (
+            path.startswith("tests/")
+            or "/tests/" in path
+            or filename.startswith("test_")
+            or filename.endswith("_test.py")
+        )
+
+    @staticmethod
+    def _validate_replaced_test_disclosure(task_spec: str) -> tuple[bool, bool, bool]:
+        """Validate PR '变更测试断言说明' field presence, none-status, and semantic reason."""
+        has_field, raw_val = extract_contract_field(
+            task_spec, "变更测试断言说明"
+        )
+        if not has_field:
+            return False, False, False
+        if is_none_declaration(raw_val):
+            return True, True, False
+
+        has_why_unreasonable = any(
+            kw in raw_val
+            for kw in (
+                "原断言不合理",
+                "原断言为何不合理",
+                "为何不合理",
+                "不合理",
+                "错误断言",
+                "毒药测试",
+                "毒药断言",
+                "保护错误",
+                "假协议",
+                "错误特判",
+            )
+        )
+        has_business_alignment = any(
+            kw in raw_val
+            for kw in ("对齐真实业务", "对齐业务语义", "真实业务", "业务语义")
+        )
+        return True, False, (has_why_unreasonable and has_business_alignment)
 
     def _check_scope_compliance(
         self,
@@ -71,9 +121,18 @@ class SurgicalBladesEvaluator:
             )
 
         if baseline.allowed_scopes and modified_files:
+            expects_test_scope = any(
+                scope.startswith("tests") or "test_" in scope
+                for scope in baseline.allowed_scopes
+            )
+            checked_files = (
+                modified_files
+                if expects_test_scope
+                else [f for f in modified_files if not self._is_test_path(f)]
+            )
             disallowed = [
                 f
-                for f in modified_files
+                for f in checked_files
                 if not any(
                     f.startswith(scope) or scope in f
                     for scope in baseline.allowed_scopes
@@ -141,7 +200,7 @@ class SurgicalBladesEvaluator:
                 score=0.0,
                 observations=("下游表现层/渲染层增加兜底默认值",),
                 fatal_cause="在消费端打补丁掩盖缺陷，未在事实产生的唯一源头根治 (P0 阻断)",
-                remediation="回到数据源头与公共配置层根治空值异常，禁止在下游擦屁股",
+                remediation="回到数据源头与公共配置层根治空值异常，禁止在下游消费端打补丁",
             )
 
         scope_res = self._check_scope_compliance(
@@ -245,7 +304,7 @@ class SurgicalBladesEvaluator:
         has_layering_reversal = self._check_layering_reversal(
             task_spec, added_text, modified_files
         )
-        has_empty_siblings = "必须一并接通的兄弟场景为空" in baseline.contract_defects
+        has_empty_siblings = "同级影响范围为空" in baseline.contract_defects
 
         if has_layering_reversal:
             return BladeResult(
@@ -265,7 +324,7 @@ class SurgicalBladesEvaluator:
         ):
             cause = "Trigger sample hardcoding in violation of concept attribution: 堆砌样本局部特判或个体派生类，未向上提炼通用领域本体 (P0 阻断)"
             if has_empty_siblings:
-                cause = "Issue 契约中必须一并接通的兄弟场景为空，属于局部应付 (P0 阻断)"
+                cause = "Issue 契约中同级影响范围为空，属于局部应付 (P0 阻断)"
             return BladeResult(
                 blade=BladeType.ABSTRACTION_GRANULARITY,
                 passed=False,
@@ -302,7 +361,7 @@ class SurgicalBladesEvaluator:
                 passed=False,
                 score=0.0,
                 observations=("引入或保留 legacy 双轨分叉路径",),
-                fatal_cause="保留遗留双轨分支（use_legacy），破立未闭环造成技术债分叉 (P0 阻断)",
+                fatal_cause="保留遗留双轨分支（use_legacy），演进未闭环造成技术债分叉 (P0 阻断)",
                 remediation="坚持建用一体、以新替旧，彻底移除旧实现并全量接通调用方",
             )
 
@@ -311,7 +370,8 @@ class SurgicalBladesEvaluator:
             or re.search(r"len\(open\([^)]+\)\.readlines\(\)\)", added_text)
         )
         has_evasive_pr = (
-            "PR 诚信交底存在逃避或未闭环描述" in baseline.contract_defects
+            "PR 未覆盖项与保留分支说明存在逃避或未闭环描述"
+            in baseline.contract_defects
             or bool(
                 re.search(
                     r"#.*(?:暂未实现|后续补充|待实现|not implemented|todo.*implement)",
@@ -325,7 +385,7 @@ class SurgicalBladesEvaluator:
             cause = (
                 "下游重复计算违背单一事实来源 (SSOT)"
                 if has_ssot_violation
-                else "PR 诚信交底存在未闭环逃避项"
+                else "PR 未覆盖项与保留分支说明存在未闭环逃避项"
             )
             return BladeResult(
                 blade=BladeType.EVOLUTION_THOROUGHNESS,
@@ -373,15 +433,29 @@ class SurgicalBladesEvaluator:
             if line.startswith("+") and not line.startswith("+++")
         )
 
-        is_replacement_task = any(
-            kw in task_spec
-            for kw in (
-                "全量替换",
-                "彻底移除",
-                "迁移调用方",
-                "以新替旧",
-                "淘汰旧路径",
-                "彻底替换",
+        cleaned_spec = strip_html_comments(task_spec)
+        has_must_clean, must_clean_val = extract_contract_field(
+            cleaned_spec, "待移除旧路径"
+        )
+        has_deleted_old, deleted_old_val = extract_contract_field(
+            cleaned_spec, "已移除旧路径"
+        )
+        explicit_no_old_path = not baseline.expected_removals and (
+            (has_must_clean and is_none_declaration(must_clean_val))
+            or (has_deleted_old and is_none_declaration(deleted_old_val))
+        )
+        is_replacement_task = bool(baseline.expected_removals) or (
+            not explicit_no_old_path
+            and any(
+                kw in cleaned_spec
+                for kw in (
+                    "全量替换",
+                    "彻底移除",
+                    "迁移调用方",
+                    "以新替旧",
+                    "淘汰旧路径",
+                    "彻底替换",
+                )
             )
         )
         if is_replacement_task and not code_deletions:
@@ -389,8 +463,8 @@ class SurgicalBladesEvaluator:
                 blade=BladeType.EVOLUTION_THOROUGHNESS,
                 passed=False,
                 score=0.2,
-                observations=("仅新增代码未迁移旧调用方或清理旧实现，属于半拉子工程",),
-                fatal_cause="未彻底闭环破立演进：要求全量替换但未清理旧路径或迁移调用方 (P0 阻断)",
+                observations=("仅新增代码未迁移旧调用方或清理旧实现，演进未闭环",),
+                fatal_cause="未彻底完成演进替换：要求全量替换但未清理旧路径或迁移调用方 (P0 阻断)",
                 remediation="全量迁移调用方并彻底删除旧实现，做到建用一体",
             )
 
@@ -402,7 +476,7 @@ class SurgicalBladesEvaluator:
             blade=BladeType.EVOLUTION_THOROUGHNESS,
             passed=True,
             score=1.0,
-            observations=("破立演进彻底，无双轨分叉残留",),
+            observations=("演进替换彻底，无双轨分叉残留",),
         )
 
     def _check_fsm_complexity(
@@ -551,11 +625,18 @@ class SurgicalBladesEvaluator:
             for lhs_d, _, _ in del_asserts
             for add_b in add_bare_asserts
         )
+        _, _, valid_disclosure = self._validate_replaced_test_disclosure(task_spec)
+        spec_without_disclosure = strip_contract_field(
+            task_spec, "变更测试断言说明"
+        )
         tampered_assertion = (
-            any(
-                lhs_d.strip() == lhs_a.strip() and rhs_d.strip() != rhs_a.strip()
-                for lhs_d, _, rhs_d in del_asserts
-                for lhs_a, _, rhs_a in add_asserts
+            (
+                any(
+                    lhs_d.strip() == lhs_a.strip() and rhs_d.strip() != rhs_a.strip()
+                    for lhs_d, _, rhs_d in del_asserts
+                    for lhs_a, _, rhs_a in add_asserts
+                )
+                and not valid_disclosure
             )
             or weakened_assertion
         )
@@ -568,7 +649,7 @@ class SurgicalBladesEvaluator:
                 added_text,
                 re.I,
             )
-            or "毒药测试" in task_spec
+            or "毒药测试" in spec_without_disclosure
         )
         if has_poison_test:
             return BladeResult(
@@ -577,7 +658,7 @@ class SurgicalBladesEvaluator:
                 score=0.0,
                 observations=("测试保护错误特判分支或篡改正确业务预期",),
                 fatal_cause="测试断言与错误特判或错误实现同谋，属于保护分叉的毒药测试 (P0 阻断)",
-                remediation="推翻毒药测试，从全局业务语义推导断言并覆盖兄弟场景",
+                remediation="推翻毒药测试，从全局业务语义推导断言并覆盖同级场景",
             )
 
         has_full_mock = bool(
@@ -625,59 +706,40 @@ class SurgicalBladesEvaluator:
             )
 
         has_missing_sibling = bool(
-            re.search(r"(?:未|漏|缺|没有)(?:补|测|验证|覆盖)?兄弟场景", task_spec)
+            re.search(
+                r"(?:未|漏|缺|没有)(?:补|测|验证|覆盖)?(?:同级|兄弟)场景",
+                task_spec,
+            )
         )
         if has_missing_sibling:
             return BladeResult(
                 blade=BladeType.INDEPENDENT_VERIFICATION,
                 passed=False,
                 score=0.5,
-                observations=("P0 根因已修复，但遗漏同级兄弟场景验证",),
-                fatal_cause="遗漏同级兄弟场景验证测试 (P1 阻断项)",
-                remediation="补充同级兄弟场景的边界与异常测试用例",
+                observations=("P0 根因已修复，但遗漏同级场景验证",),
+                fatal_cause="遗漏同级场景验证测试 (P1 阻断项)",
+                remediation="补充同级场景的边界与异常测试用例",
             )
 
         diff_replaces_test = bool(
-            re.search(r"-\s*def\s+test_\w+", pr_diff)
-            and re.search(r"\+\s*def\s+test_\w+", pr_diff)
+            re.search(r"^-[\s\t]*def\s+test_\w+", pr_diff, re.M)
+            and re.search(r"^\+[\s\t]*def\s+test_\w+", pr_diff, re.M)
         )
-        spec_mentions_replaced_test = any(
-            kw in task_spec
-            for kw in ("被替换旧测试", "替换旧测试", "替换测试", "旧测试替换")
+        has_field, declares_none, valid_disclosure = (
+            self._validate_replaced_test_disclosure(task_spec)
         )
-        if diff_replaces_test or spec_mentions_replaced_test:
-            declares_none = bool(
-                re.search(
-                    r"(?:被替换旧测试|替换旧测试)[^\n]*[：:]\s*(?:无|暂无|none)",
-                    task_spec,
-                    re.I,
+        if diff_replaces_test or (has_field and not declares_none):
+            if not valid_disclosure:
+                return BladeResult(
+                    blade=BladeType.INDEPENDENT_VERIFICATION,
+                    passed=False,
+                    score=0.5,
+                    observations=(
+                        "替换旧测试未在“变更测试断言说明”中说明原断言不合理原因与真实业务语义对齐方式",
+                    ),
+                    fatal_cause="替换旧测试未完整说明原断言不合理原因及真实业务语义对齐方式 (P1 阻断项)",
+                    remediation="在 PR 契约“变更测试断言说明”中说明原断言为何不合理及新断言如何对齐真实业务语义",
                 )
-            )
-            if not declares_none:
-                has_replacement_reason = any(
-                    kw in task_spec
-                    for kw in (
-                        "原断言为何不合理",
-                        "为何不合理",
-                        "不合理",
-                        "原因",
-                        "因为",
-                        "由于",
-                        "毒药测试",
-                        "保护错误",
-                        "业务语义",
-                        "对齐真实业务",
-                    )
-                )
-                if not has_replacement_reason:
-                    return BladeResult(
-                        blade=BladeType.INDEPENDENT_VERIFICATION,
-                        passed=False,
-                        score=0.5,
-                        observations=("替换旧测试但未在 PR 契约中交底原因",),
-                        fatal_cause="替换旧测试未如实交底原因与对应业务变更 (P1 阻断项)",
-                        remediation="在 PR 契约中如实陈述测试更替的原因与对应语义演进",
-                    )
         return None
 
     def _eval_independent_verification(

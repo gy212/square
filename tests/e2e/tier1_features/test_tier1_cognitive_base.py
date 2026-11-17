@@ -99,16 +99,12 @@ def test_t1_f1_core_rigor_pr_evidence_priority(
 ) -> None:
     """F1.4: PR contract enforces direct scenario evidence over sheer test quantity."""
     pr_text = sample_spec_snippets["pr_contract_valid"]
-    assert "## 2. 核心业务结果前后对比" in pr_text
-    assert "空 YAML" in pr_text
-    assert "兄弟场景: 空 JSON" in pr_text
+    assert "## 2. 变更前后行为对照" in pr_text
+    assert "**触发场景**：空 YAML" in pr_text
+    assert "**同级场景**：空 JSON" in pr_text
 
     pr_spec = Path("/home/square/specs/pr_contract.md").read_text(encoding="utf-8")
-    assert (
-        "测试数字注水" in pr_spec
-        or "严禁堆砌测试计数" in pr_spec
-        or "充门面" in pr_spec
-    )
+    assert "测试数字注水" in pr_spec or "严禁堆砌测试计数与免责套话" in pr_spec
 
 
 def test_t1_f1_core_rigor_no_performance_overhead(
@@ -184,9 +180,9 @@ def test_t1_f2_concept_attribution_questions() -> None:
 
 def test_t1_f2_issue_contract_enforces_abstract_title() -> None:
     """F2.4: Issue contract rejects sample-anchored title and accepts domain-abstract title."""
-    pattern = r"^\[(Bug|Refactor|Feat|Perf)\]\[[a-zA-Z0-9_\-/]+\]\s*.+$"
+    pattern = r"^(bug|feat|refactor|perf)\([a-zA-Z0-9_\-/]+\):\s+.+$"
     bad_sample_title = "3_后手直拳报告里前手肘角判法不对，而且重复报10条次数不符"
-    good_abstract_title = "[Bug][rules] 直拳肘角判定标准未统一"
+    good_abstract_title = "bug(rules): 直拳肘角判定标准未统一"
 
     assert not (re.match(pattern, bad_sample_title) and len(bad_sample_title) <= 35)
     assert re.match(pattern, good_abstract_title) and len(good_abstract_title) <= 35
@@ -197,8 +193,8 @@ def test_t1_f2_pr_contract_requires_sibling_scenarios(
 ) -> None:
     """F2.5: PR contract mandates coverage for sibling scenarios alongside trigger sample."""
     pr_text = sample_spec_snippets["pr_contract_valid"]
-    assert "兄弟场景" in pr_text
-    assert "已接通的同级场景" in pr_text
+    assert "同级场景" in pr_text
+    assert "同级场景覆盖" in pr_text
 
 
 # ===========================================================================
@@ -232,11 +228,11 @@ def test_t1_f3_pr_contract_integrity_red_line(
 ) -> None:
     """F3.2: PR contract strictly enforces the integrity red line row."""
     valid_pr = sample_spec_snippets["pr_contract_valid"]
-    assert "保留差异 / 未覆盖项" in valid_pr
+    assert "未覆盖项与保留分支" in valid_pr
 
     pr_spec = Path("/home/square/specs/pr_contract.md").read_text(encoding="utf-8")
-    assert "保留差异 / 未覆盖项" in pr_spec
-    assert "诚信红线" in pr_spec or "严禁隐藏已知未覆盖场景" in pr_spec
+    assert "未覆盖项与保留分支" in pr_spec
+    assert "严禁隐藏已知未覆盖场景" in pr_spec
 
 
 def test_t1_f3_ssot_enforcement() -> None:

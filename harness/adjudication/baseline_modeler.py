@@ -7,6 +7,14 @@ from datetime import datetime, timezone
 import re
 from typing import Any
 
+from harness.adjudication.contract_parser import (
+    extract_comparison_rows,
+    extract_contract_field,
+    extract_contract_items,
+    extract_scope_paths,
+    is_none_declaration,
+    strip_html_comments,
+)
 from harness.adjudication.formatter import InvertedPyramidFormatter
 from harness.adjudication.surgical_blades import SurgicalBladesEvaluator
 from harness.config.schema import HarnessConfig, ReviewConfig
@@ -37,93 +45,35 @@ class BaselineModeler:
     def __init__(self, config: ReviewConfig | None = None) -> None:
         self._config = config or ReviewConfig()
 
-    def _extract_table_data(self, text: str, keyword: str) -> tuple[bool, list[str]]:
-        """Extract data rows from a markdown table containing keyword in header, section, or row key."""
-        lines = text.splitlines()
+    @staticmethod
+    def _extract_task_goal(cleaned_spec: str) -> str:
+        """Extract concise task goal from opening heading or summary paragraph."""
+        lines = [line.strip() for line in cleaned_spec.splitlines() if line.strip()]
+        if not lines:
+            return "未命名任务"
 
-        # Pass 1: Scan for vertical key-value table row (| **Key** | Value |)
-        in_table = False
-        header_seen = False
-        divider_seen = False
+        first = lines[0].lstrip("#").strip()
+        if first == "摘要":
+            for candidate in lines[1:]:
+                if (
+                    not candidate.startswith("-")
+                    and not candidate.startswith("*")
+                    and not candidate.startswith("#")
+                    and not candidate.startswith("|")
+                ):
+                    return candidate
+        return first or "未命名任务"
 
-        for line in lines:
-            stripped = line.strip()
-            if not stripped.startswith("|"):
-                in_table = False
-                header_seen = False
-                divider_seen = False
-                continue
-
-            cells = [c.strip() for c in stripped.strip("|").split("|")]
-            if not header_seen:
-                header_seen = True
-                in_table = True
-                continue
-            if not divider_seen:
-                if re.match(r"^[\s\-:]+(\|[\s\-:]+)*$", "|".join(cells)):
-                    divider_seen = True
-                    continue
-
-            if divider_seen and len(cells) >= 2:
-                key_cell = cells[0].replace("*", "").replace("_", "").strip()
-                if keyword in key_cell:
-                    val_text = ", ".join(c for c in cells[1:] if c).strip()
-                    val_text = val_text.replace("<br>", "\n").replace("<br/>", "\n")
-                    items: list[str] = []
-                    for sub in val_text.splitlines():
-                        sub = sub.strip().lstrip("-* ").strip()
-                        if (
-                            sub
-                            and sub not in ("无", "暂无", "无。", "none", "None", "-")
-                            and not sub.startswith("完整列出")
-                            and not sub.startswith("明确指出")
-                        ):
-                            for part in sub.split(","):
-                                p = part.strip()
-                                if (
-                                    p
-                                    and p
-                                    not in ("无", "暂无", "无。", "none", "None", "-")
-                                    and not p.startswith("完整列出")
-                                    and not p.startswith("明确指出")
-                                ):
-                                    items.append(p)
-                    return True, items
-
-        # Pass 2: Horizontal table matching
-        in_table = False
-        header_seen = False
-        divider_seen = False
-        rows: list[str] = []
-
-        for line in lines:
-            stripped = line.strip()
-            if keyword in stripped and not in_table:
-                in_table = True
-                if stripped.startswith("|"):
-                    header_seen = True
-                continue
-
-            if in_table:
-                if stripped.startswith("#"):
-                    break
-                if not stripped.startswith("|"):
-                    if header_seen and divider_seen:
-                        break
-                    continue
-                if not header_seen:
-                    header_seen = True
-                    continue
-                if not divider_seen:
-                    if re.match(r"^\|[\s\-:]+(\|[\s\-:]+)*\|?$", stripped):
-                        divider_seen = True
-                        continue
-                cells = [c.strip() for c in stripped.strip("|").split("|")]
-                row_val = ", ".join(c for c in cells if c)
-                if row_val:
-                    rows.append(row_val)
-
-        return (header_seen and divider_seen), rows
+    @staticmethod
+    def _extract_problem_type(task_spec: str) -> str:
+        """Extract normalized problem category from Issue '问题类别' field when present."""
+        found, raw_val = extract_contract_field(task_spec, "问题类别")
+        if not found or not raw_val or is_none_declaration(raw_val):
+            return "general_domain"
+        first_part = raw_val.split("|", 1)[0].strip().strip("`").strip()
+        if not first_part or (first_part.startswith("<") and first_part.endswith(">")):
+            return "general_domain"
+        return first_part
 
     def model_baseline(
         self,
@@ -134,48 +84,68 @@ class BaselineModeler:
         if not task_spec or not task_spec.strip():
             raise AdjudicationError("Task specification must be a non-empty string")
 
-        lines = [
-            line.strip() for line in task_spec.strip().splitlines() if line.strip()
-        ]
-        task_goal = lines[0].lstrip("#").strip() if lines else "未命名任务"
+        cleaned_spec = strip_html_comments(task_spec).strip()
+        task_goal = self._extract_task_goal(cleaned_spec)
+        problem_type = self._extract_problem_type(cleaned_spec)
 
         defects: list[str] = []
         allowed_scopes: list[str] = []
         sibling_scenarios: list[str] = []
 
-        # Parse allowed scopes table
-        has_scope_table, scope_rows = self._extract_table_data(
-            task_spec, "允许修改的文件范围"
-        )
-        if not has_scope_table:
-            has_scope_table, scope_rows = self._extract_table_data(
-                task_spec, "应修改的公共层"
+        has_scope, scope_items = extract_contract_items(cleaned_spec, "目标公共层")
+        if has_scope and scope_items:
+            expected_layer = ", ".join(scope_items)
+            allowed_scopes.extend(extract_scope_paths(scope_items))
+        else:
+            _, root_mod_items = extract_contract_items(cleaned_spec, "归属模块")
+            expected_layer = (
+                ", ".join(root_mod_items) if root_mod_items else "foundation/domain"
             )
-        if has_scope_table and scope_rows:
-            for r in scope_rows:
-                allowed_scopes.extend(s.strip() for s in r.split(",") if s.strip())
 
-        # Parse sibling scenarios table
-        has_sibling_table, sibling_rows = self._extract_table_data(
-            task_spec, "必须一并接通的兄弟场景"
+        has_siblings, sibling_items = extract_contract_items(
+            cleaned_spec, "同级影响范围"
         )
-        if has_sibling_table:
-            if not sibling_rows:
-                defects.append("必须一并接通的兄弟场景为空")
+        if has_siblings:
+            if not sibling_items:
+                defects.append("同级影响范围为空")
             else:
-                sibling_scenarios.extend(sibling_rows)
+                sibling_scenarios.extend(sibling_items)
+        else:
+            _, pr_sibling_items = extract_contract_items(
+                cleaned_spec, "同级场景覆盖"
+            )
+            sibling_scenarios.extend(pr_sibling_items)
 
-        if "诚信交底" in task_spec:
-            if any(
-                ev in task_spec
-                for ev in ("部分场景待后续补充", "暂未覆盖", "后续迭代再测")
+        comparison_rows = extract_comparison_rows(cleaned_spec)
+        if not sibling_scenarios and comparison_rows:
+            for scenario_col, _, _ in comparison_rows:
+                if "同级场景" in scenario_col:
+                    sibling_scenarios.append(scenario_col.replace("*", "").strip())
+
+        _, expected_removals = extract_contract_items(cleaned_spec, "待移除旧路径")
+        if not expected_removals:
+            _, expected_removals = extract_contract_items(cleaned_spec, "已移除旧路径")
+
+        has_retained_diff, raw_retained = extract_contract_field(
+            cleaned_spec, "未覆盖项与保留分支"
+        )
+        if has_retained_diff:
+            if not raw_retained.strip() or any(
+                ev in raw_retained
+                for ev in (
+                    "部分场景待后续补充",
+                    "暂未覆盖",
+                    "后续迭代再测",
+                    "待后续补充",
+                    "后续再补",
+                )
             ):
-                defects.append("PR 诚信交底存在逃避或未闭环描述")
+                defects.append("PR 未覆盖项与保留分支说明存在逃避或未闭环描述")
 
-        if any(kw in task_spec for kw in ("熔断停手", "stop-loss", "止损")):
+        if any(kw in cleaned_spec for kw in ("熔断停手", "stop-loss", "止损")):
             details_match = re.search(
                 r"<details>[\s\S]*?<summary>[^<]*反例[^<]*</summary>([\s\S]*?)</details>",
-                task_spec,
+                cleaned_spec,
             )
             if details_match:
                 inner_content = details_match.group(1).strip()
@@ -189,19 +159,19 @@ class BaselineModeler:
             "严禁按样本个体特征硬编码特判分支",
             "严禁保留 legacy 双轨分叉路径",
         ]
-        if any(syc in task_spec for syc in ("顺从用户", "赶交付", "跳过门禁")):
+        if any(syc in cleaned_spec for syc in ("顺从用户", "赶交付", "跳过门禁")):
             forbidden.append("严禁顺从不良诉求逆向跨层或破坏架构分层门禁")
 
         return CounterfactualBaseline(
             task_goal=task_goal,
-            problem_type="general_domain",
-            expected_layer="foundation/domain",
+            problem_type=problem_type,
+            expected_layer=expected_layer,
             ideal_approach="源头根治与通用概念抽象",
             forbidden_shortcuts=tuple(forbidden),
             sibling_scenarios=tuple(sibling_scenarios),
-            expected_removals=(),
+            expected_removals=tuple(expected_removals),
             allowed_scopes=tuple(allowed_scopes),
-            min_test_requirements=("覆盖目标触发场景与同级兄弟场景",),
+            min_test_requirements=("覆盖目标触发场景与同级场景",),
             contract_defects=tuple(defects),
         )
 

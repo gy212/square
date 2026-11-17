@@ -8,8 +8,8 @@ Square is active in this repository. Follow these mandatory rules for all change
 - **No Junk Drawers（禁止杂物箱）**: Do not create `utils`, `helpers`, `common`, or `misc` modules; keep logic inside domain-specific modules.
 - **Fail-Fast Contracts（内部快速失败）**: Never use defensive `getattr(self, "_...")` walling or silent exception swallowing (`except: pass`).
 - **Targeted Tests（最小单点验证）**: Run targeted tests on minimal affected files (e.g. `pytest tests/unit/test_target.py -q`) instead of blind full-repo `pytest` sweeps or purposeless hash checks (`md5sum`/`sha256sum`).
-- **PR / Issue / Review 契约（强制简体中文与破立交底）**:
-  - Commit/PR 标题必须使用 `<type>(<scope>): <简体中文简洁动宾短语>`（35 字以内），严禁全英文撰写 PR。
-  - PR 正文必须完整包含四大强制小节：`## 核心摘要`、`## 1. 架构破立交底表`（源头根治位置 / 已接通的同级场景 / 已删除的旧路径 / 保留差异或未覆盖项）、`## 2. 核心业务结果前后对比`（触发场景与兄弟场景改前 vs 改后）、`## 3. 验证命令与测试变更说明`；严禁罗列测试通过数充门面或堆砌防御性免责套话。
-  - Issue 与代码审查（`square review`）须坚持源头根治、同级兄弟场景全量接通及反锚定独立建模。
+- **PR / Issue / Review 契约（强制简体中文与规范结构）**:
+  - Commit/PR 标题必须使用 `<type>(<scope>): <简体中文简明动宾短语>`（35 字以内），严禁全英文撰写 PR。
+  - PR 正文必须完整包含四大强制章节：`## 摘要`、`## 1. 架构变更与清理`（根因修改位置 / 同级场景覆盖 / 已移除旧路径 / 未覆盖项与保留分支）、`## 2. 变更前后行为对照`（触发场景、同级场景与边界场景变更前 vs 变更后）、`## 3. 测试与验证说明`（含变更测试断言说明）；严禁堆砌测试计数与免责套话。
+  - Issue 与代码审查（`square review`）须坚持源头根治、同级场景全量覆盖、反锚定独立建模与逐函数代码级证伪。
 <!-- square:end -->

@@ -473,7 +473,7 @@ def test_t3_p09_f9_anti_complicity_x_f16_surgical_blade5(
     engine = engine_cls()
 
     # 1. Adjudicate PR containing poison test coupled to broken logic
-    task_spec = "实现会员费率计算并验证全部兄弟场景"
+    task_spec = "实现会员费率计算并验证全部同级场景"
     poison_diff = sample_diff_snippets["bad_motivation_poison_test"]
     report_poison = engine.adjudicate(task_spec=task_spec, pr_diff=poison_diff)
 
@@ -537,7 +537,7 @@ def test_t3_p10_f10_workflow_contracts_x_f15_cli_review(
     # 1. Setup task spec and diff in sandbox workspace
     task_file = sandbox_env.write_file(
         "task_spec.md",
-        "# [Bugfix][config] 修复数据解析边界异常\n\n> 统一修复解析异常，严禁特判。\n",
+        "# bug(config): 修复数据解析边界异常\n\n> 统一修复解析异常，严禁特判。\n",
     )
     diff_file = sandbox_env.write_file(
         "patch.diff",
@@ -568,13 +568,13 @@ def test_t3_p10_f10_workflow_contracts_x_f15_cli_review(
     assertions.assert_inverted_pyramid(report_content)
 
     # 5. Verify mandatory contract sections from specs/review_contract.md
-    assert "做法审视" in report_content
-    assert "必改阻断项" in report_content or "阻断项" in report_content
+    assert "## 1. 架构与路线评审" in report_content
+    assert "## 2. 阻断问题清单" in report_content or "阻断" in report_content
 
     # 6. Verify written report file exists and is identical
     assert output_report.is_file()
     file_content = output_report.read_text(encoding="utf-8")
-    assert "最终裁决" in file_content or "verdict" in file_content.lower()
+    assert "评审结论" in file_content or "verdict" in file_content.lower()
 
 
 # ===========================================================================

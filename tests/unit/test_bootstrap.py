@@ -57,6 +57,22 @@ class TestBootstrapInitProject:
             assert "utils" in content
             assert "getattr" in content
             assert "targeted tests" in content.lower()
+            assert "## 摘要" in content
+            assert "## 1. 架构变更与清理" in content
+            assert "根因修改位置" in content
+            assert "同级场景覆盖" in content
+            assert "已移除旧路径" in content
+            assert "未覆盖项与保留分支" in content
+            assert "## 2. 变更前后行为对照" in content
+            assert "## 3. 测试与验证说明" in content
+            assert "变更测试断言说明" in content
+
+        repo_root = Path(__file__).resolve().parents[2]
+        managed_block = (tmp_path / "CLAUDE.md").read_text(encoding="utf-8").strip()
+        assert managed_block in (repo_root / "AGENTS.md").read_text(encoding="utf-8")
+        assert managed_block == (repo_root / "CLAUDE.md").read_text(
+            encoding="utf-8"
+        ).strip()
 
         agy_hooks = json.loads(
             (tmp_path / ".agents" / "hooks.json").read_text(encoding="utf-8")

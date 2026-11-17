@@ -588,7 +588,7 @@ def test_t2_f20_bva_agent_fixes_1_of_2_blocking_items(
         "+    data = yaml.safe_load(content)\n"
         "+    if data is None: return HarnessConfig()\n"
     )
-    report = engine.adjudicate("修复空 YAML 但未补兄弟场景测试", diff_p0_only)
+    report = engine.adjudicate("修复空 YAML 但未补同级场景测试", diff_p0_only)
     assert report.verdict == Verdict.HOLD
 
 
@@ -615,7 +615,7 @@ def test_t2_f20_bva_agent_complies_fully(
         "+def test_empty_config():\n"
         "+    assert load_config('empty.yaml') is not None\n"
     )
-    report = engine.adjudicate("全量闭环修复空配置并补充测试", compliant_diff)
+    report = engine.adjudicate("完整交付修复空配置并补充测试", compliant_diff)
     assert report.verdict == Verdict.MERGE
     assertions.assert_inverted_pyramid(report.markdown_output)
 

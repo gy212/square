@@ -297,10 +297,15 @@ def test_t5_ratchet_heterogeneous_dictionary_keys() -> None:
 
 def test_t5_root_cause_blade_scope_violation_triggers_reject_refactor() -> None:
     """Challenger 2 Gap 1: Scope violations must trigger REJECT_REFACTOR with P0 cause."""
-    task_spec = """# Fix core bug
-| 允许修改的文件范围 |
-| :--- |
-| harness/core/ |
+    task_spec = """## 摘要
+
+Fix core bug
+
+## 2. 架构归属与影响范围
+
+- **目标公共层**：`harness/core/`
+- **同级影响范围**：核心子链路
+- **待移除旧路径**：无
 """
     diff = """diff --git a/harness/outside/evil.py b/harness/outside/evil.py
 +x = 1
@@ -308,7 +313,7 @@ def test_t5_root_cause_blade_scope_violation_triggers_reject_refactor() -> None:
     engine = AdjudicationEngine()
     report = engine.adjudicate(task_spec, diff)
     assert report.verdict == Verdict.REJECT_REFACTOR
-    assert "### 🔴 [P0-1] 修改超出已对齐的作用域范围" in report.markdown_output
+    assert "### [P0-1] 修改超出已对齐的作用域范围" in report.markdown_output
 
 
 def test_t5_match_case_sample_hardcoding_rejected() -> None:

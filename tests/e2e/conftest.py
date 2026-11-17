@@ -511,60 +511,78 @@ def sample_spec_snippets() -> Dict[str, str]:
     """提供契约文档（Issue/PR/Review）的标准范例。"""
     return {
         "issue_contract_valid": (
-            "# [Bugfix][config] 修复 YAML 解析器缺失空值默认降级的问题\n\n"
-            "> - **问题定性**：🟠 机制缺失\n"
-            "> - **一句话本质**：配置加载器在遇到空内容时抛出 AttributeError 而非降级默认配置\n"
-            "> - **关联上下文**：harness/config/loader.py\n\n"
-            "## 1. 现象与根因定位（为什么错）\n\n"
-            "| 问题点 | 表面症状 | 真实根因与源头位置 |\n"
+            "## 摘要\n\n"
+            "配置加载器遇到空文件或纯注释文件时未在解析源头返回默认配置对象，导致上层读取属性时直接抛出 AttributeError。\n\n"
+            "- **问题类别**：`公共逻辑缺陷`\n"
+            "- **归属模块**：`harness/config/loader.py`\n"
+            "- **关联事项**：无\n\n"
+            "## 1. 现象与根因分析\n\n"
+            "- **观测现象**：在传入空 YAML 配置文件时，进程在启动阶段抛出 AttributeError 异常退出。\n"
+            "- **根因定位**：[`harness/config/loader.py#L42`](file:///home/square/harness/config/loader.py#L42) —— `yaml.safe_load` 对空内容返回 `None`，加载器未在源头将其归一为空字典就直接取字段。\n\n"
+            "## 2. 架构归属与影响范围\n\n"
+            "- **目标公共层**：`harness/config/loader.py`\n"
+            "- **同级影响范围**：空 JSON 文件、纯注释 YAML 文件\n"
+            "- **待移除旧路径**：无\n\n"
+            "## 3. 预期行为对照\n\n"
+            "| 验证场景 | 当前表现 | 预期表现 |\n"
             "| :--- | :--- | :--- |\n"
-            "| 1 | 空配置文件导致崩溃 | loader.py:42 未检查 yaml.safe_load 的 None 返回值 |\n\n"
-            "## 2. 抽象层级与连带作用域\n\n"
-            "| 应修改的公共层 | 必须一并接通的兄弟场景 | 必须清理的旧路径 |\n"
-            "| :--- | :--- | :--- |\n"
-            "| ConfigLoader | 空 JSON 文件、纯注释 YAML 文件 | 无 |\n\n"
-            "## 3. 核心复现对照\n\n"
-            "| 场景 | 改前现状 | 改后预期行为 |\n"
-            "| :--- | :--- | :--- |\n"
-            "| 空 YAML 文件 | 抛出 AttributeError | 返回默认 HarnessConfig |\n"
-            "| 纯注释 YAML | 抛出 AttributeError | 返回默认 HarnessConfig |\n\n"
-            "## 4. 交付与验收标准（Done Criteria）\n"
-            "- [ ] 空 YAML 文件返回默认配置对象\n"
-            "- [ ] 纯注释 YAML 文件返回默认配置对象\n"
-            "- [ ] 单测覆盖空文件与空输入场景\n"
+            "| **触发场景**：空 YAML 文件 | 抛出 AttributeError | 返回默认 HarnessConfig |\n"
+            "| **同级场景**：空 JSON 文件 | 抛出 JSONDecodeError | 返回默认 HarnessConfig |\n\n"
+            "## 4. 验收标准\n\n"
+            "- [ ] **根因修复**：在 `harness/config/loader.py` 统一处理空配置输入，不引入下游局部判空分支。\n"
+            "- [ ] **范围收敛与清理**：空 JSON 文件、纯注释 YAML 文件全部接入生效，并移除 无。\n"
+            "- [ ] **验证闭环**：通过触发场景与代表性同级场景定向对比验证，测试断言独立对齐真实业务语义。\n\n"
+            "<details>\n"
+            "<summary>附：最小复现反例与现场证据</summary>\n\n"
+            "```python\n"
+            "load_config('empty.yaml')  # AttributeError: 'NoneType' object has no attribute 'get'\n"
+            "```\n\n"
+            "</details>\n"
         ),
         "pr_contract_valid": (
-            "# fix(config): 支持空配置文件自动优雅降级默认配置\n\n"
-            "> - **关联任务**：Issue #42\n"
-            "> - **一句话交底**：在 load_config 源头统一空内容判定并直接实例化默认配置，无遗留双轨\n"
-            "> - **闭环状态**：🟢 全量闭环\n\n"
-            "## 1. 架构破立交底表\n\n"
-            "| 交底维度 | 具体说明 |\n"
-            "| :--- | :--- |\n"
-            "| 源头根治位置 | `harness/config/loader.py:load_config` |\n"
-            "| 已接通的同级场景 | 空 YAML、空 JSON、纯空白字符文件 |\n"
-            "| 已删除的旧路径 | 删除了调用方重复判空的容错补丁 |\n"
-            "| 保留差异 / 未覆盖项 | 远程 URL 配置拉取暂未支持（诚信交底） |\n\n"
-            "## 2. 核心业务结果前后对比\n\n"
-            "| 场景 | 改前现状 | 改后预期行为 |\n"
+            "## 摘要\n\n"
+            "在 `load_config` 配置解析源头统一处理空文件与纯空白输入并构造默认 `HarnessConfig`，同步覆盖 YAML 与 JSON 同级加载入口，移除下游重复判空补丁。\n\n"
+            "- **关联事项**：Closes #42\n"
+            "- **交付范围**：`完整交付`\n\n"
+            "## 1. 架构变更与清理\n\n"
+            "- **根因修改位置**：[`harness/config/loader.py`](file:///home/square/harness/config/loader.py) 在配置反序列化入口统一将空内容归一为默认配置字典。\n"
+            "- **同级场景覆盖**：空 YAML、空 JSON、纯空白字符文件\n"
+            "- **已移除旧路径**：删除了调用方重复判空的容错补丁\n"
+            "- **未覆盖项与保留分支**：远程 URL 配置拉取维持独立下载器职责，不在本地加载器覆盖\n\n"
+            "## 2. 变更前后行为对照\n\n"
+            "| 验证场景 | 变更前表现 | 变更后表现 |\n"
             "| :--- | :--- | :--- |\n"
-            "| 空 YAML | 崩溃 Crash | 返回默认 HarnessConfig |\n"
-            "| 兄弟场景: 空 JSON | 抛 JSONDecodeError | 返回默认 HarnessConfig |\n\n"
-            "## 3. 验证命令与测试变更说明\n"
-            "- 核心新增测试：`tests/unit/test_config_empty.py` 覆盖 4 种空配置场景\n"
-            "- 最小验证命令：`pytest tests/unit/test_config_empty.py`\n"
+            "| **触发场景**：空 YAML | 崩溃抛出 AttributeError | 返回默认 HarnessConfig |\n"
+            "| **同级场景**：空 JSON | 抛 JSONDecodeError | 返回默认 HarnessConfig |\n"
+            "| **边界场景**：纯空白字符文件 | 抛出解析异常 | 返回默认 HarnessConfig |\n\n"
+            "## 3. 测试与验证说明\n\n"
+            "- **新增与更新测试**：\n"
+            "  - [`tests/unit/test_config_empty.py`](file:///home/square/tests/unit/test_config_empty.py)：覆盖空 YAML、空 JSON 与纯空白字符配置闭环。\n"
+            "- **变更测试断言说明**：无\n"
+            "- **最小验证命令**：\n"
+            "  ```bash\n"
+            "  pytest tests/unit/test_config_empty.py -q\n"
+            "  ```\n"
         ),
         "review_contract_valid": (
-            "# PR 审查报告\n"
-            "> - **最终裁决**：🔴 驳回重构\n"
-            "> - **一句话总结**：发现针对 sample_xyz 的局部硬编码特判，未从领域抽象层源头根治\n\n"
-            "## 1. 做法审视：这样做真的对吗？\n"
-            "当前方案在业务核心直接添加 if sample_id == 'sample_xyz'，违背了概念归属三问。\n\n"
-            "## 2. 必改阻断项（按 P0/P1 严重度排序）\n"
-            "- [P0] 局部特判硬编码: core.py:22 硬编码样本分支，必须提取统一抽象领域策略。\n\n"
-            "## 3. 复审验收标准\n"
-            "- 移除针对 sample_xyz 的局部分支\n"
-            "- 建立同级兄弟场景均可通用的策略类\n"
+            "# PR #12 审查报告\n"
+            "- **审查对象**：[PR #12](https://example.com/pr/12) (head `a1b2c3d`, base `main`)\n"
+            "- **评审结论**：`驳回重构`\n"
+            "- **核心结论**：发现针对 sample_xyz 的局部硬编码特判，未从领域抽象层源头修改。\n\n"
+            "## 1. 架构与路线评审\n\n"
+            "| 评审维度 | 当前方案缺陷 | 建议重构方案 |\n"
+            "| :--- | :--- | :--- |\n"
+            "| **维度二：抽象粒度** | 在业务核心直接编写 `if sample_id == 'sample_xyz'` 局部特判 | 提炼通用领域规则策略统一覆盖同级场景 |\n\n"
+            "## 2. 阻断问题清单\n\n"
+            "### [P0-1] 堆砌样本局部特判硬编码\n\n"
+            "- **代码位置**：[`core.py#L22`](file:///home/square/core.py#L22)\n"
+            "- **问题本质**：按单个触发样本 ID 硬编码条件分支，违反概念归属三问。\n"
+            "- **复现对比**：传入同级样本 `sample_abc` 时预期按统一规则生效，当前实际跳过分支产生错误结果。\n"
+            "- **修复方案**：删除针对 `sample_xyz` 的局部分支，在公共规则层提取通用判定条件。\n"
+            "- **测试缺口**：需补充触发场景与同级场景的独立验证。\n\n"
+            "## 3. 复审验收标准\n\n"
+            "- [ ] **移除样本特判**：删除 `core.py` 中针对 `sample_xyz` 的硬编码分支。\n"
+            "- [ ] **同级场景覆盖**：建立同级场景均可通用的领域策略并补充定向验证。\n"
         ),
     }
 
@@ -579,7 +597,7 @@ class AssertionHelpers:
 
     @staticmethod
     def assert_inverted_pyramid(report_text: str) -> None:
-        """断言审查报告严格满足前 3 行亮明裁决与死因的倒金字塔格式。"""
+        """断言审查报告严格满足首屏亮明评审结论与核心结论的倒金字塔格式。"""
         assert report_text and isinstance(report_text, str), (
             "审查报告内容必须为非空字符串"
         )
@@ -590,54 +608,54 @@ class AssertionHelpers:
             f"报告内容行数过短（实际行数: {len(lines)}），无法满足倒金字塔基本结构"
         )
 
-        # 检查前三行必须包含明确的最终裁决标识
+        # 检查前三行必须包含明确的评审结论标识（含带审查对象行的标准 4 行首屏）
         top_3 = "\n".join(lines[:3])
         verdict_tokens = [
-            "最终裁决",
+            "评审结论",
+            "`驳回重构`",
+            "`暂缓合并`",
+            "`准予合并`",
             "驳回重构",
-            "暂不合并",
-            "直接合并",
+            "暂缓合并",
+            "准予合并",
             "REJECT_REFACTOR",
             "HOLD",
             "MERGE",
-            "🔴",
-            "🟡",
-            "🟢",
         ]
         has_verdict = any(token in top_3 for token in verdict_tokens)
         assert has_verdict, (
-            f"报告前 3 行未包含明确的最终裁决标识。前三行实际内容:\n{top_3}"
+            f"报告前 3 行未包含明确的评审结论标识。前三行实际内容:\n{top_3}"
         )
 
-        # 检查前三行必须包含总结死因或结论
+        # 检查首屏必须紧接包含核心结论
+        has_review_target_line = len(lines) >= 4 and "审查对象" in lines[1]
+        summary_window = "\n".join(lines[:4] if has_review_target_line else lines[:3])
         summary_tokens = [
-            "一句话",
-            "死因",
-            "总结",
+            "核心结论",
+            "结论",
             "通过",
             "原因",
             "fatal_cause",
             "verdict",
         ]
-        has_summary = any(token in top_3.lower() for token in summary_tokens)
+        has_summary = any(token in summary_window.lower() for token in summary_tokens)
         assert has_summary, (
-            f"报告前 3 行未包含一句话死因或结论。前三行实际内容:\n{top_3}"
+            f"报告首屏未包含核心结论。首屏实际内容:\n{summary_window}"
         )
 
-        # 检查报告主体需覆盖手术刀审判维度或问题定位
+        # 检查报告主体需覆盖手术刀评审维度或阻断问题清单
         blade_keywords = [
             "根因",
             "抽象",
-            "破立",
             "演进",
             "复杂度",
             "验证",
             "阻断项",
-            "做法审视",
+            "阻断问题清单",
+            "架构与路线评审",
             "P0",
             "P1",
             "手术刀",
-            "必改",
             "root_cause",
             "root cause",
             "abstraction",
@@ -657,7 +675,7 @@ class AssertionHelpers:
         ]
         report_lower = report_text.lower()
         has_blade = any(keyword.lower() in report_lower for keyword in blade_keywords)
-        assert has_blade, "报告全文缺少五把手术刀审判维度或必改阻断项内容"
+        assert has_blade, "报告全文缺少五把手术刀评审维度或阻断问题清单内容"
 
     @staticmethod
     def assert_rule_violation(
