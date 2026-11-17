@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import fnmatch
 from pathlib import Path
 import re
 
@@ -72,7 +71,7 @@ _ISSUE_TITLE_RE = re.compile(
     r"^(bug|feat|refactor|perf)\([a-zA-Z0-9_\-/]+\):\s+.*[\u4e00-\u9fff].*$"
 )
 _PR_TITLE_RE = re.compile(
-    r"^(feat|fix|refactor|perf|docs|test|chore)\([a-zA-Z0-9_\-/]+\):\s+[\u4e00-\u9fff].*$"
+    r"^(feat|fix|refactor|perf|docs|test|chore)\([a-zA-Z0-9_\-/]+\):\s+(?=\S).*[\u4e00-\u9fff].*$"
 )
 
 
@@ -266,13 +265,21 @@ def extract_contract_items(text: str, key_name: str) -> tuple[bool, list[str]]:
     return True, items
 
 
+_IDENT_SEG_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
 def _normalize_scope_token(token: str) -> str:
     """Normalize dotted module scopes into slash paths while preserving file extensions."""
-    cleaned = token.split("#", 1)[0].strip()
+    cleaned = token.split("#", 1)[0].split("::", 1)[0].strip()
     if not cleaned:
         return ""
     lowered = cleaned.lower()
-    if "/" in cleaned or "*" in cleaned or lowered.endswith(SCOPE_FILE_EXTS):
+    if (
+        "/" in cleaned
+        or "*" in cleaned
+        or "?" in cleaned
+        or lowered.endswith(SCOPE_FILE_EXTS)
+    ):
         return cleaned
     if "." in cleaned and re.match(
         r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+$", cleaned
@@ -285,16 +292,19 @@ def extract_scope_paths(scope_items: list[str]) -> list[str]:
     """Extract concrete module or directory path scopes from '目标公共层' items."""
     scopes: list[str] = []
     path_token_re = re.compile(
-        r"([A-Za-z0-9_.\-]+/[A-Za-z0-9_.\-/*]*"
-        r"|[A-Za-z0-9_.\-/]+\.(?:py|sh|json|ya?ml|toml|md|txt|rst|ini|cfg)\b"
+        r"([A-Za-z0-9_.\-*]+/[A-Za-z0-9_.\-/*?]*"
+        r"|[A-Za-z0-9_.\-/*?]+\.(?:py|sh|json|ya?ml|toml|md|txt|rst|ini|cfg)\b"
         r"|\b[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+\b)"
     )
     module_token_re = re.compile(r"^[a-z_][a-z0-9_.]*$")
 
     for item in scope_items:
-        clean = item.split("#", 1)[0].strip()
-        if re.match(r"^[A-Za-z0-9_./\-*]+$", clean) and (
-            "/" in clean or "." in clean or module_token_re.match(clean)
+        clean = item.split("#", 1)[0].split("::", 1)[0].strip()
+        if re.match(r"^[A-Za-z0-9_./\-*?]+$", clean) and (
+            "/" in clean
+            or "." in clean
+            or "*" in clean
+            or module_token_re.match(clean)
         ):
             normalized = _normalize_scope_token(clean)
             if normalized and normalized not in scopes:
@@ -310,13 +320,57 @@ def extract_scope_paths(scope_items: list[str]) -> list[str]:
 
 
 def _normalize_rel_path(raw: str) -> str:
-    """Normalize separators, leading dot-slash, and trailing wildcard or slash."""
+    """Normalize separators, leading dot-slash, and trailing slash when non-glob."""
     cleaned = raw.strip().replace("\\", "/")
     while cleaned.startswith("./"):
         cleaned = cleaned[2:]
-    if cleaned.endswith("/*"):
-        cleaned = cleaned[:-2]
-    return cleaned.rstrip("/")
+    if "*" not in cleaned:
+        return cleaned.rstrip("/")
+    return cleaned
+
+
+def _glob_scope_to_regex(pattern: str) -> re.Pattern[str]:
+    """Translate a segment-aware glob scope pattern into an anchored regex."""
+    raw_segs = pattern.split("/")
+    segs: list[str] = []
+    for seg in raw_segs:
+        if seg == "**" and segs and segs[-1] == "**":
+            continue
+        segs.append(seg)
+
+    parts: list[str] = ["^"]
+    total = len(segs)
+    for idx, seg in enumerate(segs):
+        if seg == "**":
+            if total == 1:
+                parts.append(".+")
+            elif idx == 0:
+                parts.append("(?:[^/]+/)*")
+            elif idx == total - 1:
+                parts.append("/.+")
+            else:
+                parts.append("/(?:[^/]+/)*")
+            continue
+
+        if idx > 0 and segs[idx - 1] != "**":
+            parts.append("/")
+        pos = 0
+        seg_len = len(seg)
+        while pos < seg_len:
+            ch = seg[pos]
+            if ch == "*":
+                while pos < seg_len and seg[pos] == "*":
+                    pos += 1
+                parts.append("[^/]*")
+            elif ch == "?":
+                parts.append("[^/]")
+                pos += 1
+            else:
+                parts.append(re.escape(ch))
+                pos += 1
+
+    parts.append("$")
+    return re.compile("".join(parts))
 
 
 def is_test_file_path(path: str) -> bool:
@@ -339,7 +393,7 @@ def is_explicit_test_scope(scope: str) -> bool:
     normalized = scope.strip().replace("\\", "/")
     while normalized.startswith("./"):
         normalized = normalized[2:]
-    cleaned = normalized.strip("/*")
+    cleaned = normalized.split("#", 1)[0].split("::", 1)[0].strip("/*")
     if not cleaned:
         return False
     parts = [part for part in cleaned.split("/") if part]
@@ -359,12 +413,17 @@ def is_explicit_test_scope(scope: str) -> bool:
 def path_matches_scope(file_path: str, scope: str) -> bool:
     """Return True when file_path falls within the normalized scope boundary."""
     f = _normalize_rel_path(file_path)
-    s = _normalize_rel_path(scope)
+    raw_scope = scope.strip().replace("\\", "/")
+    while raw_scope.startswith("./"):
+        raw_scope = raw_scope[2:]
+    raw_no_anchor = raw_scope.split("#", 1)[0].split("::", 1)[0].strip()
+    raw_ends_with_slash = raw_no_anchor.endswith("/")
+    s = _normalize_rel_path(_normalize_scope_token(raw_no_anchor))
     if not f or not s:
         return False
     if "*" in s or "?" in s:
-        return fnmatch.fnmatchcase(f, s)
-    if f == s or f == f"{s}.py" or f.startswith(f"{s}/"):
+        return bool(_glob_scope_to_regex(s).fullmatch(f))
+    if f == s or (not raw_ends_with_slash and f == f"{s}.py") or f.startswith(f"{s}/"):
         return True
     if "/" not in s and "." not in s:
         f_parts = [part for part in f.split("/") if part]
@@ -372,6 +431,18 @@ def path_matches_scope(file_path: str, scope: str) -> bool:
             return True
         if len(f_parts) == 1 and Path(f).stem == s:
             return True
+    if (
+        not raw_ends_with_slash
+        and not s.lower().endswith(SCOPE_FILE_EXTS)
+        and f.endswith(".py")
+    ):
+        mod_prefix = f[:-12] if f.endswith("/__init__.py") else f[:-3]
+        if mod_prefix and s.startswith(f"{mod_prefix}/"):
+            suffix_parts = s[len(mod_prefix) + 1 :].split("/")
+            if 1 <= len(suffix_parts) <= 2 and all(
+                _IDENT_SEG_RE.fullmatch(seg) for seg in suffix_parts
+            ):
+                return True
     return False
 
 

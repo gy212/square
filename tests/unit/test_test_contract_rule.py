@@ -423,6 +423,97 @@ class TestTestContractEngineAndCliIntegration:
             assert "test_private_import" in out_unit
             assert "test_vacuous_assertion" in out_unit
 
+    def test_unmarked_regular_pkg_under_test_named_root_and_tests_fixtures(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """Unmarked package under 'test' stays prod root while proj/tests/fixtures resolves to proj."""
+        test_root = tmp_path / "unmarked" / "test"
+        (test_root / "pkg").mkdir(parents=True)
+        (test_root / "pkg" / "__init__.py").write_text('"""Pkg."""\n', encoding="utf-8")
+        (test_root / "pkg" / "utils.py").write_text(
+            '"""Utils."""\ndef bad() -> None:\n    pass\n', encoding="utf-8"
+        )
+        ctx_pkg = build_project_context(test_root, scan_dirs=(".",))
+        assert ctx_pkg.root_path == test_root.resolve()
+        assert {"pkg", "pkg.utils"}.issubset(ctx_pkg.modules)
+        assert ctx_pkg.test_modules == {}
+        assert main(["check", str(test_root)]) == 1
+        assert "junk_drawer" in capsys.readouterr().out
+
+        proj = tmp_path / "proj"
+        (proj / "pkg").mkdir(parents=True)
+        (proj / "pkg" / "app.py").write_text(
+            '"""App."""\ndef ok() -> int:\n    return 1\n', encoding="utf-8"
+        )
+        (proj / "tests" / "fixtures").mkdir(parents=True)
+        (proj / "tests" / "fixtures" / "helper.py").write_text(
+            "def val() -> int:\n    return 1\n", encoding="utf-8"
+        )
+        (proj / "tests" / "test_app.py").write_text(
+            "from pkg.app import ok\ndef test_ok() -> None:\n    assert ok() == 1\n",
+            encoding="utf-8",
+        )
+        ctx_tests = build_project_context(proj / "tests", scan_dirs=(".",))
+        assert ctx_tests.root_path == proj.resolve()
+        assert ctx_tests.modules == {}
+        assert "tests/test_app.py" in ctx_tests.test_modules
+        assert "tests/fixtures/helper.py" in ctx_tests.test_modules
+
+    def test_tests_pytest_ini_and_unmarked_nested_non_harness_pkg(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """tests/pytest.ini and unmarked/pkg + tests/unit both resolve root to parent repo."""
+        repo = tmp_path / "repo"
+        (repo / "tests").mkdir(parents=True)
+        (repo / "tests" / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
+        (repo / "tests" / "test_svc.py").write_text(
+            "from pkg.svc import run\ndef test_ok() -> None:\n    assert run() == 1\n",
+            encoding="utf-8",
+        )
+        ctx_ini = build_project_context(repo / "tests", scan_dirs=(".",))
+        assert ctx_ini.root_path == repo.resolve()
+        assert ctx_ini.modules == {}
+        assert "tests/test_svc.py" in ctx_ini.test_modules
+
+        unmarked = tmp_path / "unmarked_pkg"
+        (unmarked / "pkg").mkdir(parents=True)
+        (unmarked / "pkg" / "svc.py").write_text(
+            '"""Svc."""\ndef run() -> int:\n    return 1\n', encoding="utf-8"
+        )
+        (unmarked / "tests" / "unit").mkdir(parents=True)
+        (unmarked / "tests" / "unit" / "test_bad.py").write_text(
+            "from pkg.svc import run\ndef test_bad() -> None:\n    assert True\n",
+            encoding="utf-8",
+        )
+        ctx_unit = build_project_context(unmarked / "tests" / "unit", scan_dirs=(".",))
+        assert ctx_unit.root_path == unmarked.resolve()
+        assert ctx_unit.modules == {}
+        assert "tests/unit/test_bad.py" in ctx_unit.test_modules
+        assert main(["check", str(unmarked / "tests" / "unit")]) == 1
+        assert "test_vacuous_assertion" in capsys.readouterr().out
+
+    def test_unmarked_symlink_and_self_loop_dirs_skipped(self, tmp_path: Path) -> None:
+        """Directory symlinks, self-loops, and symlinked files are not followed during scan."""
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        (outside / "utils.py").write_text(
+            '"""Outside."""\ndef leak() -> int:\n    return 1\n', encoding="utf-8"
+        )
+        unmarked = tmp_path / "unmarked_sym"
+        (unmarked / "pkg").mkdir(parents=True)
+        (unmarked / "pkg" / "__init__.py").write_text('"""Pkg."""\n', encoding="utf-8")
+        (unmarked / "pkg" / "svc.py").write_text(
+            '"""Svc."""\ndef ok() -> int:\n    return 1\n', encoding="utf-8"
+        )
+        (unmarked / "loop").symlink_to(unmarked)
+        (unmarked / "ext").symlink_to(outside)
+        (unmarked / "pkg" / "evil.py").symlink_to(outside / "utils.py")
+
+        ctx = build_project_context(unmarked, scan_dirs=(".",))
+        assert ctx.root_path == unmarked.resolve()
+        assert set(ctx.modules) == {"pkg", "pkg.svc"}
+        assert ctx.test_modules == {}
+
 
 class TestTestContractHardeningRegressions:
     """Regression coverage for private imports, tautologies, skip markers, and fixed-point grounding."""
@@ -567,14 +658,14 @@ class TestTestContractHardeningRegressions:
         )
         code_four_hops = (
             "from pkg.svc import run\n\n"
-            "def d() -> int:\n"
-            "    return run()\n\n"
-            "def c() -> int:\n"
-            "    return d()\n\n"
-            "def b() -> int:\n"
-            "    return c()\n\n"
             "def a() -> int:\n"
             "    return b()\n\n"
+            "def b() -> int:\n"
+            "    return c()\n\n"
+            "def c() -> int:\n"
+            "    return d()\n\n"
+            "def d() -> int:\n"
+            "    return run()\n\n"
             "def test_chain() -> None:\n"
             "    assert a() == 1\n"
         )
@@ -587,3 +678,122 @@ class TestTestContractHardeningRegressions:
             },
         )
         assert violations == []
+
+    def test_starred_container_unpacking_and_concrete_elements(
+        self, tmp_path: Path
+    ) -> None:
+        """Pure starred unpacking passes while concrete elements or known non-empty unpacks fail."""
+        code_pass = (
+            "from pkg.svc import gen, mapping\n\n"
+            "def test_starred_ok() -> None:\n"
+            "    assert [*gen()]\n"
+            "    assert (*gen(),)\n"
+            "    assert {*gen()}\n"
+            "    assert {**mapping()}\n"
+        )
+        code_fail = (
+            "from pkg.svc import gen, mapping\n\n"
+            "def test_starred_vacuous() -> None:\n"
+            "    assert [1, *gen()]\n"
+            "    assert (*gen(), 2)\n"
+            "    assert {*gen(), 0}\n"
+            '    assert {**mapping(), "k": 1}\n'
+            "    assert [*(1, 2)]\n"
+            '    assert {**{"a": 1}}\n'
+        )
+        violations = _run_rule(
+            tmp_path,
+            {"tests/test_star_ok.py": code_pass, "tests/test_star_bad.py": code_fail},
+        )
+        vac = [v for v in violations if v.rule_name == "test_vacuous_assertion"]
+        assert all(v.path == "tests/test_star_bad.py" for v in vac)
+        assert {v.lineno for v in vac} == {4, 5, 6, 7, 8, 9}
+
+    def test_tmp_path_specs_join_safe_while_real_specs_read_warns(
+        self, tmp_path: Path
+    ) -> None:
+        """Temp-fixture /specs/ reads pass while real repo specs/ reads in same or other fn warn."""
+        code_safe = (
+            "from pathlib import Path\n"
+            "from pkg.svc import parse\n\n"
+            "def test_tmp_specs(tmp_path: Path, tmp_path_factory, sandbox_env) -> None:\n"
+            '    p = tmp_path / "specs" / "a.md"\n'
+            '    d = tmp_path_factory.mktemp("specs") / "b.md"\n'
+            '    s = sandbox_env.root_dir / "specs" / "c.md"\n'
+            '    fstr = f"{tmp_path}/specs/d.md"\n'
+            "    _ = open(fstr)\n"
+            "    assert parse(p.read_text(), d.read_bytes(), s.read_text()) is not None\n"
+        )
+        code_mixed = (
+            "from pathlib import Path\n"
+            "from pkg.svc import parse\n"
+            '_REPO_ROOT = Path("repo")\n\n'
+            "def test_mixed_specs(tmp_path: Path) -> None:\n"
+            '    p = tmp_path / "specs" / "custom.md"\n'
+            "    _ = p.read_text()\n"
+            '    real = (_REPO_ROOT / "specs" / "pr_contract.md").read_text()\n'
+            "    assert parse(real) is not None\n"
+        )
+        violations = _run_rule(
+            tmp_path,
+            {"tests/test_tmp_specs.py": code_safe, "tests/test_mixed_specs.py": code_mixed},
+        )
+        doc_warns = [v for v in violations if v.rule_name == "test_raw_doc_assertion"]
+        assert len(doc_warns) == 1
+        assert doc_warns[0].path == "tests/test_mixed_specs.py"
+        assert doc_warns[0].lineno == 8
+
+    def test_nested_helper_calls_and_local_shadowing(self, tmp_path: Path) -> None:
+        """Called nested assert helpers pass; uncalled or shadowed no-assert helpers fail."""
+        code = (
+            "from pkg.svc import run\n\n"
+            "def helper(x: int) -> None:\n"
+            "    assert x == 1\n\n"
+            "def test_nested_called_ok() -> None:\n"
+            "    def check_item(v: int) -> None:\n"
+            "        assert v == 1\n"
+            "    check_item(run())\n\n"
+            "def test_nested_uncalled_bad() -> None:\n"
+            "    _ = run()\n"
+            "    def check_item() -> None:\n"
+            "        assert run() == 1\n\n"
+            "def test_nested_shadowed_bad() -> None:\n"
+            "    def helper() -> int:\n"
+            "        return run()\n"
+            "    helper()\n"
+        )
+        violations = _run_rule(tmp_path, {"tests/test_nested_helpers.py": code})
+        vac = [v for v in violations if v.rule_name == "test_vacuous_assertion"]
+        assert {v.lineno for v in vac} == {11, 16}
+
+    def test_subclass_override_verification_and_super_delegation(
+        self, tmp_path: Path
+    ) -> None:
+        """No-assert subclass override fails while un-overridden inherit and super().verify pass."""
+        code = (
+            "from pkg.svc import run\n\n"
+            "class Base:\n"
+            "    def verify(self, x: int) -> None:\n"
+            "        assert x == 1\n\n"
+            "class ChildBad(Base):\n"
+            "    def verify(self, x: int) -> None:\n"
+            "        pass\n\n"
+            "class ChildInherit(Base):\n"
+            "    pass\n\n"
+            "class ChildSuper(Base):\n"
+            "    def verify(self, x: int) -> None:\n"
+            "        super().verify(x)\n\n"
+            "def test_child_bad() -> None:\n"
+            "    ChildBad().verify(run())\n\n"
+            "class TestBadSelf(Base):\n"
+            "    def verify(self, x: int) -> None:\n"
+            "        pass\n"
+            "    def test_bad_self(self) -> None:\n"
+            "        self.verify(run())\n\n"
+            "def test_child_ok() -> None:\n"
+            "    ChildInherit().verify(run())\n"
+            "    ChildSuper().verify(run())\n"
+        )
+        violations = _run_rule(tmp_path, {"tests/test_subclass_verify.py": code})
+        vac = [v for v in violations if v.rule_name == "test_vacuous_assertion"]
+        assert {v.lineno for v in vac} == {18, 24}

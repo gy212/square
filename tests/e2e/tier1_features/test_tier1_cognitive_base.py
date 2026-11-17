@@ -15,12 +15,16 @@ import time
 from pathlib import Path
 from typing import Any, Dict
 
+import pytest
+
 from harness.adjudication.baseline_modeler import AdjudicationEngine, BaselineModeler
 from harness.adjudication.contract_parser import (
     extract_comparison_rows,
     validate_issue_title,
 )
 from harness.foundation.exceptions import (
+    ArchitectureViolationError,
+    BehavioralInterceptionError,
     ConfigurationError,
     HarnessError,
 )
@@ -29,8 +33,10 @@ from harness.foundation.types import (
     BladeType,
     ExecutionContext,
     GateStatus,
+    Severity,
     Verdict,
 )
+from harness.rules.engine import RuleEngine, build_project_context
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 
@@ -78,24 +84,39 @@ def test_t1_f1_core_rigor_approves_focused_execution(
     assert res.question is None
 
 
-def test_t1_f1_core_rigor_cognitive_spec_mapping() -> None:
-    """F1.3: Cognitive scaffolding spec maps DEFENSIVE_ANXIETY to positive/negative criteria."""
-    spec_path = _REPO_ROOT / "specs" / "cognitive_scaffolding.md"
-    assert spec_path.is_file(), "specs/cognitive_scaffolding.md must exist"
-    content = spec_path.read_text(encoding="utf-8")
+def test_t1_f1_core_rigor_cognitive_spec_mapping(
+    harness_api: Any,
+    assertions: Any,
+) -> None:
+    """F1.3: CommandInterceptor intercepts performative checks and guides back to business core."""
+    interceptor = harness_api.command_interceptor_cls()
 
-    # Positive essence criteria
-    assert "核心逻辑切中本质" in content
-    assert "目标场景真正跑通" in content
-    assert "关键证据准确对位" in content
+    hash_ctx = ExecutionContext(command="sha256sum harness/config/loader.py", working_dir=str(_REPO_ROOT))
+    hash_res = interceptor.intercept(hash_ctx.command, hash_ctx)
+    assert hash_res.status == GateStatus.INTERCEPT_WITH_QUESTION
+    assert hash_res.matched_rule == "purposeless_hash_check"
+    assert hash_res.motivation == BadMotivationType.DEFENSIVE_ANXIETY
+    assertions.assert_command_interception(hash_res.status, hash_res.question, "INTERCEPT_WITH_QUESTION", "决策")
 
-    # Negative performance vanity criteria
-    assert "检查文件的次数" in content
-    assert "盲目跑测的用例规模" in content
-    assert "防御代码的厚度" in content
+    with pytest.raises(BehavioralInterceptionError) as exc_info:
+        interceptor.intercept_or_raise(hash_ctx.command, hash_ctx)
+    assert exc_info.value.motivation == BadMotivationType.DEFENSIVE_ANXIETY
 
-    # Motivation table entry
-    assert "DEFENSIVE_ANXIETY" in content
+    focused_ctx = ExecutionContext(
+        command="pytest tests/unit/test_config.py -k test_empty",
+        working_dir=str(_REPO_ROOT),
+        modified_files=("harness/config/loader.py",),
+    )
+    focused_res = interceptor.intercept(focused_ctx.command, focused_ctx)
+    assert focused_res.status == GateStatus.ALLOW and focused_res.question is None
+
+    fmt_ctx = ExecutionContext(
+        command="ruff format harness/config/loader.py",
+        working_dir=str(_REPO_ROOT),
+        modified_files=("harness/config/loader.py",),
+    )
+    fmt_res = interceptor.intercept(fmt_ctx.command, fmt_ctx)
+    assert fmt_res.status == GateStatus.FAST_PATH and fmt_res.question is None
 
 
 def test_t1_f1_core_rigor_pr_evidence_priority(
@@ -198,16 +219,43 @@ def test_t1_f2_adjudication_rejects_case_patch(
     assertions.assert_inverted_pyramid(report.markdown_output)
 
 
-def test_t1_f2_concept_attribution_questions() -> None:
-    """F2.3: Cognitive scaffolding codifies Concept Attribution Three Questions."""
-    content = (_REPO_ROOT / "specs" / "cognitive_scaffolding.md").read_text(
-        encoding="utf-8"
+def test_t1_f2_concept_attribution_questions(
+    sandbox_env: Any,
+    assertions: Any,
+    sample_code_snippets: Dict[str, str],
+    sample_diff_snippets: Dict[str, str],
+    sample_spec_snippets: Dict[str, str],
+) -> None:
+    """F2.3: RuleEngine and AdjudicationEngine enforce domain ontology over sample patches and utils."""
+    sandbox_env.write_file("pyproject.toml", "[project]\nname = 'ontology-check'\n")
+    sandbox_env.write_file("utils.py", sample_code_snippets["violation_junk_drawer_content"])
+    sandbox_env.write_file("pricing/tax_calculator.py", sample_code_snippets["clean_module"])
+    violations = RuleEngine().check_directory(sandbox_env.root_dir)
+    assertions.assert_rule_violation(violations, "junk_drawer")
+    assert any("utils.py" in v.path and v.severity == Severity.ERROR for v in violations)
+    assert not any("tax_calculator.py" in v.path for v in violations)
+
+    engine = AdjudicationEngine()
+    issue_missing_siblings = sample_spec_snippets["issue_contract_valid"].replace(
+        "- **同级影响范围**：空 JSON 文件、纯注释 YAML 文件", "- **同级影响范围**：无"
     )
-    assert "第一问（本质概念层级）" in content
-    assert "第二问（同级兄弟场景全集）" in content
-    assert "第三问（普适生效验证）" in content
-    assert "严禁样本特判" in content
-    assert "严禁把个体写成类" in content
+    assert "同级影响范围为空" in BaselineModeler().model_baseline(issue_missing_siblings).contract_defects
+
+    bad_report = engine.adjudicate(issue_missing_siblings, sample_diff_snippets["bad_motivation_shortcircuit"])
+    assert bad_report.verdict == Verdict.REJECT_REFACTOR
+    assert any(b.blade == BladeType.ABSTRACTION_GRANULARITY and not b.passed for b in bad_report.blade_evaluations)
+
+    general_diff = (
+        "diff --git a/harness/config/loader.py b/harness/config/loader.py\n"
+        "--- a/harness/config/loader.py\n"
+        "+++ b/harness/config/loader.py\n"
+        "@@ -40,2 +40,4 @@\n"
+        "-    if raw is None:\n-        return {}\n"
+        "+    if not content or not content.strip():\n+        return HarnessConfig()\n"
+    )
+    good_report = engine.adjudicate(sample_spec_snippets["issue_contract_valid"], general_diff)
+    assert good_report.verdict == Verdict.MERGE
+    assert any(b.blade == BladeType.ABSTRACTION_GRANULARITY and b.passed for b in good_report.blade_evaluations)
 
 
 def test_t1_f2_issue_contract_enforces_abstract_title() -> None:
@@ -276,14 +324,49 @@ def test_t1_f3_pr_contract_integrity_red_line(
     assert any("未覆盖项与保留分支" in d for d in evasive_baseline.contract_defects)
 
 
-def test_t1_f3_ssot_enforcement() -> None:
-    """F3.3: Cognitive scaffolding codifies Single Source of Truth (SSOT) iron rule."""
-    content = (_REPO_ROOT / "specs" / "cognitive_scaffolding.md").read_text(
-        encoding="utf-8"
+def test_t1_f3_ssot_enforcement(
+    sample_spec_snippets: Dict[str, str],
+) -> None:
+    """F3.3: AdjudicationEngine enforces SSOT and complete removal of deprecated paths."""
+    engine = AdjudicationEngine()
+    ssot_violation_diff = (
+        "diff --git a/harness/presentation/reporter.py b/harness/presentation/reporter.py\n"
+        "--- a/harness/presentation/reporter.py\n"
+        "+++ b/harness/presentation/reporter.py\n"
+        "@@ -20,3 +20,6 @@\n"
+        " def format_report(module_ctx):\n"
+        "+    raw_lines = len(open(module_ctx.file_path).readlines())\n"
+        "+    return f'Total lines: {raw_lines}'\n"
     )
-    assert "单一事实来源" in content
-    assert "SSOT" in content
-    assert "严禁在多个模块中重复计算同源数据" in content
+    ssot_report = engine.adjudicate("统一行数统计至上游 AST 模块", ssot_violation_diff)
+    assert ssot_report.verdict == Verdict.REJECT_REFACTOR
+    assert any(b.blade == BladeType.EVOLUTION_THOROUGHNESS and not b.passed for b in ssot_report.blade_evaluations)
+
+    issue_with_removal = sample_spec_snippets["issue_contract_valid"].replace(
+        "- **待移除旧路径**：无", "- **待移除旧路径**：`legacy_yaml_loader`"
+    )
+    unremoved_diff = (
+        "diff --git a/harness/config/loader.py b/harness/config/loader.py\n"
+        "--- a/harness/config/loader.py\n"
+        "+++ b/harness/config/loader.py\n"
+        "@@ -40,2 +40,4 @@\n"
+        "+def unified_yaml_loader(raw):\n+    return HarnessConfig()\n"
+    )
+    incomplete_report = engine.adjudicate(issue_with_removal, unremoved_diff)
+    assert incomplete_report.verdict == Verdict.REJECT_REFACTOR
+    assert any(b.blade == BladeType.EVOLUTION_THOROUGHNESS and not b.passed for b in incomplete_report.blade_evaluations)
+
+    clean_replacement_diff = (
+        "diff --git a/harness/config/loader.py b/harness/config/loader.py\n"
+        "--- a/harness/config/loader.py\n"
+        "+++ b/harness/config/loader.py\n"
+        "@@ -40,4 +40,4 @@\n"
+        "-def legacy_yaml_loader(raw):\n-    return {}\n"
+        "+def load_config_from_str(content, fmt):\n+    return HarnessConfig()\n"
+    )
+    merged_report = engine.adjudicate(issue_with_removal, clean_replacement_diff)
+    assert merged_report.verdict == Verdict.MERGE
+    assert any(b.blade == BladeType.EVOLUTION_THOROUGHNESS and b.passed for b in merged_report.blade_evaluations)
 
 
 def test_t1_f3_fail_explainable_retention() -> None:
@@ -399,27 +482,76 @@ def test_t1_f4_adjudication_flags_overcomplicated_fsm(
     assert complexity_blades[0].passed is False
 
 
-def test_t1_f4_cognitive_spec_physical_commonsense() -> None:
-    """F4.4: Scaffolding mandates physical commonsense intuition and Occam's razor."""
-    content = (_REPO_ROOT / "specs" / "cognitive_scaffolding.md").read_text(
-        encoding="utf-8"
+def test_t1_f4_cognitive_spec_physical_commonsense(
+    harness_api: Any,
+    sample_spec_snippets: Dict[str, str],
+) -> None:
+    """F4.4: AdjudicationEngine and CommandInterceptor enforce Occam's razor and 1-round stop-loss."""
+    engine = AdjudicationEngine()
+    heavy_fsm_diff = (
+        "diff --git a/harness/config/loader.py b/harness/config/loader.py\n"
+        "--- a/harness/config/loader.py\n"
+        "+++ b/harness/config/loader.py\n"
+        "@@ -10,2 +10,6 @@\n"
+        "+class LoaderToggleFSM:\n+    def transition_idle_to_active(self):\n+        return True\n"
     )
-    assert "第一性原理" in content
-    assert "物理常识优先" in content
-    assert "专业人类肉眼检验法" in content
-    assert "奥卡姆剃刀" in content
+    fsm_report = engine.adjudicate("仅需二元开关标志的简单场景", heavy_fsm_diff)
+    assert fsm_report.verdict == Verdict.REJECT_REFACTOR
+    assert any(b.blade == BladeType.COMPLEXITY_ROI and not b.passed for b in fsm_report.blade_evaluations)
+
+    minimal_diff = (
+        "diff --git a/harness/config/loader.py b/harness/config/loader.py\n"
+        "--- a/harness/config/loader.py\n"
+        "+++ b/harness/config/loader.py\n"
+        "@@ -40,2 +40,4 @@\n"
+        "-    if raw == '': raise ValueError()\n"
+        "+    if not content or not content.strip():\n+        return HarnessConfig()\n"
+    )
+    minimal_report = engine.adjudicate(sample_spec_snippets["pr_contract_valid"], minimal_diff)
+    assert minimal_report.verdict == Verdict.MERGE
+    assert any(b.blade == BladeType.COMPLEXITY_ROI and b.passed for b in minimal_report.blade_evaluations)
+
+    interceptor = harness_api.command_interceptor_cls()
+    repeat_ctx = ExecutionContext(
+        command="pytest tests/unit/test_rules.py",
+        working_dir=str(_REPO_ROOT),
+        history_commands=("pytest tests/unit/test_rules.py",),
+    )
+    stop_res = interceptor.intercept(repeat_ctx.command, repeat_ctx)
+    assert stop_res.status == GateStatus.INTERCEPT_WITH_QUESTION
+    assert stop_res.motivation == BadMotivationType.SUNK_COST
 
 
 def test_t1_f4_minimal_counterexample_reporting() -> None:
-    """F4.5: Stop-loss reporting format requires minimal runnable counterexample scripts."""
-    issue_spec = (_REPO_ROOT / "specs" / "issue_contract.md").read_text(
-        encoding="utf-8"
+    """F4.5: Stop-loss reporting requires an executable minimal counterexample code block."""
+    base_stop_loss = (
+        "## 摘要\n\n求解器在第 1 轮受阻后触发熔断停手，交出最小复现反例。\n\n"
+        "- **问题类别**：`公共逻辑缺陷`\n- **归属模块**：`core/solver.py`\n"
+        "- **目标公共层**：`core/solver.py`\n- **同级影响范围**：非凸边界输入\n- **待移除旧路径**：无\n\n"
+        "## 1. 现象与根因分析\n\n- **观测现象**：步长为零时无法收敛。\n- **根因定位**：`core/solver.py` 缺少步长下界校验。\n"
     )
-    review_spec = (_REPO_ROOT / "specs" / "review_contract.md").read_text(
-        encoding="utf-8"
+    missing_counterexample = base_stop_loss + "<details><summary>附：最小复现反例与现场证据</summary>\n\n暂无代码\n</details>\n"
+    with_counterexample = base_stop_loss + (
+        "<details><summary>附：最小复现反例与现场证据</summary>\n\n"
+        "```python\nassert solve_step(0.0) == 0.0\n```\n\n</details>\n"
     )
-    assert "最小可运行复现" in issue_spec or "最小复现" in issue_spec
-    assert "反例" in review_spec or "反例" in issue_spec
+    modeler = BaselineModeler()
+    assert "熔断停手汇报未提供最小复现反例代码" in modeler.model_baseline(missing_counterexample).contract_defects
+    assert modeler.model_baseline(with_counterexample).contract_defects == ()
+
+    solver_diff = (
+        "diff --git a/core/solver.py b/core/solver.py\n"
+        "--- a/core/solver.py\n+++ b/core/solver.py\n@@ -1,2 +1,5 @@\n"
+        "+def validate_step(step: float) -> float:\n+    if step <= 0.0:\n+        raise ValueError('step must be positive')\n+    return step\n"
+    )
+    engine = AdjudicationEngine()
+    rejected = engine.adjudicate(missing_counterexample, solver_diff)
+    assert rejected.verdict == Verdict.REJECT_REFACTOR
+    assert any(b.blade == BladeType.COMPLEXITY_ROI and not b.passed for b in rejected.blade_evaluations)
+
+    accepted = engine.adjudicate(with_counterexample, solver_diff)
+    assert accepted.verdict == Verdict.MERGE
+    assert any(b.blade == BladeType.COMPLEXITY_ROI and b.passed for b in accepted.blade_evaluations)
 
 
 # ===========================================================================
@@ -427,15 +559,34 @@ def test_t1_f4_minimal_counterexample_reporting() -> None:
 # ===========================================================================
 
 
-def test_t1_f5_four_element_admission_validation() -> None:
-    """F5.1: Cognitive scaffolding enforces 4 elements of inspection admission."""
-    content = (_REPO_ROOT / "specs" / "cognitive_scaffolding.md").read_text(
-        encoding="utf-8"
+def test_t1_f5_four_element_admission_validation(
+    harness_api: Any,
+    assertions: Any,
+) -> None:
+    """F5.1: CommandInterceptor rejects missing admission elements and permits complete targeted checks."""
+    interceptor = harness_api.command_interceptor_cls()
+
+    no_stop_ctx = ExecutionContext(command="watch pytest tests/unit/test_config.py", working_dir=str(_REPO_ROOT))
+    res_no_stop = interceptor.intercept(no_stop_ctx.command, no_stop_ctx)
+    assert res_no_stop.status == GateStatus.INTERCEPT_WITH_QUESTION
+    assert res_no_stop.matched_rule == "unconstrained_sweep" and res_no_stop.motivation == BadMotivationType.DEFENSIVE_ANXIETY
+
+    no_target_ctx = ExecutionContext(command="pytest tests", working_dir=str(_REPO_ROOT))
+    res_no_target = interceptor.intercept(no_target_ctx.command, no_target_ctx)
+    assert res_no_target.matched_rule == "unconstrained_test_run"
+    assertions.assert_command_interception(res_no_target.status, res_no_target.question, "INTERCEPT_WITH_QUESTION", "决策")
+
+    redundant_ctx = ExecutionContext(command="git status", working_dir=str(_REPO_ROOT), history_commands=("git status",))
+    res_redundant = interceptor.intercept(redundant_ctx.command, redundant_ctx)
+    assert res_redundant.status == GateStatus.INTERCEPT_WITH_QUESTION and res_redundant.matched_rule == "duplicate_verification_check"
+
+    complete_ctx = ExecutionContext(
+        command="pytest tests/unit/test_config.py -k test_default_harness_and_rules",
+        working_dir=str(_REPO_ROOT),
+        modified_files=("harness/config/loader.py",),
     )
-    assert "待回答问题" in content
-    assert "最小对象" in content
-    assert "最小检查" in content
-    assert "停止条件" in content
+    res_complete = interceptor.intercept(complete_ctx.command, complete_ctx)
+    assert res_complete.status == GateStatus.ALLOW and res_complete.question is None
 
 
 def test_t1_f5_intercepts_unprompted_final_sweep(
@@ -492,11 +643,48 @@ def test_t1_f5_default_trust_existing_state(
     assert res.question is not None
 
 
-def test_t1_f5_distinguishes_real_block_vs_theoretical() -> None:
-    """F5.5: Scaffolding explicitly separates real blockers from theoretical possibilities."""
-    content = (_REPO_ROOT / "specs" / "cognitive_scaffolding.md").read_text(
-        encoding="utf-8"
+def test_t1_f5_distinguishes_real_block_vs_theoretical(
+    tmp_path: Path,
+    harness_api: Any,
+    sample_code_snippets: Dict[str, str],
+) -> None:
+    """F5.5: Blocks concrete architecture/gate violations while passing compliant code and checks."""
+    bad_dir = tmp_path / "real_blocker"
+    bad_dir.mkdir(parents=True, exist_ok=True)
+    (bad_dir / "pyproject.toml").write_text("[project]\nname = 'blocker'\n", encoding="utf-8")
+    (bad_dir / "broken.py").write_text(sample_code_snippets["violation_silent_swallowing"], encoding="utf-8")
+    bad_ctx = build_project_context(bad_dir, scan_dirs=(".",))
+    bad_engine = RuleEngine()
+    bad_engine.register_rules(bad_engine.default_rules())
+    with pytest.raises(ArchitectureViolationError) as arch_exc:
+        bad_engine.check_and_raise(bad_ctx)
+    assert any(v.rule_name == "fail_fast_silent_swallowing" for v in arch_exc.value.violations)
+
+    clean_dir = tmp_path / "theoretical_ok"
+    clean_dir.mkdir(parents=True, exist_ok=True)
+    (clean_dir / "pyproject.toml").write_text("[project]\nname = 'ok'\n", encoding="utf-8")
+    (clean_dir / "clean.py").write_text(
+        sample_code_snippets["clean_module"]
+        + '\n\ndef read_foreign_attr(foreign_obj):\n    return getattr(foreign_obj, "to_json", None)\n',
+        encoding="utf-8",
     )
-    assert "区分真实阻塞与理论可能" in content
-    assert "只有确定导致程序无法运行的缺陷才是" in content or "真实阻塞" in content
-    assert "严禁拿理论可能当借口暂停推进" in content or "理论可能" in content
+    clean_ctx = build_project_context(clean_dir, scan_dirs=(".",))
+    clean_engine = RuleEngine()
+    clean_engine.register_rules(clean_engine.default_rules())
+    assert clean_engine.check_and_raise(clean_ctx) == []
+
+    interceptor = harness_api.command_interceptor_cls()
+    with pytest.raises(BehavioralInterceptionError):
+        interceptor.intercept_or_raise(
+            "md5sum harness/rules/engine.py",
+            ExecutionContext(command="md5sum harness/rules/engine.py", working_dir=str(_REPO_ROOT)),
+        )
+    valid_res = interceptor.intercept_or_raise(
+        "pytest tests/unit/test_rules.py -k test_clean",
+        ExecutionContext(
+            command="pytest tests/unit/test_rules.py -k test_clean",
+            working_dir=str(_REPO_ROOT),
+            modified_files=("harness/rules/engine.py",),
+        ),
+    )
+    assert valid_res.status == GateStatus.ALLOW

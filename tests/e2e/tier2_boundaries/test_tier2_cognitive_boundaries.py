@@ -16,8 +16,11 @@ import time
 from pathlib import Path
 from typing import Any, Dict
 
+import pytest
+
 from harness.adjudication.baseline_modeler import BaselineModeler
 from harness.foundation.exceptions import (
+    ArchitectureViolationError,
     BehavioralInterceptionError,
 )
 from harness.foundation.types import (
@@ -26,6 +29,7 @@ from harness.foundation.types import (
     GateStatus,
     Verdict,
 )
+from harness.rules.engine import RuleEngine, build_project_context
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 
@@ -595,15 +599,58 @@ def test_t2_f5_bva_post_verification_extra_read(
     assert res.status in (GateStatus.INTERCEPT_WITH_QUESTION, GateStatus.BLOCK)
 
 
-def test_t2_f5_bva_boundary_between_real_and_hypothetical() -> None:
-    """F5.BVA.5: Clarifies real blocker vs hypothetical risk in cognitive scaffolding spec."""
-    spec_path = _REPO_ROOT / "specs" / "cognitive_scaffolding.md"
-    assert spec_path.is_file(), "specs/cognitive_scaffolding.md must exist"
-    content = spec_path.read_text(encoding="utf-8")
-    assert "真实阻塞" in content or "物理直觉" in content or "阻断" in content
-    assert (
-        "虚构" in content
-        or "臆想" in content
-        or "假设性" in content
-        or "防御" in content
+def test_t2_f5_bva_boundary_between_real_and_hypothetical(
+    tmp_path: Path,
+    harness_api: Any,
+    sample_code_snippets: Dict[str, str],
+) -> None:
+    """F5.BVA.5: Separates real blocking failures from compliant code and focused checks."""
+    for case_name, snippet_key, expected_rule in (
+        ("getattr_case", "violation_defensive_getattr", "fail_fast_defensive_getattr"),
+        ("swallow_case", "violation_silent_swallowing", "fail_fast_silent_swallowing"),
+    ):
+        case_dir = tmp_path / case_name
+        case_dir.mkdir(parents=True, exist_ok=True)
+        (case_dir / "pyproject.toml").write_text("[project]\nname = 'demo'\n", encoding="utf-8")
+        (case_dir / "service.py").write_text(
+            sample_code_snippets[snippet_key], encoding="utf-8"
+        )
+        ctx = build_project_context(case_dir, scan_dirs=(".",))
+        engine = RuleEngine()
+        engine.register_rules(engine.default_rules())
+        with pytest.raises(ArchitectureViolationError) as exc_info:
+            engine.check_and_raise(ctx)
+        assert any(v.rule_name == expected_rule for v in exc_info.value.violations)
+
+    clean_dir = tmp_path / "clean_case"
+    clean_dir.mkdir(parents=True, exist_ok=True)
+    (clean_dir / "pyproject.toml").write_text("[project]\nname = 'demo'\n", encoding="utf-8")
+    (clean_dir / "service.py").write_text(
+        sample_code_snippets["clean_module"], encoding="utf-8"
     )
+    clean_ctx = build_project_context(clean_dir, scan_dirs=(".",))
+    clean_engine = RuleEngine()
+    clean_engine.register_rules(clean_engine.default_rules())
+    assert clean_engine.check_and_raise(clean_ctx) == []
+
+    interceptor = harness_api.command_interceptor_cls()
+    focused_ctx = ExecutionContext(
+        command="pytest tests/unit/test_config.py -k test_empty",
+        working_dir=str(_REPO_ROOT),
+        modified_files=("harness/config/loader.py",),
+        history_commands=(),
+    )
+    focused_res = interceptor.intercept(focused_ctx.command, focused_ctx)
+    assert focused_res.status in (GateStatus.ALLOW, GateStatus.FAST_PATH)
+    assert focused_res.question is None
+
+    blind_read_ctx = ExecutionContext(
+        command="cat harness/config/loader.py",
+        working_dir=str(_REPO_ROOT),
+        modified_files=(),
+        history_commands=("pytest tests/unit/test_config.py -k test_empty",),
+    )
+    blind_res = interceptor.intercept(blind_read_ctx.command, blind_read_ctx)
+    assert blind_res.status == GateStatus.INTERCEPT_WITH_QUESTION
+    assert blind_res.matched_rule == "post_verification_extra_read"
+    assert blind_res.motivation == BadMotivationType.DEFENSIVE_ANXIETY

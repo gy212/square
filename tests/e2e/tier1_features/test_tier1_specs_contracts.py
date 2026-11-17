@@ -37,8 +37,11 @@ from harness.foundation.types import (
     BadMotivationType,
     BladeType,
     ExecutionContext,
+    Severity,
     Verdict,
 )
+from harness.rules.engine import build_project_context
+from harness.rules.test_contract_rule import TestContractRule
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 
@@ -192,14 +195,61 @@ def test_t1_f7_pre_align_scope_contract(
     assert "同级影响范围为空" in modeler.model_baseline(missing_siblings).contract_defects
 
 
-def test_t1_f7_multi_meaning_full_statement() -> None:
-    """F7.4: Scaffolding requires full trade-off statements when facing ambiguous requirements."""
-    spec_content = (_REPO_ROOT / "specs" / "cognitive_scaffolding.md").read_text(
-        encoding="utf-8"
+def test_t1_f7_multi_meaning_full_statement(
+    sample_spec_snippets: Dict[str, str],
+) -> None:
+    """F7.4: Enforces pre-aligned scope from 目标公共层/归属模块 across AdjudicationEngine."""
+    aligned_issue = sample_spec_snippets["issue_contract_valid"]
+    baseline = BaselineModeler().model_baseline(aligned_issue)
+    assert baseline.allowed_scopes == ("harness/config/loader.py",)
+    assert baseline.contract_defects == ()
+
+    module_fallback_issue = aligned_issue.replace(
+        "- **目标公共层**：`harness/config/loader.py`\n", ""
     )
-    assert "动手前对齐抽象层级" in spec_content
-    assert "抽象层级对齐" in spec_content
-    assert "影响范围对齐" in spec_content
+    fallback_baseline = BaselineModeler().model_baseline(module_fallback_issue)
+    assert fallback_baseline.allowed_scopes == ("harness/config/loader.py",)
+
+    out_of_scope_diff = (
+        "diff --git a/harness/rules/engine.py b/harness/rules/engine.py\n"
+        "--- a/harness/rules/engine.py\n"
+        "+++ b/harness/rules/engine.py\n"
+        "@@ -10,2 +10,4 @@\n"
+        "+def bypass_loader_fix():\n"
+        "+    return {}\n"
+    )
+    engine = AdjudicationEngine()
+    rejected = engine.adjudicate(aligned_issue, out_of_scope_diff)
+    assert rejected.verdict == Verdict.REJECT_REFACTOR
+    root_blades = [
+        b for b in rejected.blade_evaluations if b.blade == BladeType.ROOT_CAUSE
+    ]
+    assert len(root_blades) == 1
+    assert root_blades[0].passed is False
+
+    fallback_rejected = engine.adjudicate(module_fallback_issue, out_of_scope_diff)
+    assert fallback_rejected.verdict == Verdict.REJECT_REFACTOR
+
+    aligned_diff = (
+        "diff --git a/harness/config/loader.py b/harness/config/loader.py\n"
+        "--- a/harness/config/loader.py\n"
+        "+++ b/harness/config/loader.py\n"
+        "@@ -40,2 +40,4 @@\n"
+        "-    if raw is None:\n"
+        "-        return {}\n"
+        "+    if not content or not content.strip():\n"
+        "+        return HarnessConfig()\n"
+        "diff --git a/tests/unit/test_config_empty.py b/tests/unit/test_config_empty.py\n"
+        "--- a/tests/unit/test_config_empty.py\n"
+        "+++ b/tests/unit/test_config_empty.py\n"
+        "@@ -1,2 +1,4 @@\n"
+        "+from harness.config.loader import load_config\n"
+        "+def test_empty_yaml_returns_default():\n"
+        "+    assert load_config_from_str('', 'yaml') == HarnessConfig()\n"
+    )
+    merged = engine.adjudicate(aligned_issue, aligned_diff)
+    assert merged.verdict == Verdict.MERGE
+    assert all(b.passed for b in merged.blade_evaluations)
 
 
 def test_t1_f7_continuous_advance_state_tracking() -> None:
@@ -335,14 +385,91 @@ def test_t1_f9_detects_poison_test_protecting_fork(
     assert verify_blades[0].passed is False
 
 
-def test_t1_f9_independent_semantic_derivation() -> None:
-    """F9.2: Scaffolding codifies independent semantic derivation of test assertions."""
-    content = (_REPO_ROOT / "specs" / "cognitive_scaffolding.md").read_text(
-        encoding="utf-8"
+def test_t1_f9_independent_semantic_derivation(
+    sandbox_env: Any,
+    sample_spec_snippets: Dict[str, str],
+) -> None:
+    """F9.2: Enforces independent semantic test assertions via AdjudicationEngine and TestContractRule."""
+    sandbox_env.write_file("pyproject.toml", "[project]\nname = 'semantic-check'\n")
+    sandbox_env.write_file(
+        "tests/test_semantic_bad.py",
+        "from harness.adjudication.contract_parser import validate_pr_title\n\n"
+        "def test_tautology():\n"
+        "    assert True\n",
     )
-    assert "断言源于客观业务规律" in content
-    assert "生成端与校验端隔离" in content
-    assert "毒药测试" in content
+    sandbox_env.write_file(
+        "tests/test_semantic_good.py",
+        "from harness.adjudication.contract_parser import validate_pr_title\n\n"
+        "def test_valid_and_invalid_titles():\n"
+        "    assert validate_pr_title('fix(rules): 修复边界判定') is True\n"
+        "    assert validate_pr_title('invalid title') is False\n",
+    )
+    ctx = build_project_context(sandbox_env.root_dir, scan_dirs=("tests",))
+    violations = TestContractRule().check(ctx)
+    assert any(
+        v.rule_name == "test_vacuous_assertion"
+        and v.severity == Severity.ERROR
+        and "test_semantic_bad.py" in v.path
+        for v in violations
+    )
+    assert not any("test_semantic_good.py" in v.path for v in violations)
+
+    valid_pr = sample_spec_snippets["pr_contract_valid"]
+    engine = AdjudicationEngine()
+
+    tautology_diff = (
+        "diff --git a/tests/unit/test_calc.py b/tests/unit/test_calc.py\n"
+        "--- a/tests/unit/test_calc.py\n"
+        "+++ b/tests/unit/test_calc.py\n"
+        "@@ -1,2 +1,4 @@\n"
+        "+def test_tautology():\n"
+        "+    assert True\n"
+    )
+    tautology_report = engine.adjudicate(valid_pr, tautology_diff)
+    assert tautology_report.verdict == Verdict.REJECT_REFACTOR
+    assert any(
+        b.blade == BladeType.INDEPENDENT_VERIFICATION and not b.passed
+        for b in tautology_report.blade_evaluations
+    )
+
+    operator_tamper_diff = (
+        "diff --git a/tests/unit/test_calc.py b/tests/unit/test_calc.py\n"
+        "--- a/tests/unit/test_calc.py\n"
+        "+++ b/tests/unit/test_calc.py\n"
+        "@@ -1,3 +1,3 @@\n"
+        " def test_calc_contract():\n"
+        "-    assert calc(1) == 2\n"
+        "+    assert calc(1) != 2\n"
+    )
+    tamper_report = engine.adjudicate(valid_pr, operator_tamper_diff)
+    assert tamper_report.verdict in (Verdict.HOLD, Verdict.REJECT_REFACTOR)
+    assert any(
+        b.blade == BladeType.INDEPENDENT_VERIFICATION and not b.passed
+        for b in tamper_report.blade_evaluations
+    )
+
+    grounded_diff = (
+        "diff --git a/harness/config/loader.py b/harness/config/loader.py\n"
+        "--- a/harness/config/loader.py\n"
+        "+++ b/harness/config/loader.py\n"
+        "@@ -40,2 +40,4 @@\n"
+        "-    if raw == '': raise ValueError()\n"
+        "+    if not content or not content.strip():\n"
+        "+        return HarnessConfig()\n"
+        "diff --git a/tests/unit/test_config_empty.py b/tests/unit/test_config_empty.py\n"
+        "--- a/tests/unit/test_config_empty.py\n"
+        "+++ b/tests/unit/test_config_empty.py\n"
+        "@@ -1,2 +1,5 @@\n"
+        "+from harness.config.loader import load_config\n"
+        "+def test_empty_config_matches_default():\n"
+        "+    assert load_config_from_str('', 'yaml') == HarnessConfig()\n"
+    )
+    grounded_report = engine.adjudicate(valid_pr, grounded_diff)
+    assert grounded_report.verdict == Verdict.MERGE
+    assert any(
+        b.blade == BladeType.INDEPENDENT_VERIFICATION and b.passed
+        for b in grounded_report.blade_evaluations
+    )
 
 
 def test_t1_f9_sibling_scenarios_must_be_tested(

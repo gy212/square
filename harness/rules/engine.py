@@ -2,8 +2,10 @@
 
 from abc import ABC, abstractmethod
 import ast
+from collections import deque
 from dataclasses import dataclass, field
 import importlib
+import os
 from pathlib import Path
 import tempfile
 from typing import Any, Sequence
@@ -21,12 +23,12 @@ _PROJECT_ROOT_MARKERS: tuple[str, ...] = (
     "harness.yaml",
     "harness.yml",
     "pyproject.toml",
-    "pytest.ini",
     "setup.cfg",
     "setup.py",
     ".git",
 )
 _TEST_DIR_NAMES: frozenset[str] = frozenset({"tests", "test"})
+_DEFAULT_MAX_SCAN_DIRS = 4096
 _IGNORED_SCAN_DIRS: frozenset[str] = frozenset(
     {
         "__pycache__",
@@ -83,67 +85,176 @@ class ArchitectureRule(ABC):
         """Execute architecture inspection on the project context."""
 
 
+@dataclass(frozen=True)
+class _TreeSummary:
+    """Generic subtree file and directory classification flags."""
+
+    has_test_subdir: bool
+    has_prod_pkg_subdir: bool
+    has_test_py: bool
+    has_non_test_py: bool
+
+
 def _is_test_filename(name: str) -> bool:
-    """Return True when filename matches test, conftest, or package init naming."""
+    """Return True when filename matches pytest test or conftest naming."""
     return (
-        name == "__init__.py"
-        or name == "conftest.py"
+        name == "conftest.py"
         or name.startswith("test_")
         or name.endswith("_test.py")
+    )
+
+
+def _is_prod_py_filename(name: str) -> bool:
+    """Return True when filename is a non-test Python module other than __init__.py."""
+    return (
+        name.endswith(".py")
+        and name != "__init__.py"
+        and not _is_test_filename(name)
     )
 
 
 def _has_non_test_direct_py(directory: Path) -> bool:
     """Return True when directory directly contains any non-test Python source file."""
     try:
-        for child in directory.iterdir():
-            if (
-                child.is_file()
-                and child.suffix == ".py"
-                and not _is_test_filename(child.name)
-            ):
-                return True
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                if entry.is_symlink():
+                    continue
+                if entry.is_file(follow_symlinks=False) and _is_prod_py_filename(
+                    entry.name
+                ):
+                    return True
     except OSError:
         return False
     return False
 
 
-def _is_explicit_prod_root(directory: Path) -> bool:
-    """Return True when directory holds harness/src subdirectories or non-test root modules."""
-    if (directory / "harness").is_dir() or (directory / "src").is_dir():
-        return True
-    return _has_non_test_direct_py(directory)
+def _has_direct_test_subdir(directory: Path) -> bool:
+    """Return True when directory directly contains a non-symlink tests or test subdir."""
+    try:
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                if entry.is_symlink():
+                    continue
+                if (
+                    entry.is_dir(follow_symlinks=False)
+                    and entry.name in _TEST_DIR_NAMES
+                ):
+                    return True
+    except OSError:
+        return False
+    return False
 
 
-def _inspect_tree(directory: Path) -> tuple[bool, bool, bool]:
-    """Inspect subtree for production subdirectories, test files, and non-test Python files."""
-    has_prod_subdir = False
+def _inspect_tree(
+    directory: Path, max_dirs: int = _DEFAULT_MAX_SCAN_DIRS
+) -> _TreeSummary:
+    """Inspect subtree using bounded, symlink-safe os.scandir traversal."""
+    has_test_subdir = False
     has_test_py = False
     has_non_test_py = False
-    stack = [directory]
-    while stack:
-        cur = stack.pop()
+    subdir_stats: dict[str, list[bool]] = {}
+    queue: deque[tuple[Path, str | None, bool]] = deque([(directory, None, False)])
+    visited_dirs = 0
+
+    while queue and visited_dirs < max_dirs:
+        cur, top_subdir, in_test_dir = queue.popleft()
+        visited_dirs += 1
+        is_root = visited_dirs == 1
         try:
-            entries = list(cur.iterdir())
+            with os.scandir(cur) as entries:
+                for entry in entries:
+                    if entry.is_symlink():
+                        continue
+                    if entry.is_dir(follow_symlinks=False):
+                        if entry.name in _IGNORED_SCAN_DIRS:
+                            continue
+                        is_test_dir = entry.name in _TEST_DIR_NAMES
+                        if is_test_dir:
+                            has_test_subdir = True
+                        child_top = top_subdir
+                        if is_root and not is_test_dir:
+                            child_top = entry.name
+                            subdir_stats.setdefault(child_top, [False, False])
+                        queue.append(
+                            (Path(entry.path), child_top, in_test_dir or is_test_dir)
+                        )
+                    elif entry.is_file(follow_symlinks=False) and entry.name.endswith(
+                        ".py"
+                    ):
+                        if _is_test_filename(entry.name):
+                            has_test_py = True
+                            if top_subdir is not None:
+                                subdir_stats[top_subdir][1] = True
+                        elif _is_prod_py_filename(entry.name):
+                            if not in_test_dir:
+                                has_non_test_py = True
+                            if top_subdir is not None:
+                                subdir_stats[top_subdir][0] = True
         except OSError:
             continue
-        for entry in entries:
-            if entry.is_dir():
-                if entry.name in _IGNORED_SCAN_DIRS:
-                    continue
-                if entry.name in ("harness", "src"):
-                    has_prod_subdir = True
-                stack.append(entry)
-            elif entry.is_file() and entry.suffix == ".py":
-                if _is_test_filename(entry.name):
-                    has_test_py = True
-                else:
-                    has_non_test_py = True
-    return has_prod_subdir, has_test_py, has_non_test_py
+
+    has_prod_pkg_subdir = any(
+        has_prod and not has_test for has_prod, has_test in subdir_stats.values()
+    )
+    return _TreeSummary(
+        has_test_subdir=has_test_subdir,
+        has_prod_pkg_subdir=has_prod_pkg_subdir,
+        has_test_py=has_test_py,
+        has_non_test_py=has_non_test_py,
+    )
+
+
+def _has_outer_prod_code(
+    parent: Path,
+    exclude_dir: Path,
+    max_dirs: int = _DEFAULT_MAX_SCAN_DIRS,
+) -> bool:
+    """Return True when parent contains non-test Python source outside exclude_dir."""
+    queue: deque[Path] = deque([parent])
+    visited_dirs = 0
+
+    while queue and visited_dirs < max_dirs:
+        cur = queue.popleft()
+        visited_dirs += 1
+        is_parent_root = visited_dirs == 1
+        try:
+            with os.scandir(cur) as entries:
+                for entry in entries:
+                    if entry.is_symlink():
+                        continue
+                    if entry.is_dir(follow_symlinks=False):
+                        if (
+                            entry.name in _IGNORED_SCAN_DIRS
+                            or entry.name in _TEST_DIR_NAMES
+                        ):
+                            continue
+                        child = Path(entry.path)
+                        if child == exclude_dir:
+                            continue
+                        queue.append(child)
+                    elif entry.is_file(follow_symlinks=False) and entry.name.endswith(
+                        ".py"
+                    ):
+                        if _is_prod_py_filename(entry.name) or (
+                            not is_parent_root and entry.name == "__init__.py"
+                        ):
+                            return True
+        except OSError:
+            continue
+
+    return False
+
+
+def _is_valid_outer_root(parent: Path, child: Path, temp_root: Path) -> bool:
+    """Return True when parent is a safe outer directory containing production code."""
+    if parent == child or parent == temp_root or parent.parent == parent:
+        return False
+    return _has_outer_prod_code(parent, child)
 
 
 def _resolve_project_root(scan_root: Path) -> Path:
-    """Resolve the effective project root above scan_root via markers or test heuristics."""
+    """Resolve the effective project root above scan_root via markers or tree semantics."""
     resolved = scan_root.resolve()
     if resolved.is_file():
         resolved = resolved.parent
@@ -163,37 +274,71 @@ def _resolve_project_root(scan_root: Path) -> Path:
         if any((candidate / marker).exists() for marker in _PROJECT_ROOT_MARKERS):
             return candidate
 
-    has_prod_subdir, has_test_py, has_non_test_py = _inspect_tree(resolved)
+    summary = _inspect_tree(resolved)
     scan_is_prod = (
-        (resolved / "harness").is_dir()
-        or (resolved / "src").is_dir()
-        or (resolved / "tests").is_dir()
-        or (resolved / "test").is_dir()
-        or has_prod_subdir
-        or (has_non_test_py and not has_test_py)
+        summary.has_test_subdir
+        or summary.has_prod_pkg_subdir
+        or _has_non_test_direct_py(resolved)
+        or (summary.has_non_test_py and not summary.has_test_py)
     )
-    test_only_scan = not scan_is_prod and not has_non_test_py
+    test_only_scan = not scan_is_prod and not summary.has_non_test_py
 
-    if not scan_is_prod:
+    if not summary.has_test_subdir:
         for anc in candidates[1:]:
             if anc == anc.parent or anc.name not in _TEST_DIR_NAMES:
                 continue
-            if (
-                (anc / "harness").is_dir()
-                or (anc / "src").is_dir()
-                or (anc / "tests").is_dir()
-                or (anc / "test").is_dir()
-            ):
+            if _has_direct_test_subdir(anc):
                 continue
-            if not _has_non_test_direct_py(anc) or test_only_scan:
+            if not scan_is_prod and (
+                not _has_non_test_direct_py(anc) or test_only_scan
+            ):
+                return anc.parent
+            if summary.has_test_py and _is_valid_outer_root(anc.parent, anc, temp_root):
                 return anc.parent
 
     if resolved.name in _TEST_DIR_NAMES:
-        if _is_explicit_prod_root(resolved):
+        if (
+            not summary.has_test_subdir
+            and summary.has_test_py
+            and _is_valid_outer_root(resolved.parent, resolved, temp_root)
+        ):
+            return resolved.parent
+        if scan_is_prod:
             return resolved
         return resolved.parent
 
     return resolved
+
+
+def _iter_python_files(
+    target_dir: Path, max_dirs: int = _DEFAULT_MAX_SCAN_DIRS
+) -> list[Path]:
+    """Collect regular non-symlink Python files under target_dir with ignored dirs pruned."""
+    if target_dir.is_symlink() or not target_dir.is_dir():
+        return []
+    py_files: list[Path] = []
+    queue: deque[Path] = deque([target_dir])
+    visited_dirs = 0
+
+    while queue and visited_dirs < max_dirs:
+        cur = queue.popleft()
+        visited_dirs += 1
+        try:
+            with os.scandir(cur) as entries:
+                for entry in entries:
+                    if entry.is_symlink():
+                        continue
+                    if entry.is_dir(follow_symlinks=False):
+                        if entry.name not in _IGNORED_SCAN_DIRS:
+                            queue.append(Path(entry.path))
+                    elif entry.is_file(follow_symlinks=False) and entry.name.endswith(
+                        ".py"
+                    ):
+                        py_files.append(Path(entry.path))
+        except OSError:
+            continue
+
+    return sorted(py_files)
 
 
 def build_project_context(
@@ -215,7 +360,7 @@ def build_project_context(
         if not target_dir.exists():
             continue
 
-        for py_path in sorted(target_dir.rglob("*.py")):
+        for py_path in _iter_python_files(target_dir):
             if py_path in seen_paths:
                 continue
             rel_parts = py_path.relative_to(root).parts

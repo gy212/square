@@ -17,11 +17,13 @@ from harness.rules.engine import ArchitectureRule, ModuleContext, ProjectContext
 _QUOTA_RE = re.compile(r"Total:\s*Exactly\s+\d+\s+tests", re.IGNORECASE)
 _EPHEMERAL_STEM_RE = re.compile(r"(?:^|_)(?:m\d+|it\d+|chal\d*|challenger|phase\d+|round\d+|blindspots?|probes?|tmp|temp)(?:_|$)", re.IGNORECASE)
 _DOC_NAMES_RE = re.compile(r"(?:^|[/\\])(?:specs[/\\][^/\\\s]+\.md|AGENTS\.md|CLAUDE\.md|README\.md)$", re.IGNORECASE)
-_SPECS_SEG_RE = re.compile(r"(?:^|[/\\])specs(?:$|[/\\])", re.IGNORECASE)
+_PATH_SEPS = "/\\"
 _ALLOW_PRIV_IMPORT_TOP = frozenset({"tests", "test", "pytest", "_pytest", "unittest", "__future__"})
 _ALLOW_PRIV_CALL_RECV = frozenset({"self", "cls", "sys", "os", "pytest", "monkeypatch"})
 _STD_TEST_PARAMS = frozenset({"self", "cls", "tmp_path", "tmp_path_factory", "tmpdir", "capsys", "capsysbinary", "capfd", "capfdbinary", "monkeypatch", "caplog", "recwarn", "request", "pytestconfig", "cache", "doctest_namespace"})
-_TEMP_DOC_FIXTURES = frozenset({"tmp_path", "tmpdir", "sandbox_env"})
+_TEMP_DOC_FIXTURES = frozenset({"tmp_path", "tmp_path_factory", "tmpdir", "sandbox_env"})
+_TEMP_PATH_CALLS = frozenset({"Path", "PurePath", "PurePosixPath", "PosixPath", "str", "fspath", "join"})
+_TEMP_PATH_METHODS = frozenset({"mktemp", "getbasetemp", "joinpath", "resolve", "absolute", "expanduser", "with_name", "with_stem", "with_suffix", "as_posix"})
 _NON_GROUNDED_TOP = sys.stdlib_module_names | frozenset({"pytest", "_pytest", "unittest", "__future__", "tests", "test"})
 _EXEMPT_CALL_NAMES = frozenset({"skip", "skipif", "skiptest", "xfail", "fail"})
 _SETUP_NAMES = frozenset({"setup_method", "setup", "setUp", "setup_class", "setUpClass", "setup_module"})
@@ -105,9 +107,23 @@ def _const_truth(node: ast.expr) -> bool | None:
     if isinstance(node, ast.Constant):
         return bool(node.value)
     if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
-        return bool(node.elts)
+        if not node.elts:
+            return False
+        if any(
+            not isinstance(elt, ast.Starred) or _const_truth(elt.value) is True
+            for elt in node.elts
+        ):
+            return True
+        return None
     if isinstance(node, ast.Dict):
-        return None if (node.keys and all(k is None for k in node.keys)) else bool(node.keys)
+        if not node.keys:
+            return False
+        if any(
+            k is not None or _const_truth(v) is True
+            for k, v in zip(node.keys, node.values)
+        ):
+            return True
+        return None
     if isinstance(node, ast.Compare):
         cur = eval_const(node.left)
         if cur is not _SENTINEL:
@@ -144,35 +160,121 @@ def _is_skip_marker_expr(expr: ast.expr) -> bool:
         ident = target.attr.lower()
     return any(tok in ident for tok in ("skip", "skipif", "xfail", "skiptest"))
 
-def _has_effective_check(fn: ast.FunctionDef | ast.AsyncFunctionDef, cls_name: str | None, v_funcs: set[str], v_methods: dict[str, set[str]], local_classes: dict[str, ast.ClassDef], mod_vars: dict[str, str]) -> bool:
-    """Return True when fn executes an assert, raises/warns call, or verified local helper."""
+def _collect_nested_fns(
+    fn: ast.FunctionDef | ast.AsyncFunctionDef,
+) -> dict[str, list[ast.FunctionDef | ast.AsyncFunctionDef]]:
+    """Collect nested functions defined directly in fn's executable scope."""
+    nested: dict[str, list[ast.FunctionDef | ast.AsyncFunctionDef]] = {}
+    queue: deque[ast.AST] = deque(fn.body)
+    while queue:
+        node = queue.popleft()
+        if isinstance(node, _FN_TYPES):
+            nested.setdefault(node.name, []).append(node)
+            continue
+        if isinstance(node, (ast.ClassDef, ast.Lambda)):
+            continue
+        queue.extend(ast.iter_child_nodes(node))
+    return nested
+
+
+def _is_verified_method_call(
+    func: ast.Attribute,
+    cls_name: str | None,
+    v_methods: dict[str, set[str]],
+    local_classes: dict[str, ast.ClassDef],
+    var_classes: dict[str, str],
+) -> bool:
+    """Return True when an attribute call targets a verified method or super delegation."""
+    attr, recv = func.attr, func.value
+    if (
+        isinstance(recv, ast.Call)
+        and isinstance(recv.func, ast.Name)
+        and recv.func.id == "super"
+    ):
+        return bool(
+            cls_name
+            and cls_name in local_classes
+            and any(
+                isinstance(base, ast.Name) and attr in v_methods.get(base.id, ())
+                for base in local_classes[cls_name].bases
+            )
+        )
+    owner = ""
+    if isinstance(recv, ast.Name):
+        owner = (
+            cls_name
+            if (cls_name and recv.id in ("self", "cls"))
+            else var_classes.get(recv.id, recv.id)
+        )
+    elif isinstance(recv, ast.Call) and isinstance(recv.func, ast.Name):
+        owner = recv.func.id
+    return attr in v_methods.get(owner, ())
+
+
+def _has_effective_check(
+    fn: ast.FunctionDef | ast.AsyncFunctionDef,
+    cls_name: str | None,
+    v_funcs: set[str],
+    v_methods: dict[str, set[str]],
+    local_classes: dict[str, ast.ClassDef],
+    mod_vars: dict[str, str],
+) -> bool:
+    """Return True when fn executes an assert, raises/warns call, or verified helper."""
     exec_nodes = list(_iter_exec_nodes(fn))
     var_classes = dict(mod_vars)
     for sub in exec_nodes:
         val, targets = _assign_rhs_targets(sub)
-        if isinstance(val, ast.Call) and isinstance(val.func, ast.Name) and val.func.id in local_classes:
-            var_classes.update({t.id: val.func.id for t in targets if isinstance(t, ast.Name)})
+        if (
+            isinstance(val, ast.Call)
+            and isinstance(val.func, ast.Name)
+            and val.func.id in local_classes
+        ):
+            var_classes.update(
+                {t.id: val.func.id for t in targets if isinstance(t, ast.Name)}
+            )
+
+    nested_fns = _collect_nested_fns(fn)
+    eff_v_funcs = {name for name in v_funcs if name not in nested_fns}
+    while nested_fns:
+        changed = False
+        for fname, defs in nested_fns.items():
+            if fname not in eff_v_funcs and all(
+                _has_effective_check(
+                    dfn, cls_name, eff_v_funcs, v_methods, local_classes, mod_vars
+                )
+                for dfn in defs
+            ):
+                eff_v_funcs.add(fname)
+                changed = True
+        if not changed:
+            break
+
     for sub in exec_nodes:
         if isinstance(sub, ast.Assert):
             return True
         if isinstance(sub, ast.Call):
             callee = _callee_name(sub).lower()
-            if callee in ("raises", "warns") or callee.startswith("assert") or (isinstance(sub.func, ast.Name) and sub.func.id in v_funcs):
+            if (
+                callee in ("raises", "warns")
+                or callee.startswith("assert")
+                or (isinstance(sub.func, ast.Name) and sub.func.id in eff_v_funcs)
+            ):
                 return True
-            if isinstance(sub.func, ast.Attribute):
-                attr, recv, owner = sub.func.attr, sub.func.value, ""
-                if isinstance(recv, ast.Name):
-                    owner = cls_name if (cls_name and recv.id in ("self", "cls")) else var_classes.get(recv.id, recv.id)
-                elif isinstance(recv, ast.Call) and isinstance(recv.func, ast.Name):
-                    owner = recv.func.id
-                if attr in v_methods.get(owner, ()):
-                    return True
+            if isinstance(sub.func, ast.Attribute) and _is_verified_method_call(
+                sub.func, cls_name, v_methods, local_classes, var_classes
+            ):
+                return True
     return False
+
 
 def _check_vacuous_assertions(mod_ctx: ModuleContext) -> list[Violation]:
     """Detect tautological assert statements and assertion-free test functions."""
     violations = [_v(Severity.ERROR, "test_vacuous_assertion", mod_ctx.rel_path, n.lineno, "Tautological assertion always evaluates to True.") for n in ast.walk(mod_ctx.tree) if isinstance(n, ast.Assert) and _const_truth(n.test) is True]
     local_classes = {s.name: s for s in mod_ctx.tree.body if isinstance(s, ast.ClassDef)}
+    own_methods = {
+        cname: {m.name for m in cnode.body if isinstance(m, _FN_TYPES)}
+        for cname, cnode in local_classes.items()
+    }
     mod_vars: dict[str, str] = {}
     for stmt in mod_ctx.tree.body:
         val, tgts = _assign_rhs_targets(stmt)
@@ -187,9 +289,11 @@ def _check_vacuous_assertions(mod_ctx: ModuleContext) -> list[Violation]:
                 changed = True
         for cname, cnode in local_classes.items():
             for base in cnode.bases:
-                if isinstance(base, ast.Name) and base.id in v_methods and not v_methods[base.id].issubset(v_methods[cname]):
-                    v_methods[cname].update(v_methods[base.id])
-                    changed = True
+                if isinstance(base, ast.Name) and base.id in v_methods:
+                    inherited = v_methods[base.id] - own_methods[cname]
+                    if not inherited.issubset(v_methods[cname]):
+                        v_methods[cname].update(inherited)
+                        changed = True
             for m in cnode.body:
                 if isinstance(m, _FN_TYPES) and m.name not in v_methods[cname] and _has_effective_check(m, cname, v_funcs, v_methods, local_classes, mod_vars):
                     v_methods[cname].add(m.name)
@@ -210,24 +314,141 @@ def _check_vacuous_assertions(mod_ctx: ModuleContext) -> list[Violation]:
             violations.append(_v(Severity.ERROR, "test_vacuous_assertion", mod_ctx.rel_path, fn.lineno, f"{label} lacks assertions or raises/warns verification."))
     return violations
 
+
+def _is_temp_rooted(expr: ast.expr, temp_vars: set[str]) -> bool:
+    """Return True when expr derives from a temporary sandbox fixture or path."""
+    if isinstance(expr, ast.Name):
+        return expr.id in temp_vars
+    if isinstance(expr, ast.Attribute):
+        return _is_temp_rooted(expr.value, temp_vars)
+    if isinstance(expr, ast.BinOp) and isinstance(expr.op, (ast.Div, ast.Add)):
+        return _is_temp_rooted(expr.left, temp_vars)
+    if isinstance(expr, ast.JoinedStr):
+        return (
+            bool(expr.values)
+            and isinstance(expr.values[0], ast.FormattedValue)
+            and _is_temp_rooted(expr.values[0].value, temp_vars)
+        )
+    if isinstance(expr, ast.Call):
+        if (
+            isinstance(expr.func, ast.Attribute)
+            and expr.func.attr in _TEMP_PATH_METHODS
+            and _is_temp_rooted(expr.func.value, temp_vars)
+        ):
+            return True
+        if (
+            _callee_name(expr) in _TEMP_PATH_CALLS
+            and expr.args
+            and _is_temp_rooted(expr.args[0], temp_vars)
+        ):
+            return True
+    return False
+
+
+def _collect_temp_vars(
+    fn: ast.FunctionDef | ast.AsyncFunctionDef, exec_nodes: list[ast.AST]
+) -> set[str]:
+    """Propagate variable names bound to temporary directory fixtures within fn."""
+    temp_vars = {
+        a.arg
+        for a in (*fn.args.posonlyargs, *fn.args.args, *fn.args.kwonlyargs)
+        if a.arg in _TEMP_DOC_FIXTURES
+    }
+    while True:
+        before = len(temp_vars)
+        for sub in exec_nodes:
+            val, targets = _assign_rhs_targets(sub)
+            if val is not None and _is_temp_rooted(val, temp_vars):
+                temp_vars.update(t.id for t in targets if isinstance(t, ast.Name))
+            elif isinstance(sub, ast.NamedExpr) and _is_temp_rooted(
+                sub.value, temp_vars
+            ):
+                temp_vars.add(sub.target.id)
+            elif isinstance(sub, (ast.With, ast.AsyncWith)):
+                for item in sub.items:
+                    if isinstance(item.optional_vars, ast.Name) and _is_temp_rooted(
+                        item.context_expr, temp_vars
+                    ):
+                        temp_vars.add(item.optional_vars.id)
+        if len(temp_vars) == before:
+            break
+    return temp_vars
+
+
+def _is_temp_io_call(call: ast.Call, temp_vars: set[str]) -> bool:
+    """Return True when a read or open call targets a temporary-fixture-rooted path."""
+    if isinstance(call.func, ast.Attribute) and _is_temp_rooted(
+        call.func.value, temp_vars
+    ):
+        return True
+    if _callee_name(call) == "open":
+        if call.args and _is_temp_rooted(call.args[0], temp_vars):
+            return True
+        for kw in call.keywords:
+            if kw.arg == "file" and _is_temp_rooted(kw.value, temp_vars):
+                return True
+    return False
+
+
+def _path_str(expr: ast.expr, temp_vars: set[str]) -> str | None:
+    """Extract normalized path string from literal, f-string, Path division, or join call."""
+    if _is_temp_rooted(expr, temp_vars):
+        return None
+    if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
+        return expr.value
+    if isinstance(expr, ast.JoinedStr):
+        return (
+            "".join(
+                v.value
+                if isinstance(v, ast.Constant) and isinstance(v.value, str)
+                else "_"
+                for v in expr.values
+            )
+            or None
+        )
+    if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Div):
+        right = _path_str(expr.right, temp_vars)
+        if right is None:
+            return None
+        left = _path_str(expr.left, temp_vars)
+        return f"{left.rstrip(_PATH_SEPS)}/{right.lstrip(_PATH_SEPS)}" if left else right
+    if isinstance(expr, ast.Call) and _callee_name(expr) in (
+        "Path",
+        "PurePath",
+        "PurePosixPath",
+        "PosixPath",
+        "join",
+    ):
+        parts = [p for arg in expr.args if (p := _path_str(arg, temp_vars))]
+        if parts:
+            return "/".join(
+                p.strip(_PATH_SEPS)
+                if i > 0 or len(parts) < len(expr.args)
+                else p.rstrip(_PATH_SEPS)
+                for i, p in enumerate(parts)
+            )
+    return None
+
+
+def _iter_non_temp_exec_nodes(
+    fn: ast.FunctionDef | ast.AsyncFunctionDef, temp_vars: set[str]
+) -> Iterator[ast.AST]:
+    """Yield execution nodes in fn skipping nested defs and temp-rooted subtrees."""
+    queue: deque[ast.AST] = deque(
+        n for n in fn.body if not isinstance(n, _NESTED_DEFS)
+    )
+    while queue:
+        node = queue.popleft()
+        if isinstance(node, ast.expr) and _is_temp_rooted(node, temp_vars):
+            continue
+        yield node
+        for child in ast.iter_child_nodes(node):
+            if not isinstance(child, _NESTED_DEFS):
+                queue.append(child)
+
+
 def _check_warning_patterns(mod_ctx: ModuleContext, warn_test_lines: int) -> list[Violation]:
     """Check ephemeral naming, private method calls, raw doc assertions, and test module budget."""
-    def path_str(expr: ast.expr) -> str | None:
-        if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
-            return expr.value
-        if isinstance(expr, ast.JoinedStr):
-            return "".join(v.value if isinstance(v, ast.Constant) and isinstance(v.value, str) else "_" for v in expr.values) or None
-        if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Div):
-            right = path_str(expr.right)
-            if right is None:
-                return None
-            left = path_str(expr.left)
-            return f"{left.rstrip('/\\')}/{right.lstrip('/\\')}" if left else right
-        if isinstance(expr, ast.Call) and _callee_name(expr) in ("Path", "PurePath", "PurePosixPath", "PosixPath", "join"):
-            parts = [p for arg in expr.args if (p := path_str(arg))]
-            if parts:
-                return "/".join(p.strip("/\\") if i > 0 or len(parts) < len(expr.args) else p.rstrip("/\\") for i, p in enumerate(parts))
-        return None
     violations: list[Violation] = []
     if _EPHEMERAL_STEM_RE.search(stem := Path(mod_ctx.rel_path).stem):
         violations.append(_v(Severity.WARNING, "test_ephemeral_naming", mod_ctx.rel_path, 1, f"Ephemeral test module name '{stem}' should be merged into its domain test file."))
@@ -238,9 +459,26 @@ def _check_warning_patterns(mod_ctx: ModuleContext, warn_test_lines: int) -> lis
             violations.append(_v(Severity.WARNING, "test_private_access", mod_ctx.rel_path, node.lineno, f"Direct private method call '.{node.func.attr}()' couples tests to internal implementation."))
         elif isinstance(node, _FN_TYPES) and node.name.startswith("test_"):
             exec_nodes = list(_iter_exec_nodes(node))
-            path_strs = [p for sub in exec_nodes if (p := path_str(sub)) is not None]
-            read_lines = [s.lineno for s in exec_nodes if isinstance(s, ast.Call) and ((isinstance(s.func, ast.Attribute) and s.func.attr in ("read_text", "read_bytes")) or _callee_name(s) == "open")]
-            if read_lines and any(_DOC_NAMES_RE.search(p) for p in path_strs) and not (({a.arg for a in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs)} & _TEMP_DOC_FIXTURES) and not any(_SPECS_SEG_RE.search(p) for p in path_strs)):
+            temp_vars = _collect_temp_vars(node, exec_nodes)
+            path_strs = [
+                p
+                for sub in _iter_non_temp_exec_nodes(node, temp_vars)
+                if isinstance(sub, ast.expr) and (p := _path_str(sub, temp_vars)) is not None
+            ]
+            read_lines = [
+                s.lineno
+                for s in exec_nodes
+                if isinstance(s, ast.Call)
+                and (
+                    (
+                        isinstance(s.func, ast.Attribute)
+                        and s.func.attr in ("read_text", "read_bytes")
+                    )
+                    or _callee_name(s) == "open"
+                )
+                and not _is_temp_io_call(s, temp_vars)
+            ]
+            if read_lines and any(_DOC_NAMES_RE.search(p) for p in path_strs):
                 violations.append(_v(Severity.WARNING, "test_raw_doc_assertion", mod_ctx.rel_path, min(read_lines), f"Test '{node.name}' reads documentation directly via file IO."))
     return violations
 

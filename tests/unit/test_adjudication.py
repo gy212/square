@@ -13,8 +13,15 @@ from harness.adjudication.contract_parser import (
     extract_comparison_rows,
     extract_contract_field,
     extract_contract_items,
+    extract_scope_paths,
     is_none_declaration,
+    path_matches_scope,
     strip_contract_field,
+    validate_pr_title,
+)
+from harness.adjudication.diff_inspector import (
+    analyze_test_diff,
+    split_diff_blocks,
 )
 from harness.adjudication.formatter import InvertedPyramidFormatter
 from harness.adjudication.surgical_blades import (
@@ -768,3 +775,250 @@ class TestAdjudicationEngine:
         assert "- **代码位置**：`d_ui/view.py`" in report
         assert "- **代码位置**：待整改模块核心变更点" in report
         assert "`a.py`" not in report and "`b.py`" not in report and "`c.py`" not in report
+
+
+class TestRound2AdjudicationContracts:
+    """Tests for segment globs, symbol scopes, literal stripping, and assertion audit."""
+
+    @pytest.mark.parametrize(
+        ("title", "expected"),
+        [
+            ("fix(cli): CLI 检查入口统一复用默认规则集", True),
+            ("fix(rules): `TestRule` 放行星号解包断言", True),
+            ("refactor(ast): `AST` 解析缓存统一归一", True),
+            ("fix(cli): English only summary", False),
+            ("fix(cli):    ", False),
+            ("fix(cli): \n换行标题", False),
+            ("fix(rules): `TestContractRule` 放行星号解包断言", False),
+        ],
+    )
+    def test_pr_title_allows_leading_english_terms_and_backticks(
+        self, title: str, expected: bool
+    ) -> None:
+        assert validate_pr_title(title) is expected
+
+    def test_segment_glob_and_dotted_symbol_scopes(self) -> None:
+        assert path_matches_scope("harness/cli/entrypoint.py", "harness/*.py") is False
+        assert path_matches_scope("harness/top.py", "harness/*.py") is True
+        assert path_matches_scope("harness/top.py", "harness/**/*.py") is True
+        assert path_matches_scope("harness/cli/entrypoint.py", "harness/**/*.py") is True
+        assert path_matches_scope("harness/cli/entrypoint.py", "harness/*") is False
+        assert path_matches_scope("harness/top.py", "harness/*") is True
+        assert path_matches_scope("harness/mod1.py", "harness/mod?.py") is True
+        assert path_matches_scope("harness/mod12.py", "harness/mod?.py") is False
+
+        extracted = extract_scope_paths(
+            ["harness.rules.engine.RuleEngine", "harness/config/loader.py::load_config#L10"]
+        )
+        assert extracted == ["harness/rules/engine/RuleEngine", "harness/config/loader.py"]
+        assert path_matches_scope("harness/rules/engine.py", extracted[0]) is True
+        assert path_matches_scope("harness/rules/cleanliness_rule.py", extracted[0]) is False
+        assert path_matches_scope("harness/rules/engine.py", "harness/rules/engine/") is False
+        assert path_matches_scope("harness/rules/__init__.py", "harness.rules.RuleEngine") is True
+        assert path_matches_scope("harness/rules/engine.py", "harness/rules/engine/A/B/C") is False
+
+    def test_prose_target_layer_falls_back_to_root_module_scope(self) -> None:
+        issue = (
+            "## 摘要\n\n修复加载异常。\n\n"
+            "- **归属模块**：`harness/config/loader.py`\n\n"
+            "## 2. 架构归属与影响范围\n\n"
+            "- **目标公共层**：配置解析核心层\n"
+            "- **同级影响范围**：YAML、JSON\n"
+            "- **待移除旧路径**：无\n"
+        )
+        baseline = BaselineModeler().model_baseline(issue)
+        assert baseline.expected_layer == "配置解析核心层"
+        assert baseline.allowed_scopes == ("harness/config/loader.py",)
+
+        engine = AdjudicationEngine()
+        in_scope = "diff --git a/harness/config/loader.py b/harness/config/loader.py\n+x = 1\n"
+        out_scope = "diff --git a/harness/cli/entrypoint.py b/harness/cli/entrypoint.py\n+x = 1\n"
+        assert engine.adjudicate(issue, in_scope).verdict == Verdict.MERGE
+        assert engine.adjudicate(issue, out_scope).verdict == Verdict.REJECT_REFACTOR
+
+    @pytest.mark.parametrize(
+        "unicode_header",
+        [
+            "diff --git a/src/配置.py b/src/配置.py",
+            'diff --git "a/src/\\351\\205\\215\\347\\275\\256.py" "b/src/\\351\\205\\215\\347\\275\\256.py"',
+        ],
+    )
+    def test_formatter_unicode_multi_file_location_extraction(
+        self, unicode_header: str
+    ) -> None:
+        multi_diff = f"diff --git a/a.py b/a.py\n+x = 1\n{unicode_header}\n+y = 2\n"
+        blades = [
+            BladeResult(
+                blade=BladeType.ROOT_CAUSE,
+                passed=False,
+                score=0.0,
+                observations=("修改了未对齐范围的文件: `src/配置.py`",),
+                fatal_cause="[P0] 修改超出已对齐的作用域范围: src/配置.py",
+                remediation="收敛改动",
+            )
+        ]
+        report = InvertedPyramidFormatter().format(
+            task_spec="多文件变更",
+            pr_diff=multi_diff,
+            baseline=None,
+            blade_evaluations=blades,
+            verdict=Verdict.REJECT_REFACTOR,
+            fatal_cause="存在阻断项",
+        )
+        assert "- **代码位置**：`src/配置.py`" in report
+        assert "待整改模块核心变更点" not in report
+
+    def test_self_hosting_rule_literals_and_docs_return_merge(self) -> None:
+        pr_spec = (
+            "## 摘要\n\n完善规则与文档。\n\n"
+            "## 1. 架构变更与清理\n\n"
+            "- **根因修改位置**：`harness/rules/sample_guard.py`, `tests/unit/test_fixtures.py`\n"
+            "- **同级场景覆盖**：规则引擎、夹具字符串、文档说明\n"
+            "- **已移除旧路径**：无\n- **未覆盖项与保留分支**：无\n\n"
+            "## 3. 测试与验证说明\n\n- **变更测试断言说明**：无\n"
+        )
+        self_diff = (
+            "diff --git a/docs/guide.md b/docs/guide.md\n"
+            "+严禁写入 `if use_legacy:`、`sample_id == 'sample_xyz'`、`# unaligned change` 与 `assert True`\n"
+            "diff --git a/harness/rules/sample_guard.py b/harness/rules/sample_guard.py\n"
+            "+PAT_LEGACY = r\"if\\s+use_(?:legacy|v2)\"\n"
+            "+PAT_ASSERT = \"assert True\"\n"
+            "+PAT_SCOPE = \"# unaligned change\"\n"
+            "+PAT_POISON = \"# 保护错误特判的毒药测试\"\n"
+            "+DOC = \"\"\"\n"
+            "+if sample_id == 'sample_xyz':\n"
+            "+    assert True\n"
+            "+'state_1': {}\n"
+            "+def test_fake():\n"
+            "+    assert True\n"
+            "+\"\"\"\n"
+            "diff --git a/tests/unit/test_fixtures.py b/tests/unit/test_fixtures.py\n"
+            "+def test_rule_strings():\n"
+            "+    sample = \"def test_fake():\\n    assert True\"\n"
+            "+    assert PAT_ASSERT != sample\n"
+        )
+        report = AdjudicationEngine().adjudicate(pr_spec, self_diff)
+        assert report.verdict == Verdict.MERGE
+
+    def test_prod_internal_assert_deletion_returns_merge(self) -> None:
+        pr_spec = (
+            "## 摘要\n\n移除内部断言改为显式分支。\n\n"
+            "## 1. 架构变更与清理\n\n"
+            "- **根因修改位置**：`harness/config/loader.py`\n"
+            "- **同级场景覆盖**：YAML、JSON\n"
+            "- **已移除旧路径**：无\n- **未覆盖项与保留分支**：无\n\n"
+            "## 3. 测试与验证说明\n\n- **变更测试断言说明**：无\n"
+        )
+        prod_diff = (
+            "diff --git a/harness/config/loader.py b/harness/config/loader.py\n"
+            "--- a/harness/config/loader.py\n+++ b/harness/config/loader.py\n"
+            "@@ -10,3 +10,4 @@\n"
+            "-    assert raw is not None\n"
+            "+    if raw is None:\n+        return {}\n"
+        )
+        assert analyze_test_diff(split_diff_blocks(prod_diff)).modified_tests == frozenset()
+        assert AdjudicationEngine().adjudicate(pr_spec, prod_diff).verdict == Verdict.MERGE
+
+    def test_nested_helper_preserves_test_scope_and_blocks_cross_test_offset(self) -> None:
+        diff = (
+            "diff --git a/tests/unit/test_nested.py b/tests/unit/test_nested.py\n"
+            "--- a/tests/unit/test_nested.py\n+++ b/tests/unit/test_nested.py\n"
+            "@@ -1,6 +1,9 @@\n"
+            " def test_a():\n"
+            "     def helper():\n"
+            "         return 1\n"
+            "-    assert helper() == 1\n"
+            "+    _ = helper()\n"
+            " def test_b():\n"
+            "+    assert compute(2) == 2\n"
+            "+    assert compute(3) == 3\n"
+        )
+        summary = analyze_test_diff(split_diff_blocks(diff))
+        assert summary.modified_tests == frozenset({"test_a"})
+        assert summary.has_unpreserved_deleted_assert is True
+
+        none_spec = "## 3. 测试与验证说明\n\n- **变更测试断言说明**：无\n"
+        res = AdjudicationEngine().adjudicate(none_spec, diff)
+        assert res.verdict in (Verdict.HOLD, Verdict.REJECT_REFACTOR)
+
+        identical_move_diff = (
+            "diff --git a/tests/unit/test_nested.py b/tests/unit/test_nested.py\n"
+            "--- a/tests/unit/test_nested.py\n+++ b/tests/unit/test_nested.py\n"
+            "@@ -1,4 +1,5 @@\n"
+            " def test_a():\n"
+            "-    assert helper() == 1  # old\n"
+            "+    if True:\n"
+            "+        assert helper() == 1  # reformatted\n"
+        )
+        assert AdjudicationEngine().adjudicate(none_spec, identical_move_diff).verdict == Verdict.MERGE
+
+    @pytest.mark.parametrize(
+        ("del_line", "add_line"),
+        [
+            ("-    assert result == 42", "+    assert result != 42"),
+            ("-    assert item in items", "+    assert item not in items"),
+            ("-    assert res is target", "+    assert res is not target"),
+            ("-    assert ok", "+    assert not ok"),
+            ("-    assert fn_old(1) == 42", "+    assert fn_new(1) == 42"),
+        ],
+    )
+    def test_assertion_operator_polarity_and_lhs_tampering_rejected(
+        self, del_line: str, add_line: str
+    ) -> None:
+        diff = (
+            "diff --git a/tests/unit/test_ops.py b/tests/unit/test_ops.py\n"
+            "--- a/tests/unit/test_ops.py\n+++ b/tests/unit/test_ops.py\n"
+            "@@ -1,3 +1,3 @@\n"
+            " def test_case():\n"
+            f"{del_line}\n"
+            f"{add_line}\n"
+        )
+        none_spec = "## 3. 测试与验证说明\n\n- **变更测试断言说明**：无\n"
+        assert AdjudicationEngine().adjudicate(none_spec, diff).verdict == Verdict.REJECT_REFACTOR
+
+    def test_strict_disclosure_target_binding_blocks_bypass_and_allows_batch(self) -> None:
+        engine = AdjudicationEngine()
+        two_test_diff = (
+            "diff --git a/tests/unit/test_pair.py b/tests/unit/test_pair.py\n"
+            "--- a/tests/unit/test_pair.py\n+++ b/tests/unit/test_pair.py\n"
+            "@@ -1,6 +1,6 @@\n"
+            " def test_a():\n"
+            "-    assert calc(1) == 10\n+    assert calc(1) == 20\n"
+            " def test_b():\n"
+            "-    assert calc(2) == 30\n+    assert calc(2) == 40\n"
+        )
+        vague_arrow = "- **变更测试断言说明**：原断言不合理：旧 -> 新，已对齐真实业务语义"
+        unrelated_arrow = "- **变更测试断言说明**：原 test_unrelated 断言不合理 -> 现 test_other 已对齐真实业务语义"
+        partial_spec = "- **变更测试断言说明**：原 test_a 断言不合理，已对齐真实业务语义"
+        complete_spec = "- **变更测试断言说明**：原 test_a 与 test_b 断言耦合旧阈值不合理，已对齐真实业务语义"
+
+        assert engine.adjudicate(vague_arrow, two_test_diff).verdict == Verdict.REJECT_REFACTOR
+        assert engine.adjudicate(unrelated_arrow, two_test_diff).verdict == Verdict.REJECT_REFACTOR
+        assert engine.adjudicate(partial_spec, two_test_diff).verdict == Verdict.REJECT_REFACTOR
+        assert engine.adjudicate(complete_spec, two_test_diff).verdict == Verdict.MERGE
+
+        batch_diff = (
+            "diff --git a/tests/unit/test_batch.py b/tests/unit/test_batch.py\n"
+            "--- a/tests/unit/test_batch.py\n+++ b/tests/unit/test_batch.py\n"
+            "@@ -1,8 +1,8 @@\n"
+            " def test_1():\n-    assert f(1) == 1\n+    assert f(1) == 10\n"
+            " def test_2():\n-    assert f(2) == 2\n+    assert f(2) == 20\n"
+            " def test_3():\n-    assert f(3) == 3\n+    assert f(3) == 30\n"
+            " def test_4():\n-    assert f(4) == 4\n+    assert f(4) == 40\n"
+        )
+        batch_ok = "- **变更测试断言说明**：原 test_1 等旧契约断言不合理，已批量对齐真实业务语义"
+        batch_no_kw = "- **变更测试断言说明**：原 test_1 断言不合理，已对齐真实业务语义"
+        assert engine.adjudicate(batch_ok, batch_diff).verdict == Verdict.MERGE
+        assert engine.adjudicate(batch_no_kw, batch_diff).verdict == Verdict.REJECT_REFACTOR
+
+        helper_diff = (
+            "diff --git a/tests/unit/test_helper_scope.py b/tests/unit/test_helper_scope.py\n"
+            "--- a/tests/unit/test_helper_scope.py\n+++ b/tests/unit/test_helper_scope.py\n"
+            "@@ -1,3 +1,3 @@\n"
+            " def check_helper(v):\n-    assert v == 1\n+    assert v == 2\n"
+        )
+        helper_missing = "- **变更测试断言说明**：原断言不合理，已对齐真实业务语义"
+        helper_ok = "- **变更测试断言说明**：test_helper_scope 内辅助断言原耦合旧返回码不合理，已对齐真实业务语义"
+        assert engine.adjudicate(helper_missing, helper_diff).verdict == Verdict.REJECT_REFACTOR
+        assert engine.adjudicate(helper_ok, helper_diff).verdict == Verdict.MERGE
+

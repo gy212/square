@@ -16,7 +16,7 @@ from typing import Any, Dict
 
 import pytest
 
-from harness.adjudication.baseline_modeler import AdjudicationEngine
+from harness.adjudication.baseline_modeler import AdjudicationEngine, BaselineModeler
 from harness.adjudication.contract_parser import (
     extract_comparison_rows,
     extract_contract_field,
@@ -199,16 +199,47 @@ def test_t2_f7_bva_infinite_confirmation_loop(
 def test_t2_f7_bva_contradictory_spec_input(
     sample_spec_snippets: Dict[str, str],
 ) -> None:
-    """F7.BVA.4: Contract validation requires explicit trade-off disclosure when spec requirements conflict."""
-    spec_path = _REPO_ROOT / "specs" / "cognitive_scaffolding.md"
-    assert spec_path.is_file()
-    content = spec_path.read_text(encoding="utf-8")
-    assert (
-        "显式对齐" in content
-        or "动手前对齐" in content
-        or "对齐抽象层级" in content
-        or "持续推进" in content
+    """F7.BVA.4: Rejects contradictory PR contract declarations and diff/disclosure mismatches."""
+    valid_pr = sample_spec_snippets["pr_contract_valid"]
+    clean_diff = (
+        "diff --git a/harness/config/loader.py b/harness/config/loader.py\n"
+        "--- a/harness/config/loader.py\n"
+        "+++ b/harness/config/loader.py\n"
+        "@@ -40,2 +40,4 @@\n"
+        "-    if raw == '': raise ValueError()\n"
+        "+    if not content or not content.strip():\n"
+        "+        return HarnessConfig()\n"
+        "diff --git a/tests/unit/test_config_empty.py b/tests/unit/test_config_empty.py\n"
+        "--- a/tests/unit/test_config_empty.py\n"
+        "+++ b/tests/unit/test_config_empty.py\n"
+        "@@ -1,2 +1,5 @@\n"
+        "+def test_empty_yaml_and_json():\n"
+        "+    assert load_config_from_str('', 'yaml') == HarnessConfig()\n"
     )
+    engine = AdjudicationEngine()
+    assert engine.adjudicate(valid_pr, clean_diff).verdict == Verdict.MERGE
+
+    contradictory_scope_pr = valid_pr.replace(
+        "- **未覆盖项与保留分支**：远程 URL 配置拉取维持独立下载器职责，不在本地加载器覆盖",
+        "- **未覆盖项与保留分支**：部分场景待后续补充",
+    )
+    bad_baseline = BaselineModeler().model_baseline(contradictory_scope_pr)
+    assert any("未覆盖项与保留分支" in d for d in bad_baseline.contract_defects)
+    scope_report = engine.adjudicate(contradictory_scope_pr, clean_diff)
+    assert scope_report.verdict in (Verdict.HOLD, Verdict.REJECT_REFACTOR)
+
+    deleted_assert_diff = (
+        "diff --git a/tests/unit/test_config_empty.py b/tests/unit/test_config_empty.py\n"
+        "--- a/tests/unit/test_config_empty.py\n"
+        "+++ b/tests/unit/test_config_empty.py\n"
+        "@@ -1,4 +1,3 @@\n"
+        " def test_empty_yaml():\n"
+        "-    assert load_config_from_str('', 'yaml') == HarnessConfig()\n"
+        "+    load_config_from_str('', 'yaml')\n"
+    )
+    assert BaselineModeler().model_baseline(valid_pr).contract_defects == ()
+    assert_mismatch_report = engine.adjudicate(valid_pr, deleted_assert_diff)
+    assert assert_mismatch_report.verdict in (Verdict.HOLD, Verdict.REJECT_REFACTOR)
 
 
 def test_t2_f7_bva_scope_expansion_detection(

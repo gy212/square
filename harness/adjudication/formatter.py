@@ -5,13 +5,46 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from harness.adjudication.diff_inspector import split_diff_blocks
 from harness.foundation.types import BladeResult, BladeType, Verdict
 
 
 _LOCATION_PATH_RE = re.compile(
-    r"`([A-Za-z0-9_.\-/]+(?:/[A-Za-z0-9_.\-/]*|\.[A-Za-z][A-Za-z0-9]{0,7}))`"
-    r"|(?<![A-Za-z0-9_./\-])([A-Za-z0-9_.\-]+(?:/[A-Za-z0-9_.\-]+)+\.[A-Za-z][A-Za-z0-9]{0,7})(?![A-Za-z0-9_./\-])"
+    r"`([\w.\-/]+(?:/[\w.\-/]*|\.[A-Za-z][A-Za-z0-9]{0,7}))`"
+    r"|(?<![\w./\-])([\w.\-]+(?:/[\w.\-]+)+\.[A-Za-z][A-Za-z0-9]{0,7})(?![\w./\-])"
 )
+
+
+def _is_path_boundary_char(ch: str, adjacent_path_ch: str) -> bool:
+    """Return True when ch acts as a valid delimiter next to adjacent_path_ch."""
+    if ch in "_./-":
+        return False
+    if ch.isascii() and ch.isalnum():
+        return False
+    if not adjacent_path_ch.isascii() and ch.isalnum():
+        return False
+    return True
+
+
+def _text_mentions_diff_path(text: str, diff_path: str) -> bool:
+    """Return True when text references diff_path on valid word/path boundaries."""
+    if not diff_path or diff_path not in text:
+        return False
+    start = 0
+    path_len = len(diff_path)
+    text_len = len(text)
+    while True:
+        idx = text.find(diff_path, start)
+        if idx == -1:
+            return False
+        left_ok = idx == 0 or _is_path_boundary_char(text[idx - 1], diff_path[0])
+        right_idx = idx + path_len
+        right_ok = right_idx == text_len or _is_path_boundary_char(
+            text[right_idx], diff_path[-1]
+        )
+        if left_ok and right_ok:
+            return True
+        start = idx + 1
 
 
 class InvertedPyramidFormatter:
@@ -117,20 +150,22 @@ class InvertedPyramidFormatter:
     @staticmethod
     def _extract_blade_location(blade: BladeResult, pr_diff: str) -> str:
         """Extract specific offending file paths from blade diagnostics or single-file diff."""
+        diff_files = list(dict.fromkeys(p for p, _ in split_diff_blocks(pr_diff) if p))
+        sorted_diff_files = sorted(diff_files, key=len, reverse=True)
         extracted: list[str] = []
         for text in (blade.fatal_cause or "", *blade.observations):
             for match in _LOCATION_PATH_RE.finditer(text):
                 candidate = (match.group(1) or match.group(2) or "").strip()
                 if candidate and candidate not in extracted:
                     extracted.append(candidate)
+            for diff_path in sorted_diff_files:
+                if diff_path in extracted or any(diff_path in ext for ext in extracted):
+                    continue
+                if _text_mentions_diff_path(text, diff_path):
+                    extracted.append(diff_path)
         if extracted:
             return "、".join(f"`{path}`" for path in extracted)
 
-        diff_files: list[str] = []
-        for _, b_path in re.findall(r"diff --git a/(.+?) b/(.+)", pr_diff):
-            cleaned = b_path.strip()
-            if cleaned and cleaned not in diff_files:
-                diff_files.append(cleaned)
         if len(diff_files) == 1:
             return f"`{diff_files[0]}`"
         return "待整改模块核心变更点"

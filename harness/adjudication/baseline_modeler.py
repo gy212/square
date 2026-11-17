@@ -84,7 +84,12 @@ class BaselineModeler:
         """Resolve expected layer description with aligned module scopes."""
         has_scope, scope_items = extract_contract_items(cleaned_spec, "目标公共层")
         if has_scope and scope_items:
-            return ", ".join(scope_items), extract_scope_paths(scope_items)
+            scopes = extract_scope_paths(scope_items)
+            if not scopes:
+                _, root_mod_items = extract_contract_items(cleaned_spec, "归属模块")
+                if root_mod_items:
+                    scopes = extract_scope_paths(root_mod_items)
+            return ", ".join(scope_items), scopes
 
         _, root_mod_items = extract_contract_items(cleaned_spec, "归属模块")
         if root_mod_items:
