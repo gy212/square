@@ -7,8 +7,6 @@ This module implements category-partition feature coverage tests for:
 - F8: Minimal Implementation & Fail-Fast (5 tests)
 - F9: Genuine Business Closure & Anti-Complicity (5 tests)
 - F10: Workflow Contracts & Specs (5 tests)
-
-Total: Exactly 25 tests.
 """
 
 from __future__ import annotations

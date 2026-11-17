@@ -17,7 +17,6 @@ from harness.foundation.types import (
 from harness.perception.classifier import (
     CommandClassifier,
     CommandInterceptor,
-    _tokenize,
 )
 from harness.perception.router import TieredRouter
 
@@ -167,14 +166,14 @@ t.check(
     f"Status: {q8.status}",
 )
 
-# Unmatched quote fallback resilience (does not crash, strips comment)
-q9_tokens = _tokenize('pytest "broken quote # comment')
+# Unmatched quote fallback resilience (does not crash, returns normal gate decision)
+q9 = interceptor.intercept('pytest "broken quote # comment')
 t.check(
     "quotes_comments",
     "unmatched_quote_tokenization_fallback",
     "Unmatched quote triggers robust fallback without crash",
-    q9_tokens == ["pytest", '"broken', "quote"],
-    f"Tokens: {q9_tokens}",
+    q9.status == GateStatus.ALLOW and q9.matched_rule == "allowed",
+    f"Status: {q9.status}, Rule: {q9.matched_rule}",
 )
 
 print("\n" + "=" * 70)

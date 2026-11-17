@@ -18,6 +18,7 @@ from harness.rules.layering_rule import (
     PrivateSymbolRule,
 )
 from harness.rules.ratchet import RatchetEngine, ratchet
+from harness.rules.test_contract_rule import TestContractRule
 
 __all__ = [
     "AntiCheatRule",
@@ -36,6 +37,7 @@ __all__ = [
     "PureInitRule",
     "RatchetEngine",
     "RuleEngine",
+    "TestContractRule",
     "build_project_context",
     "ratchet",
 ]

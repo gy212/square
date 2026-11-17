@@ -6,8 +6,6 @@ This module implements boundary value analysis (BVA) and corner case tests for:
 - F12: Dual-Engine Parser & Anti-Cheating (5 tests)
 - F13: Dynamic Perception & Heuristic Questions (5 tests)
 - F14: Intelligent Tiered Routing (5 tests)
-
-Total: Exactly 20 tests.
 """
 
 from __future__ import annotations

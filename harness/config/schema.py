@@ -30,6 +30,8 @@ class RuleConfig:
     ban_compression_cheating: bool = True
     pure_init_only: bool = True
     require_docstring_responsibility: bool = True
+    enforce_test_contract: bool = True
+    warn_test_module_lines: int = 800
     ratchet_ceiling: int = 0
     allowed_layers: tuple[str, ...] = (
         "foundation",
@@ -141,6 +143,7 @@ def _validate_rule_integers(rules: RuleConfig) -> None:
         ("max_module_lines", rules.max_module_lines, True),
         ("warn_module_lines", rules.warn_module_lines, True),
         ("max_function_lines", rules.max_function_lines, True),
+        ("warn_test_module_lines", rules.warn_test_module_lines, True),
         ("ratchet_ceiling", rules.ratchet_ceiling, False),
     )
     for name, val, must_be_positive in int_fields:
@@ -172,6 +175,7 @@ def _validate_rules_config(rules: RuleConfig) -> None:
         ("ban_compression_cheating", rules.ban_compression_cheating),
         ("pure_init_only", rules.pure_init_only),
         ("require_docstring_responsibility", rules.require_docstring_responsibility),
+        ("enforce_test_contract", rules.enforce_test_contract),
     ):
         if not isinstance(flag_val, bool):
             raise ConfigurationError(

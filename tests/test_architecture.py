@@ -5,6 +5,7 @@ from pathlib import Path
 import time
 import pytest
 
+from harness.foundation.types import Severity
 from harness.perception.router import TieredRouter
 from harness.rules.anti_cheat_rule import AntiCheatRule
 from harness.rules.budget_rule import FunctionBudgetRule, ModuleBudgetRule
@@ -18,6 +19,7 @@ from harness.rules.layering_rule import (
     PrivateSymbolRule,
 )
 from harness.rules.ratchet import ratchet
+from harness.rules.test_contract_rule import TestContractRule
 from tests import architecture_allowlist as AL
 
 
@@ -196,3 +198,15 @@ def test_fast_path_sla_non_code_files() -> None:
 
     assert result.status.name == "FAST_PATH"
     assert elapsed_ms < 10.0, f"Fast-path SLA breached: {elapsed_ms:.2f}ms >= 10.0ms"
+
+
+def test_test_contract_zero_blocking_violations() -> None:
+    """Enforce TestContractRule zero blocking violations across repository tests."""
+    root = Path(__file__).resolve().parents[1]
+    ctx = build_project_context(root, scan_dirs=("harness", "tests"))
+    rule = TestContractRule()
+    violations = rule.check(ctx)
+    blocking = [v for v in violations if v.severity in (Severity.ERROR, Severity.FATAL)]
+    assert len(blocking) == 0, (
+        f"Found {len(blocking)} test contract blocking violations: {blocking}"
+    )

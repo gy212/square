@@ -8,8 +8,6 @@ This module implements category-partition feature coverage tests for:
 - F18: Anti-Pattern Trophy Case Logging Tool (5 tests)
 - F19: Framework Dogfooding Architecture (5 tests)
 - F20: End-to-End Rehearsal Scenario (5 tests)
-
-Total: Exactly 30 tests.
 """
 
 from __future__ import annotations

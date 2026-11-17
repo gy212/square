@@ -7,8 +7,6 @@ This module implements boundary value analysis (BVA) and corner case tests for:
 - F8: Minimal Implementation & Fail-Fast Boundaries (5 tests)
 - F9: Genuine Business Closure & Anti-Complicity Boundaries (5 tests)
 - F10: Workflow Contracts & Specs Boundaries (5 tests)
-
-Total: Exactly 25 tests.
 """
 
 from __future__ import annotations

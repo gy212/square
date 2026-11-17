@@ -7,8 +7,6 @@ This module implements boundary value analysis (BVA) and corner case tests for:
 - F3: Value Closure & Evolution Boundaries (5 tests)
 - F4: First-Principles & Stop-Loss Boundaries (5 tests)
 - F5: Minimal Verification & Answer-and-Stop Boundaries (5 tests)
-
-Total: Exactly 25 tests.
 """
 
 from __future__ import annotations

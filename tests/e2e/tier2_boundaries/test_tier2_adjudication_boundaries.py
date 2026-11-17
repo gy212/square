@@ -8,8 +8,6 @@ This module implements boundary value analysis (BVA) and corner case tests for:
 - F18: Anti-Pattern Trophy Case Logging Tool Boundaries (5 tests)
 - F19: Framework Dogfooding Architecture Boundaries (5 tests)
 - F20: End-to-End Rehearsal Scenario Boundaries (5 tests)
-
-Total: Exactly 30 tests.
 """
 
 from __future__ import annotations

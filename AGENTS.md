@@ -4,12 +4,13 @@
 
 ## 一、强制规范文档索引
 
-动手前与交付前必须严格遵循以下四份源头契约：
+动手前与交付前必须严格遵循以下五份源头契约：
 
 - 认知脚手架与九大不良动机防范：[specs/cognitive_scaffolding.md](specs/cognitive_scaffolding.md)
 - Issue 编写与根因锁定契约：[specs/issue_contract.md](specs/issue_contract.md)
 - PR 描述与架构变更验证契约：[specs/pr_contract.md](specs/pr_contract.md)
 - 独立代码审查与五把手术刀契约：[specs/review_contract.md](specs/review_contract.md)
+- 软件测试与等价类饱和度契约：[specs/test_contract.md](specs/test_contract.md)
 
 ## 二、十大核心工程铁律
 
@@ -37,6 +38,7 @@ Square is active in this repository. Follow these mandatory rules for all change
 - **No Junk Drawers（禁止杂物箱）**: Do not create `utils`, `helpers`, `common`, or `misc` modules; keep logic inside domain-specific modules.
 - **Fail-Fast Contracts（内部快速失败）**: Never use defensive `getattr(self, "_...")` walling or silent exception swallowing (`except: pass`).
 - **Targeted Tests（最小单点验证）**: Run targeted tests on minimal affected files (e.g. `pytest tests/unit/test_target.py -q`) instead of blind full-repo `pytest` sweeps or purposeless hash checks (`md5sum`/`sha256sum`).
+- **Test Contract（软件测试与等价类契约）**: 编写测试须覆盖触发/同级/负向等价类、真实边界与创建→更新→删除→重入四态闭环；严禁条数配额凑数、永真/空壳断言、跨模块导入生产 `_` 私有符号、直读文档做字面断言或按轮次乱建测试脚本；终端仅定向跑最小受影响测试文件。
 - **PR / Issue / Review 契约（强制简体中文与规范结构）**:
   - Commit/PR 标题必须使用 `<type>(<scope>): <简体中文简明动宾短语>`（35 字以内），严禁全英文撰写 PR。
   - PR 正文必须完整包含四大强制章节：`## 摘要`、`## 1. 架构变更与清理`（根因修改位置 / 同级场景覆盖 / 已移除旧路径 / 未覆盖项与保留分支）、`## 2. 变更前后行为对照`（触发场景、同级场景与边界场景变更前 vs 变更后）、`## 3. 测试与验证说明`（含变更测试断言说明）；严禁堆砌测试计数与免责套话。

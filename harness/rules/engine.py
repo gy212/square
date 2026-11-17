@@ -33,6 +33,7 @@ class ProjectContext:
     root_path: Path
     modules: dict[str, ModuleContext]
     config: RuleConfig = field(default_factory=RuleConfig)
+    test_modules: dict[str, ModuleContext] = field(default_factory=dict)
 
 
 class ArchitectureRule(ABC):
@@ -58,7 +59,9 @@ def build_project_context(
     config = rule_config or RuleConfig()
     parser = StandardAstParser()
     modules: dict[str, ModuleContext] = {}
+    test_modules: dict[str, ModuleContext] = {}
     seen_paths: set[Path] = set()
+    test_dir_names = {"tests", "test"}
 
     ignored_dirs = {
         "__pycache__",
@@ -75,8 +78,6 @@ def build_project_context(
         ".pytest_cache",
         ".mypy_cache",
         ".ruff_cache",
-        "tests",
-        "test",
     }
 
     for dir_name in scan_dirs:
@@ -90,6 +91,9 @@ def build_project_context(
             rel_parts = py_path.relative_to(root).parts
             if any(part in ignored_dirs for part in rel_parts[:-1]):
                 continue
+            is_test_module = root.name in test_dir_names or any(
+                part in test_dir_names for part in rel_parts[:-1]
+            )
             seen_paths.add(py_path)
 
             parse_res = parser.parse_file(py_path)
@@ -101,7 +105,7 @@ def build_project_context(
                 mod_name = mod_name[4:]
             tokens = tuple(parser.get_tokens_from_source(parse_res.raw_code))
 
-            modules[mod_name] = ModuleContext(
+            mod_ctx = ModuleContext(
                 rel_path=rel,
                 module_name=mod_name,
                 is_pkg=is_pkg,
@@ -110,8 +114,17 @@ def build_project_context(
                 raw_code=parse_res.raw_code,
                 tokens=tokens,
             )
+            if is_test_module:
+                test_modules[rel] = mod_ctx
+            else:
+                modules[mod_name] = mod_ctx
 
-    return ProjectContext(root_path=root, modules=modules, config=config)
+    return ProjectContext(
+        root_path=root,
+        modules=modules,
+        config=config,
+        test_modules=test_modules,
+    )
 
 
 class RuleEngine:
@@ -183,6 +196,8 @@ class RuleEngine:
             self._create_rule("budget_rule", "FunctionBudgetRule"),
             self._create_rule("anti_cheat_rule", "AntiCheatRule"),
         ]
+        if self._config.enforce_test_contract:
+            rules.append(self._create_rule("test_contract_rule", "TestContractRule"))
         violations: list[Violation] = []
         for r in rules:
             violations.extend(r.check(ctx))

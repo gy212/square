@@ -7,8 +7,6 @@ This module implements category-partition feature coverage tests for:
 - F3: Value Closure & Evolution (5 tests)
 - F4: First-Principles & Stop-Loss (5 tests)
 - F5: Minimal Verification & Answer-and-Stop (5 tests)
-
-Total: Exactly 25 tests.
 """
 
 from __future__ import annotations

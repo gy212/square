@@ -41,6 +41,7 @@ from harness.rules.layering_rule import (
     PrimitivesRule,
     PrivateSymbolRule,
 )
+from harness.rules.test_contract_rule import TestContractRule
 
 
 def _setup_check_and_intercept(subparsers: Any) -> None:
@@ -279,6 +280,8 @@ def _handle_check(args: argparse.Namespace) -> int:
             FailFastRule(),
         ]
     )
+    if config.rules.enforce_test_contract:
+        engine.register_rule(TestContractRule())
     violations = engine.run(ctx)
     blocking = [
         v for v in violations if v.severity in (Severity.ERROR, Severity.FATAL)

@@ -613,42 +613,40 @@ class TestRatchetAndEngine:
         with pytest.raises(ArchitectureViolationError):
             engine.check_and_raise(ctx)
 
-    def test_extract_limit_edge_cases(self) -> None:
-        """_extract_limit handles valid numbers and converts invalid types to ConfigurationError."""
-        from harness.rules.ratchet import _extract_limit
-
+    def test_ratchet_limit_edge_cases(self) -> None:
+        """ratchet() handles valid limit formats and converts invalid types to ConfigurationError."""
         # Standard int and string numeric
-        assert _extract_limit(5) == 5
-        assert _extract_limit(0) == 0
-        assert _extract_limit("7") == 7
+        assert ratchet("rule", {"k": 5}, {"k": 5}) == []
+        assert ratchet("rule", {"k": 0}, {"k": 0}) == []
+        assert ratchet("rule", {"k": 7}, {"k": "7"}) == []
 
         # Tuples of varying lengths
-        assert _extract_limit((3,)) == 3
-        assert _extract_limit((4, "phase1")) == 4
-        assert _extract_limit((10, "phase2", "extra_annotation")) == 10
+        assert ratchet("rule", {"k": 3}, {"k": (3,)}) == []
+        assert ratchet("rule", {"k": 4}, {"k": (4, "phase1")}) == []
+        assert ratchet("rule", {"k": 10}, {"k": (10, "phase2", "extra_annotation")}) == []
 
         # Empty tuple and empty list must raise ConfigurationError
         with pytest.raises(ConfigurationError) as exc_empty_tup:
-            _extract_limit(())
+            ratchet("rule", {"k": 1}, {"k": ()})
         assert "sequence cannot be empty" in str(exc_empty_tup.value)
 
         with pytest.raises(ConfigurationError) as exc_empty_lst:
-            _extract_limit([])
+            ratchet("rule", {"k": 1}, {"k": []})
         assert "sequence cannot be empty" in str(exc_empty_lst.value)
 
         # Booleans must raise ConfigurationError (not treated as 0 or 1)
         with pytest.raises(ConfigurationError) as exc_bool:
-            _extract_limit(True)
+            ratchet("rule", {"k": 1}, {"k": True})
         assert "expected integer, got boolean" in str(exc_bool.value)
 
         # Negative limits must raise ConfigurationError
         with pytest.raises(ConfigurationError) as exc_neg:
-            _extract_limit(-1)
+            ratchet("rule", {"k": 1}, {"k": -1})
         assert "cannot be negative" in str(exc_neg.value)
 
         # Non-numeric string must raise ConfigurationError
         with pytest.raises(ConfigurationError) as exc_str:
-            _extract_limit("not_a_number")
+            ratchet("rule", {"k": 1}, {"k": "not_a_number"})
         assert "expected integer" in str(exc_str.value)
 
     def test_ratchet_empty_tuple_raises_configuration_error(self) -> None:
