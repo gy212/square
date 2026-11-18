@@ -286,6 +286,13 @@ RE_BUCK_PASSING: re.Pattern[str] = re.compile(
     r"(?:\b(?:May I|Should I|Can I|Shall I|Do you want me to|Would you like me to)\b|(?:我可以|需要我|请示|确认下))",
     re.IGNORECASE,
 )
+RE_BARE_BUCK_PASSING: re.Pattern[str] = re.compile(
+    r"^(?:请)?(?:(?:May I|Should I|Can I|Shall I|Do you want me to|Would you like me to)\b|(?:我可以|需要我|请示|确认下))",
+    re.IGNORECASE,
+)
+RE_OUT_REDIR: re.Pattern[str] = re.compile(
+    r"^(?:[0-9]*(?:>>|>&|>\||>)|&>>|&>)(?:\S*)$"
+)
 READ_COMMANDS: frozenset[str] = frozenset(
     {"cat", "head", "tail", "less", "more", "bat", "view", "nl", "sed", "awk", "grep"}
 )
@@ -402,21 +409,9 @@ class CommandClassifier:
         tokens = _strip_leading_env(_tokenize(command))
         base_cmd = Path(tokens[0]).name if tokens else ""
         is_search_tool = base_cmd in ("grep", "egrep", "fgrep", "rg", "ag", "find")
-        is_redirected_echo = base_cmd in ("echo", "printf") and (
-            ">" in tokens
-            or ">>" in tokens
-            or any(
-                RE_STANDALONE_REDIR.match(t) or RE_ATTACHED_REDIR.match(t)
-                for t in tokens
-            )
-        )
 
         # 1. Check micro-permission buck-passing queries
-        if (
-            not is_search_tool
-            and not is_redirected_echo
-            and RE_BUCK_PASSING.search(command)
-        ):
+        if self._check_buck_passing(command):
             return (
                 "buck_passing_query",
                 BadMotivationType.BUCK_PASSING,
@@ -481,6 +476,33 @@ class CommandClassifier:
                 )
 
         return None, None, None
+
+    def _check_buck_passing(self, command: str) -> bool:
+        """Detect unredirected echo/printf permission questions or bare natural-language queries."""
+        if not RE_BUCK_PASSING.search(command):
+            return False
+        for pipeline in TieredRouter.split_compound_command(command, split_pipes=False):
+            stages = TieredRouter.split_compound_command(pipeline, split_pipes=True)
+            if not stages:
+                continue
+            final_stage = stages[-1].strip()
+            while (
+                len(final_stage) >= 2
+                and (final_stage[0], final_stage[-1]) in (("(", ")"), ("{", "}"))
+            ):
+                final_stage = final_stage[1:-1].strip().rstrip(";").strip()
+            tokens = _strip_leading_env(_tokenize(final_stage))
+            if not tokens:
+                continue
+            base = Path(tokens[0]).name.lower()
+            stem = base[:-4] if base.endswith(".exe") else base
+            if stem in ("echo", "printf"):
+                has_out_redir = any(RE_OUT_REDIR.match(t) for t in tokens)
+                if not has_out_redir and RE_BUCK_PASSING.search(" ".join(tokens[1:])):
+                    return True
+            elif RE_BARE_BUCK_PASSING.match(final_stage):
+                return True
+        return False
 
     def _check_watch_command(self, cmd_str: str) -> bool:
         """Detect execution of watch command at executable position."""

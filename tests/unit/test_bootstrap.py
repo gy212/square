@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import shlex
+import shutil
 import stat
 import subprocess
 import sys
@@ -21,7 +22,7 @@ from harness.cli.bootstrap import (
 from harness.cli.entrypoint import main
 from harness.cli.hooks import ClaudeCodeHookAdapter, evaluate_hook_stdin, parse_hook_stdin
 from harness.config.loader import discover_config_file, load_config
-from harness.foundation.exceptions import AtomicIOError
+from harness.foundation.exceptions import AtomicIOError, ConfigurationError
 
 
 class TestBootstrapInitProject:
@@ -66,13 +67,16 @@ class TestBootstrapInitProject:
             assert "## 2. 变更前后行为对照" in content
             assert "## 3. 测试与验证说明" in content
             assert "变更测试断言说明" in content
+            assert "Communication Contract" in content
 
         repo_root = Path(__file__).resolve().parents[2]
-        managed_block = (tmp_path / "CLAUDE.md").read_text(encoding="utf-8").strip()
-        assert managed_block in (repo_root / "AGENTS.md").read_text(encoding="utf-8")
-        assert managed_block == (repo_root / "CLAUDE.md").read_text(
-            encoding="utf-8"
-        ).strip()
+        sync_dir = tmp_path / "repo_sync"
+        sync_dir.mkdir()
+        for doc_name in ("AGENTS.md", "CLAUDE.md"):
+            shutil.copy2(repo_root / doc_name, sync_dir / doc_name)
+        sync_res = init_project(sync_dir)
+        assert sync_res["files"]["AGENTS.md"] == "unchanged"
+        assert sync_res["files"]["CLAUDE.md"] == "unchanged"
 
         agy_hooks = json.loads(
             (tmp_path / ".agents" / "hooks.json").read_text(encoding="utf-8")
@@ -270,12 +274,60 @@ class TestBootstrapInitProject:
         assert second["files"][".agents/hooks.json"] == "unchanged"
         assert second["files"][".claude/settings.json"] == "unchanged"
 
+        (tmp_path / "AGENTS.md").write_text(
+            f"# Header\n\n{SQUARE_MARKER_START}\nlegacy agents block\n{SQUARE_MARKER_END}\n",
+            encoding="utf-8",
+        )
+        upgraded = init_project(tmp_path, force=False)
+        assert upgraded["files"]["AGENTS.md"] == "updated"
+        assert "Communication Contract" in (tmp_path / "AGENTS.md").read_text(encoding="utf-8")
+        assert "Communication Contract" in claude_text
+
+        for doc_name in ("AGENTS.md", "CLAUDE.md"):
+            (tmp_path / doc_name).unlink()
+        recreated = init_project(tmp_path, force=False)
+        assert recreated["files"]["AGENTS.md"] == "created"
+        assert recreated["files"]["CLAUDE.md"] == "created"
+        reentered = init_project(tmp_path, force=False)
+        assert reentered["files"]["AGENTS.md"] == "unchanged"
+        assert reentered["files"]["CLAUDE.md"] == "unchanged"
+
         forced = init_project(tmp_path, force=True)
         assert forced["files"][".harness.json"] == "updated"
         overwritten = json.loads(
             (tmp_path / ".harness.json").read_text(encoding="utf-8")
         )
         assert overwritten["project_name"] == tmp_path.name
+
+    def test_init_markdown_marker_boundaries_and_corruption(
+        self, tmp_path: Path
+    ) -> None:
+        safe_doc = (
+            f"# Guide\n仅在 `{SQUARE_MARKER_START} ... {SQUARE_MARKER_END}` 内托管。\n\n"
+            f"```markdown\n{SQUARE_MARKER_START}\ndemo\n{SQUARE_MARKER_END}\n```\n"
+        )
+        (tmp_path / "AGENTS.md").write_text(safe_doc, encoding="utf-8")
+        res1 = init_project(tmp_path)
+        assert res1["files"]["AGENTS.md"] == "updated"
+        merged = (tmp_path / "AGENTS.md").read_text(encoding="utf-8")
+        assert merged.startswith(safe_doc)
+        assert init_project(tmp_path)["files"]["AGENTS.md"] == "unchanged"
+
+        bad_payloads = (
+            f"# Intro\n{SQUARE_MARKER_END}\n",
+            f"# Intro\n{SQUARE_MARKER_START}\n\n## User Custom\nKeep me!\n",
+            f"{SQUARE_MARKER_END}\nmid\n{SQUARE_MARKER_START}\n",
+            f"{SQUARE_MARKER_START}\na\n{SQUARE_MARKER_END}\n{SQUARE_MARKER_START}\nb\n{SQUARE_MARKER_END}\n",
+            f"## Header {SQUARE_MARKER_START}\n{SQUARE_MARKER_END}\n",
+        )
+        for idx, raw in enumerate(bad_payloads):
+            case_dir = tmp_path / f"bad_{idx}"
+            case_dir.mkdir()
+            target = case_dir / "AGENTS.md"
+            target.write_text(raw, encoding="utf-8")
+            with pytest.raises(ConfigurationError):
+                init_project(case_dir)
+            assert target.read_text(encoding="utf-8") == raw
 
     def test_cli_init_json_and_text_and_missing_dir(
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str]

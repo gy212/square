@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 import os
 from pathlib import Path
+import re
 import shlex
 import sys
 from typing import Any
@@ -136,9 +137,66 @@ def _render_square_markdown_block() -> str:
         "  - Commit/PR 标题必须使用 `<type>(<scope>): <简体中文简明动宾短语>`（35 字以内），严禁全英文撰写 PR。",
         "  - PR 正文必须完整包含四大强制章节：`## 摘要`、`## 1. 架构变更与清理`（根因修改位置 / 同级场景覆盖 / 已移除旧路径 / 未覆盖项与保留分支）、`## 2. 变更前后行为对照`（触发场景、同级场景与边界场景变更前 vs 变更后）、`## 3. 测试与验证说明`（含变更测试断言说明）；严禁堆砌测试计数与免责套话。",
         "  - Issue 与代码审查（`square review`）须坚持源头根治、同级场景全量覆盖、反锚定独立建模与逐函数代码级证伪。",
+        "- **Communication Contract（人机协作与日常沟通契约）**: 公认术语直用，无共识逻辑拆为动宾短句并保留因果连接词，严禁生造复合黑话；对齐与排障阶段先给核心结论、每次聚焦一件事（最多追问 1 个关键问题），执行或补充阶段一次给足步骤与依据；用“已确认事实 + 具体缺失输入或失效条件”替代空泛免责套话（“不是 A 而是 B”仅用于纠正真实误区）；全文禁贴价值高帽、禁元谄媚与卑微检讨戏，有坑直指后果与改法；受阻提问先用人话讲清卡点，存在分叉时给出可行备选利弊与默认推荐，纯缺权限或配置时直说缺项与卡点。",
         SQUARE_MARKER_END,
     ]
     return "\n".join(lines)
+
+
+_INLINE_CODE_RE = re.compile(r"`+[^`]*`+")
+
+
+def _find_managed_block_span(existing: str, file_path: Path) -> tuple[int, int] | None:
+    """Locate standalone Square start/end markers outside fenced code blocks."""
+    starts: list[int] = []
+    ends: list[tuple[int, int]] = []
+    fence_char = ""
+    fence_len = 0
+    offset = 0
+
+    for line in existing.splitlines(keepends=True):
+        stripped = line.strip()
+        line_body_len = len(line.rstrip("\r\n"))
+        if fence_char:
+            if (
+                stripped.startswith(fence_char * fence_len)
+                and not stripped.lstrip(fence_char).strip()
+            ):
+                fence_char = ""
+                fence_len = 0
+            offset += len(line)
+            continue
+
+        if stripped.startswith(("```", "~~~")):
+            ch = stripped[0]
+            run = len(stripped) - len(stripped.lstrip(ch))
+            if ch != "`" or "`" not in stripped[run:]:
+                fence_char = ch
+                fence_len = run
+                offset += len(line)
+                continue
+
+        if stripped == SQUARE_MARKER_START:
+            starts.append(offset)
+        elif stripped == SQUARE_MARKER_END:
+            ends.append((offset, offset + line_body_len))
+        else:
+            unquoted = _INLINE_CODE_RE.sub("", stripped)
+            if SQUARE_MARKER_START in unquoted or SQUARE_MARKER_END in unquoted:
+                raise ConfigurationError(
+                    f"Inline Square guidance marker is not on its own line in {file_path}",
+                    path=str(file_path),
+                )
+        offset += len(line)
+
+    if not starts and not ends:
+        return None
+    if len(starts) != 1 or len(ends) != 1 or starts[0] >= ends[0][0]:
+        raise ConfigurationError(
+            f"Malformed or unbalanced Square guidance markers in {file_path}",
+            path=str(file_path),
+        )
+    return starts[0], ends[0][1]
 
 
 def _inject_markdown_guidance(file_path: Path) -> str:
@@ -149,12 +207,12 @@ def _inject_markdown_guidance(file_path: Path) -> str:
         return "created"
 
     existing = atomic_read_text(file_path)
-    start_idx = existing.find(SQUARE_MARKER_START)
-    end_idx = existing.find(SQUARE_MARKER_END)
-
-    if start_idx != -1 and end_idx != -1 and start_idx < end_idx:
-        after_end = end_idx + len(SQUARE_MARKER_END)
-        updated = f"{existing[:start_idx]}{block}{existing[after_end:]}"
+    span = _find_managed_block_span(existing, file_path)
+    if span is not None:
+        start_idx, end_idx = span
+        updated = f"{existing[:start_idx]}{block}{existing[end_idx:]}"
+        if not updated.endswith("\n"):
+            updated += "\n"
     elif not existing:
         updated = f"{block}\n"
     elif existing.endswith("\n\n"):

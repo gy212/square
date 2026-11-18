@@ -42,7 +42,7 @@ square init
 该命令支持幂等重复执行（可指定目录 `square init <目录>`，传入 `--force` 强制重写托管配置，传入 `--json` 输出 JSON 摘要），会自动配置以下 6 项内容：
 
 1. **`.harness.json`**：生成规则配置，`project_name` 默认取目录名；在 Square 自身仓库默认写入 `L0–L6` 层序，在外部项目默认留空 `allowed_layers: []`（不猜包顺序，可用 `square init --layers low,high` 显式指定从低层到高层的包依赖顺序，支持循环依赖与逆向分层拦截）。
-2. **`AGENTS.md`**：创建或保留原有内容，仅在 `<!-- square:start --> ... <!-- square:end -->` 标记区块内写入给 Agent 的架构检查、根因修复和精准测试指引。
+2. **`AGENTS.md`**：创建或保留原有内容，仅在 `<!-- square:start --> ... <!-- square:end -->` 标记区块内写入给 Agent 的架构检查、根因修复、精准测试和清晰沟通指引。
 3. **`CLAUDE.md`**：同上，以标记区块方式为 Claude Code 注入约束指引，不破坏你原有的文档内容。
 4. **`.agents/hooks.json`**：合并写入 Antigravity 的 `PreToolUse` 钩子（匹配 `run_command`），绑定安装环境的 Python 解释器绝对路径执行 `hook --agent antigravity`，保留其他无关钩子配置。
 5. **`.claude/settings.json`**：合并写入 Claude Code 的 `PreToolUse` 钩子（匹配 `Bash`），绑定安装环境的 Python 解释器绝对路径执行 `hook --agent claude`，保留已有设置与钩子。
@@ -71,7 +71,7 @@ square/
 │   ├── adjudication/   # L4：反事实基线建模、五维评估与报告格式化
 │   ├── cases/          # L5：反模式案例模型与 JSONL 持久化存储
 │   └── cli/            # L6：CLI 入口分发、项目初始化与 Agent 生命周期钩子
-├── specs/              # 认知约束与 Issue/PR/Review 契约模板
+├── specs/              # 认知脚手架与 Issue/PR/Review/Test/Communication 契约规范
 ├── tests/              # 单元测试、自举架构测试与 E2E 测试套件
 ├── pyproject.toml      # PEP 621 打包配置与 square / harness 命令入口
 ├── install.sh          # 一键安装与可选初始化脚本
