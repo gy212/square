@@ -116,11 +116,13 @@ Every feature from the Survey phase is mapped to its assigned milestone.
 │       ├── __init__.py
 │       ├── entrypoint.py          # Main CLI commands (check, intercept, review, case)
 │       └── hooks.py               # Agent hooks integration wrappers
-├── specs/                         # Cognitive specifications & contract templates
+├── specs/                         # Cognitive specifications & engineering contracts
 │   ├── cognitive_scaffolding.md   # Motivation-to-rules complete mapping
+│   ├── communication_contract.md  # Clear expression, honest boundary & anti-sycophancy contract
 │   ├── issue_contract.md          # Issue root cause & scope lock contract
 │   ├── pr_contract.md             # PR honest disclosure & evidence contract
-│   └── review_contract.md         # Unanchored review & 5 blades contract
+│   ├── review_contract.md         # Unanchored review & 5 blades contract
+│   └── test_contract.md           # Equivalence saturation & test hygiene contract
 ├── tests/
 │   ├── test_architecture.py       # Framework self-guarding architecture tests
 │   ├── architecture_allowlist.py  # Ratchet baseline registry (ENTRY_CEILING = 0)

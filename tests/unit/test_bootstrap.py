@@ -66,6 +66,9 @@ class TestBootstrapInitProject:
             assert "## 2. 变更前后行为对照" in content
             assert "## 3. 测试与验证说明" in content
             assert "变更测试断言说明" in content
+            assert "Communication Contract" in content
+            assert "已确认事实" in content
+            assert "元谄媚" in content
 
         repo_root = Path(__file__).resolve().parents[2]
         managed_block = (tmp_path / "CLAUDE.md").read_text(encoding="utf-8").strip()
