@@ -240,7 +240,7 @@ def _has_effective_check(
         for fname, defs in nested_fns.items():
             if fname not in eff_v_funcs and all(
                 _has_effective_check(
-                    dfn, cls_name, eff_v_funcs, v_methods, local_classes, mod_vars
+                    dfn, cls_name, eff_v_funcs, v_methods, local_classes, var_classes
                 )
                 for dfn in defs
             ):

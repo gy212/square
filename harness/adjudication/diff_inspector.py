@@ -20,10 +20,16 @@ _C_ESCAPES = {"a": "\a", "b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t", 
 _ID_LITERAL_RE = re.compile(r"^[A-Za-z0-9_.\-/]{1,64}$")
 _QUOTED_TOK_RE = re.compile(r'"((?:[^"\\]|\\.)*)"|(\S+)')
 _HUNK_TEST_RE = re.compile(r"^@@[^@]*@@\s*(?:async\s+)?def\s+(test_\w+)\b")
+_HUNK_CLASS_RE = re.compile(r"^@@[^@]*@@\s*class\s+(\w+)\b")
+_CLASS_DEF_RE = re.compile(r"^([ \t]*)class\s+(\w+)\b")
 _DEF_TEST_RE = re.compile(r"^([ \t]*)(?:async\s+)?def\s+(test_\w+)\b")
 _DEF_OR_CLASS_RE = re.compile(r"^([ \t]*)(?:(?:async\s+)?def|class)\s+\w+\b")
 _METHOD_SELF_RE = re.compile(r"^[ \t]*(?:async\s+)?def\s+\w+\s*\(\s*(?:self|cls)\b")
-_ASSERT_STMT_RE = re.compile(r"^[ \t]*assert(?:\s|\(|$)")
+_VERIFY_STMT_RE = re.compile(
+    r"^[ \t]*(?:assert(?:\s|\(|$)"
+    r"|(?:async\s+)?with\b[^\n#]*\b(?:raises|warns|assertRaises\w*|assertWarns\w*)\s*\("
+    r"|(?:(?:[\w.]+\.)?(?:raises|warns)|self\.assert\w+|assert_\w+)\s*\()"
+)
 
 
 @dataclass(frozen=True)
@@ -213,37 +219,63 @@ def extract_python_added_code(block_text: str, *, preserve_id_literals: bool = F
 
 
 def _canonicalize_assert(raw_stmt: str) -> str:
-    """Normalize an assert statement via AST unparse with whitespace-collapse fallback."""
+    """Normalize an assert, raises/warns context, or check call via AST unparse."""
     cleaned = textwrap.dedent(raw_stmt).strip()
     try:
+        if cleaned.startswith(("with ", "async with ")):
+            header = cleaned if cleaned.endswith(":") else f"{cleaned}:"
+            mod = ast.parse(f"{header}\n    pass")
+            if mod.body and isinstance(mod.body[0], (ast.With, ast.AsyncWith)):
+                items = [ast.unparse(it.context_expr) for it in mod.body[0].items]
+                chk = [s for s in items if re.search(r"\b(?:raises|warns|assertRaises\w*|assertWarns\w*)\s*\(", s)]
+                return f"with {', '.join(chk or items)}"
         mod = ast.parse(cleaned)
         if mod.body and isinstance(mod.body[0], ast.Assert):
             return f"assert {ast.unparse(mod.body[0].test)}"
+        if mod.body and isinstance(mod.body[0], ast.Expr) and isinstance(mod.body[0].value, ast.Call):
+            return ast.unparse(mod.body[0].value)
     except SyntaxError:
         pass
     return " ".join(cleaned.split())
 
 
-def _collect_image_assertions(file_path: str, hunk_header: str, scanned: list[tuple[str, str, str]], target_tag: str, assert_map: dict[tuple[str, str], list[str]], deleted_funcs: set[str]) -> None:
-    """Collect real target_tag assertions grouped by (file_path, test_name_or_module)."""
-    hunk_m = _HUNK_TEST_RE.match(hunk_header)
-    cur_test, test_indent, min_body, idx, total = (hunk_m.group(1) if hunk_m else None), None, None, 0, len(scanned)
+def _collect_image_assertions(
+    file_path: str, hunk_header: str, scanned: list[tuple[str, str, str]],
+    target_tag: str, assert_map: dict[tuple[str, str, str], list[str]], deleted_funcs: set[str],
+) -> None:
+    """Collect real target_tag verification checks grouped by (file_path, class_name, test_name)."""
+    hunk_m, cls_m = _HUNK_TEST_RE.match(hunk_header), _HUNK_CLASS_RE.match(hunk_header)
+    cur_class, cls_indent = (cls_m.group(1) if cls_m else ""), None
+    cur_test, test_indent, min_body = (hunk_m.group(1) if hunk_m else None), None, None
+    idx, total = 0, len(scanned)
     while idx < total:
         tag, stripped, code_raw = scanned[idx]
         if (s_clean := stripped.strip()) and not s_clean.startswith("#"):
             indent = len(stripped) - len(stripped.lstrip(" \t"))
-            if tm := _DEF_TEST_RE.match(stripped):
+            if cls_indent is not None and indent <= cls_indent and not s_clean.startswith("@"):
+                cur_class, cls_indent = "", None
+            if cm := _CLASS_DEF_RE.match(stripped):
+                eff = max(0, min_body - 4) if (test_indent is None and min_body is not None) else (test_indent or 0)
+                if cur_test is not None and indent <= eff:
+                    cur_test, test_indent, min_body = None, None, None
+                if cur_test is None:
+                    cur_class, cls_indent = cm.group(2), len(cm.group(1))
+            elif tm := _DEF_TEST_RE.match(stripped):
+                if indent == 0:
+                    cur_class, cls_indent = "", None
                 cur_test, test_indent, min_body = tm.group(2), len(tm.group(1)), None
                 if target_tag == "-" and tag == "-":
                     deleted_funcs.add(cur_test)
             elif _DEF_OR_CLASS_RE.match(stripped):
+                if indent == 0:
+                    cur_class, cls_indent = "", None
                 eff = max(0, min_body - 4) if (test_indent is None and min_body is not None) else (test_indent or 0)
                 if cur_test is not None and (indent <= eff or (test_indent is None and min_body is None and indent > 0 and bool(_METHOD_SELF_RE.match(stripped)))):
                     cur_test, test_indent, min_body = None, None, None
             else:
                 if cur_test is not None and test_indent is None and (min_body is None or indent < min_body):
                     min_body = indent
-                if _ASSERT_STMT_RE.match(stripped):
+                if _VERIFY_STMT_RE.match(stripped):
                     has_tag, parts, depth, nt, ns, nc = (tag == target_tag), [], 0, tag, stripped, code_raw
                     while True:
                         has_tag, cp = has_tag or (nt == target_tag), ns.split("#", 1)[0]
@@ -254,15 +286,15 @@ def _collect_image_assertions(file_path: str, hunk_header: str, scanned: list[tu
                         idx += 1
                         nt, ns, nc = scanned[idx]
                     if has_tag:
-                        assert_map.setdefault((file_path, cur_test or "__module__"), []).append(_canonicalize_assert("\n".join(parts)))
+                        assert_map.setdefault((file_path, cur_class, cur_test or "__module__"), []).append(_canonicalize_assert("\n".join(parts)))
         idx += 1
 
 
 def analyze_test_diff(diff_blocks: list[tuple[str, str]]) -> TestDiffSummary:
     """Analyze Python test blocks for assertion deletions, scope tracking, and tautologies."""
     test_blocks = [(p, b) for p, b in diff_blocks if (not p) or (p.endswith(".py") and is_test_file_path(p))]
-    del_map: dict[tuple[str, str], list[str]] = {}
-    add_map: dict[tuple[str, str], list[str]] = {}
+    del_map: dict[tuple[str, str, str], list[str]] = {}
+    add_map: dict[tuple[str, str, str], list[str]] = {}
     del_funcs, mod_files, add_skel, add_id = set(), set(), [], []
     for path, blk in test_blocks:
         blk_del: set[str] = set()
@@ -278,8 +310,8 @@ def analyze_test_diff(diff_blocks: list[tuple[str, str]]) -> TestDiffSummary:
             if path:
                 mod_files.add(path)
     mod_tests, has_unpres, deltas = set(del_funcs), False, []
-    for (fp, sname), d_list in del_map.items():
-        dc, ac = Counter(d_list), Counter(a_list := add_map.get((fp, sname), []))
+    for (fp, cname, sname), d_list in del_map.items():
+        dc, ac = Counter(d_list), Counter(a_list := add_map.get((fp, cname, sname), []))
         if not (unpres := dc - ac):
             continue
         has_unpres = True

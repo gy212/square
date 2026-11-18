@@ -155,14 +155,22 @@ class InvertedPyramidFormatter:
         extracted: list[str] = []
         for text in (blade.fatal_cause or "", *blade.observations):
             for match in _LOCATION_PATH_RE.finditer(text):
-                candidate = (match.group(1) or match.group(2) or "").strip()
-                if candidate and candidate not in extracted:
-                    extracted.append(candidate)
+                backticked = (match.group(1) or "").strip()
+                if backticked and backticked not in extracted:
+                    extracted.append(backticked)
             for diff_path in sorted_diff_files:
                 if diff_path in extracted or any(diff_path in ext for ext in extracted):
                     continue
                 if _text_mentions_diff_path(text, diff_path):
                     extracted.append(diff_path)
+            for match in _LOCATION_PATH_RE.finditer(text):
+                bare = (match.group(2) or "").strip()
+                if (
+                    bare
+                    and bare not in extracted
+                    and not any(dp in bare for dp in extracted)
+                ):
+                    extracted.append(bare)
         if extracted:
             return "、".join(f"`{path}`" for path in extracted)
 

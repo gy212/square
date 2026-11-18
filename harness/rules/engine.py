@@ -29,6 +29,7 @@ _PROJECT_ROOT_MARKERS: tuple[str, ...] = (
 )
 _TEST_DIR_NAMES: frozenset[str] = frozenset({"tests", "test"})
 _DEFAULT_MAX_SCAN_DIRS = 4096
+_MAX_PROJECT_SCAN_DIRS = 65536
 _IGNORED_SCAN_DIRS: frozenset[str] = frozenset(
     {
         "__pycache__",
@@ -311,7 +312,7 @@ def _resolve_project_root(scan_root: Path) -> Path:
 
 
 def _iter_python_files(
-    target_dir: Path, max_dirs: int = _DEFAULT_MAX_SCAN_DIRS
+    target_dir: Path, max_dirs: int = _MAX_PROJECT_SCAN_DIRS
 ) -> list[Path]:
     """Collect regular non-symlink Python files under target_dir with ignored dirs pruned."""
     if target_dir.is_symlink() or not target_dir.is_dir():
@@ -338,6 +339,22 @@ def _iter_python_files(
         except OSError:
             continue
 
+    if queue:
+        msg = f"Directory traversal budget ({max_dirs}) exhausted under {target_dir}; scan is incomplete."
+        raise ArchitectureViolationError(
+            message=msg,
+            rule_name="scan_budget",
+            violations=(
+                Violation(
+                    rule_name="scan_budget",
+                    severity=Severity.FATAL,
+                    path=str(target_dir),
+                    lineno=1,
+                    message=msg,
+                ),
+            ),
+        )
+
     return sorted(py_files)
 
 
@@ -345,6 +362,7 @@ def build_project_context(
     root_path: Path | str,
     scan_dirs: tuple[str, ...] = ("harness",),
     rule_config: RuleConfig | None = None,
+    max_scan_dirs: int = _MAX_PROJECT_SCAN_DIRS,
 ) -> ProjectContext:
     """Scan directory trees and build an immutable project context."""
     root = Path(root_path).resolve()
@@ -360,7 +378,7 @@ def build_project_context(
         if not target_dir.exists():
             continue
 
-        for py_path in _iter_python_files(target_dir):
+        for py_path in _iter_python_files(target_dir, max_dirs=max_scan_dirs):
             if py_path in seen_paths:
                 continue
             rel_parts = py_path.relative_to(root).parts

@@ -1022,3 +1022,91 @@ class TestRound2AdjudicationContracts:
         assert engine.adjudicate(helper_missing, helper_diff).verdict == Verdict.REJECT_REFACTOR
         assert engine.adjudicate(helper_ok, helper_diff).verdict == Verdict.MERGE
 
+    def test_comment_mentioning_tautology_is_ignored_while_real_tautology_fails(self) -> None:
+        engine = AdjudicationEngine()
+        spec = "## 3. 测试与验证说明\n\n- **变更测试断言说明**：无\n"
+        comment_diff = (
+            "diff --git a/tests/unit/test_doc_note.py b/tests/unit/test_doc_note.py\n"
+            "--- a/tests/unit/test_doc_note.py\n+++ b/tests/unit/test_doc_note.py\n"
+            "@@ -1,2 +1,4 @@\n"
+            " def test_note():\n"
+            "+    # Never write assert True or assert 1 == 1 in suites\n"
+            "+    assert compute(2) == 4\n"
+        )
+        assert engine.adjudicate(spec, comment_diff).verdict == Verdict.MERGE
+
+    def test_class_qualified_assertions_and_raises_checks_require_disclosure(self) -> None:
+        engine = AdjudicationEngine()
+        none_spec = "## 3. 测试与验证说明\n\n- **变更测试断言说明**：无\n"
+        cross_class_diff = (
+            "diff --git a/tests/unit/test_classes.py b/tests/unit/test_classes.py\n"
+            "--- a/tests/unit/test_classes.py\n+++ b/tests/unit/test_classes.py\n"
+            "@@ -1,8 +1,8 @@\n"
+            " class TestAlpha:\n"
+            "     def test_value(self):\n"
+            "-        assert calc(1) == 2\n"
+            "+        calc(1)\n"
+            " class TestBeta:\n"
+            "     def test_value(self):\n"
+            "+        assert calc(1) == 2\n"
+        )
+        assert engine.adjudicate(none_spec, cross_class_diff).verdict == Verdict.HOLD
+        disclosed_class = "- **变更测试断言说明**：原 TestAlpha.test_value 断言耦合旧分支不合理，已对齐真实业务语义"
+        assert engine.adjudicate(disclosed_class, cross_class_diff).verdict == Verdict.MERGE
+
+        removed_raises_diff = (
+            "diff --git a/tests/unit/test_exc.py b/tests/unit/test_exc.py\n"
+            "--- a/tests/unit/test_exc.py\n+++ b/tests/unit/test_exc.py\n"
+            "@@ -1,4 +1,3 @@\n"
+            " def test_invalid_input():\n"
+            "-    with pytest.raises(ValueError):\n"
+            "-        parse_item('')\n"
+            "+    parse_item('')\n"
+        )
+        assert engine.adjudicate(none_spec, removed_raises_diff).verdict == Verdict.HOLD
+
+        weakened_raises_diff = (
+            "diff --git a/tests/unit/test_exc.py b/tests/unit/test_exc.py\n"
+            "--- a/tests/unit/test_exc.py\n+++ b/tests/unit/test_exc.py\n"
+            "@@ -1,3 +1,3 @@\n"
+            " def test_invalid_input():\n"
+            "-    with pytest.raises(ValueError):\n"
+            "+    with pytest.raises(Exception):\n"
+            "         parse_item('')\n"
+        )
+        assert engine.adjudicate(none_spec, weakened_raises_diff).verdict == Verdict.REJECT_REFACTOR
+
+        preserved_raises_diff = (
+            "diff --git a/tests/unit/test_exc.py b/tests/unit/test_exc.py\n"
+            "--- a/tests/unit/test_exc.py\n+++ b/tests/unit/test_exc.py\n"
+            "@@ -1,4 +1,5 @@\n"
+            " def test_invalid_input():\n"
+            "-    with pytest.raises( ValueError ):\n"
+            "-        parse_item('')\n"
+            "+    for bad in ('', ' '):\n"
+            "+        with pytest.raises(ValueError):\n"
+            "+            parse_item(bad)\n"
+        )
+        assert engine.adjudicate(none_spec, preserved_raises_diff).verdict == Verdict.MERGE
+
+    def test_formatter_prefers_exact_diff_path_over_glued_chinese_prefix(self) -> None:
+        multi_diff = (
+            'diff --git "a/src/\\351\\205\\215\\347\\275\\256.py" "b/src/\\351\\205\\215\\347\\275\\256.py"\n'
+            "@@ -1 +1 @@\n-a = 1\n+a = 2\n"
+            "diff --git a/src/other.py b/src/other.py\n"
+            "@@ -1 +1 @@\n-b = 1\n+b = 2\n"
+        )
+        blade = BladeResult(
+            blade=BladeType.ROOT_CAUSE,
+            passed=False,
+            score=0.0,
+            observations=("需要修改src/配置.py。",),
+            fatal_cause="源头未闭环 (P0 阻断)",
+            remediation="在 src/配置.py 修正默认项",
+        )
+        report = InvertedPyramidFormatter().format(
+            "task", multi_diff, None, [blade], Verdict.REJECT_REFACTOR, "源头未闭环"
+        )
+        assert "- **代码位置**：`src/配置.py`" in report
+        assert "`需要修改src/配置.py`" not in report
+

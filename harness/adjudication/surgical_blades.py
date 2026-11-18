@@ -76,9 +76,10 @@ _AssertShape = tuple[str, str, str, object, str]
 
 
 def _parse_assert_shape(canon_stmt: str) -> _AssertShape:
-    """Parse canonical assert statement into structural tuple for mutation detection."""
+    """Parse canonical assert or check statement into structural tuple for mutation detection."""
     try:
-        mod = ast.parse(canon_stmt)
+        parse_src = canon_stmt[5:] if canon_stmt.startswith("with ") else canon_stmt
+        mod = ast.parse(parse_src)
         if mod.body and isinstance(mod.body[0], ast.Assert):
             test = mod.body[0].test
             if isinstance(test, ast.Compare):
@@ -89,6 +90,9 @@ def _parse_assert_shape(canon_stmt: str) -> _AssertShape:
                 return (canon_stmt, "not", ast.unparse(test.operand), (), "")
             call_fn = ast.unparse(test.func) if isinstance(test, ast.Call) else ""
             return (canon_stmt, "expr", ast.unparse(test), call_fn, "")
+        if mod.body and isinstance(mod.body[0], ast.Expr) and isinstance(mod.body[0].value, ast.Call):
+            call = mod.body[0].value
+            return (canon_stmt, "expr", ast.unparse(call), ast.unparse(call.func), "")
     except SyntaxError:
         pass
     if m := _ASSERT_CMP_RE.match(canon_stmt):
@@ -492,15 +496,14 @@ class SurgicalBladesEvaluator:
 
         return BladeResult(blade=BladeType.COMPLEXITY_ROI, passed=True, score=1.0, observations=("实现精简克制，符合奥卡姆剃刀原则",))
 
-    def _check_assertion_validity(
-        self, test_summary: TestDiffSummary, task_spec: str
-    ) -> BladeResult | None:
+    def _check_assertion_validity(self, test_summary: TestDiffSummary, task_spec: str) -> BladeResult | None:
         """Inspect test assertions for tautologies, poison tampering, and total mocks."""
         added_code = test_summary.added_test_code
+        exec_code = "\n".join(ln.split("#", 1)[0] for ln in added_code.splitlines())
         has_tautology = bool(
-            re.search(r"assert\s+True\b", added_code)
-            or re.search(r"assert\s+.*(?:\bor\b|\band\b)\s+True\b", added_code)
-            or re.search(r"assert\s+1\s*==\s*1\b", added_code)
+            re.search(r"\bassert(?:\s+|\()True\b", exec_code)
+            or re.search(r"\bassert\s+.*(?:\bor\b|\band\b)\s+True\b", exec_code)
+            or re.search(r"\bassert(?:\s+|\()1\s*==\s*1\b", exec_code)
         )
         if has_tautology:
             return BladeResult(
