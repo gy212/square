@@ -25,13 +25,13 @@ Every feature from the Survey phase is mapped to its assigned milestone.
 | 7 | Explicit Assumptions & Continuous Advance | Pre-align scope; advance under authorization; counter sycophancy with candid pushback | M1 | `AGENTS.md` §6 |
 | 8 | Minimal Implementation & Fail-Fast | YAGNI; validate only at external boundary; internal fail-fast; ban `getattr` walling & silent swallowing | M1 | `AGENTS.md` §8 |
 | 9 | Genuine Business Closure & Anti-Complicity | Independent semantic test derivation; ban poison tests; verify trigger and sibling scenarios | M1 | `AGENTS.md` §10 |
-| 10 | Workflow Contracts & Specs | Issue root cause lock, PR honest disclosure & evidence contract, Review unanchored adjudication | M1 | `issue_spec.md`, `pr_spec.md`, `review_spec.md` |
+| 10 | Workflow Contracts & Specs | Issue root cause lock, PR honest disclosure & evidence contract, Review unanchored adjudication, Test & Communication contracts | M1 | `specs/*_contract.md` |
 | 11 | Static AST Architecture Guards | 13 architecture rules: layering, cycles, private symbols, primitives, budgets, junk ban, pure `__init__`, ratchet | M2 | `test_architecture.py` |
 | 12 | Dual-Engine Parser & Anti-Cheating | Tree-sitter adapter + standard ast fallback; detect semicolon chaining, nested ternaries, single-line compounds | M2 | R2.1, survey_ast |
 | 13 | Dynamic Perception & Heuristic Questions | Intercept purposeless hash checks, unconstrained test runs, duplicate checks; emit reflective questions | M2 | R2.2 |
 | 14 | Intelligent Tiered Routing | Fast-path for docs/formatting/config (<10ms) vs strict-gate for Python logic & public contracts | M2 | R2.3 |
 | 15 | CLI & Agent Hooks Integration | CLI command dispatch, agent lifecycle hooks (Codex, Claude Code, Antigravity) | M3 | R2, survey_ast |
-| 16 | Unanchored Independent Adjudication | Counterfactual baseline modeling, 5 surgical blades, inverted pyramid output (verdict + fatal cause in top 3 lines) | M3 | R3.1, `review_spec.md` |
+| 16 | Unanchored Independent Adjudication | Counterfactual baseline modeling, 5 surgical blades, inverted pyramid output (verdict + fatal cause in top 3 lines) | M3 | R3.1, `specs/review_contract.md` |
 | 17 | Project-Specific Malleable Configuration | YAML/JSON configuration schema for rules, threshold sensitivities, custom anti-patterns | M1 | R3.2 |
 | 18 | Anti-Pattern Trophy Case Logging Tool | Case registration CLI/API ("战绩沉淀入库") syncing to persistent JSONL registry | M3 | R3.3 |
 | 19 | Framework Dogfooding Architecture | Strict L0~L6 layering, zero utils, docstring responsibility, module <= 800, function <= 100, own `test_architecture.py` | M4 | R4 |
@@ -97,7 +97,8 @@ Every feature from the Survey phase is mapped to its assigned milestone.
 │   │   ├── anti_cheat_rule.py     # Semicolons, nested ternaries, single-line compounds
 │   │   ├── cleanliness_rule.py    # No junk drawer (utils), pure __init__, docstring check
 │   │   ├── fail_fast_rule.py      # No getattr(self, "_...") defensive walling
-│   │   └── ratchet.py             # Baseline lock & ratchet ledger
+│   │   ├── ratchet.py             # Baseline lock & ratchet ledger
+│   │   └── test_contract_rule.py  # Test hygiene & equivalence boundary guard
 │   ├── perception/                # L3: Dynamic behavior perception & fast-path
 │   │   ├── __init__.py
 │   │   ├── classifier.py          # Command classifier (hash, full test, duplicate)
@@ -106,6 +107,8 @@ Every feature from the Survey phase is mapped to its assigned milestone.
 │   ├── adjudication/              # L4: Unanchored independent review
 │   │   ├── __init__.py
 │   │   ├── baseline_modeler.py    # Counterfactual baseline modeler
+│   │   ├── contract_parser.py     # Issue / PR / Review structured contract parser
+│   │   ├── diff_inspector.py      # Unified diff AST & scope inspector
 │   │   ├── surgical_blades.py     # 5 surgical blades evaluator
 │   │   └── formatter.py           # Inverted pyramid report generator
 │   ├── cases/                     # L5: Trophy case registry
@@ -114,7 +117,8 @@ Every feature from the Survey phase is mapped to its assigned milestone.
 │   │   └── models.py              # AntiPatternCase data model
 │   └── cli/                       # L6: CLI dispatcher & hooks
 │       ├── __init__.py
-│       ├── entrypoint.py          # Main CLI commands (check, intercept, review, case)
+│       ├── bootstrap.py           # Idempotent project & agent guidance bootstrapper
+│       ├── entrypoint.py          # Main CLI commands (init, check, intercept, review, case)
 │       └── hooks.py               # Agent hooks integration wrappers
 ├── specs/                         # Cognitive specifications & engineering contracts
 │   ├── cognitive_scaffolding.md   # Motivation-to-rules complete mapping

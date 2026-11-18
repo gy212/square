@@ -271,6 +271,36 @@ class TestCommandClassifier:
             rule, _, _ = classifier.classify(cmd)
             assert rule is None
 
+    def test_buck_passing_lexical_boundaries(
+        self, classifier: CommandClassifier
+    ) -> None:
+        """Engineering CLI arguments and piped/redirected echo pass; bare queries block."""
+        allowed_cmds = (
+            'git grep -n "请示" specs/',
+            'git commit -m "docs(specs): 明确受阻请示汇报边界"',
+            'gh issue comment 1 --body "建议选 1，你确认下？"',
+            'square case add --id c1 --motivation buck_passing --title "请示" --snippet "May I" --guidance "推进"',
+            'python3 -c \'assert "请示" in "何时停下请示"\'',
+            'echo "May I proceed?" > msg.txt',
+            'echo \'{"tool_input": {"command": "请示"}}\' | square hook --agent claude',
+        )
+        for cmd in allowed_cmds:
+            rule, _, _ = classifier.classify(cmd)
+            assert rule is None, f"False positive on {cmd}: {rule}"
+
+        blocked_cmds = (
+            "echo 'May I proceed?'",
+            'printf "建议选 1，你确认下？\\n"',
+            'git status && echo "我可以继续修改吗？"',
+            "我可以继续修改吗",
+            "请确认下这个方案",
+            "Should I run pytest now?",
+        )
+        for cmd in blocked_cmds:
+            rule, mot, _ = classifier.classify(cmd)
+            assert rule == "buck_passing_query", f"Missed buck-passing query: {cmd}"
+            assert mot == BadMotivationType.BUCK_PASSING
+
     @pytest.mark.parametrize(
         "cmd",
         [

@@ -90,7 +90,9 @@ class TieredRouter:
         return False
 
     @staticmethod
-    def split_compound_command(command: str) -> list[str]:
+    def split_compound_command(
+        command: str, *, split_pipes: bool = True
+    ) -> list[str]:
         """Split compound shell command into individual atomic sub-commands while respecting quotes."""
         if not command:
             return []
@@ -136,7 +138,7 @@ class TieredRouter:
                     current = []
                     i += 2
                     continue
-                if c in (";", "|", "\n", "\r"):
+                if c in (";", "\n", "\r") or (split_pipes and c == "|"):
                     part = "".join(current).strip()
                     if part:
                         parts.append(part)
