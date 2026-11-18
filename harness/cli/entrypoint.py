@@ -31,16 +31,7 @@ from harness.foundation.types import (
 )
 from harness.perception.classifier import CommandInterceptor
 from harness.perception.router import TieredRouter
-from harness.rules.budget_rule import FunctionBudgetRule, ModuleBudgetRule
-from harness.rules.cleanliness_rule import CleanlinessRule, DocstringRule, PureInitRule
 from harness.rules.engine import RuleEngine, build_project_context
-from harness.rules.fail_fast_rule import FailFastRule
-from harness.rules.layering_rule import (
-    CycleDetectionRule,
-    LayeringRule,
-    PrimitivesRule,
-    PrivateSymbolRule,
-)
 
 
 def _setup_check_and_intercept(subparsers: Any) -> None:
@@ -265,20 +256,7 @@ def _handle_check(args: argparse.Namespace) -> int:
         root_path=target_path, scan_dirs=(".",), rule_config=config.rules
     )
     engine = RuleEngine(config=config.rules)
-    engine.register_rules(
-        [
-            LayeringRule(),
-            CycleDetectionRule(),
-            PrivateSymbolRule(),
-            PrimitivesRule(),
-            ModuleBudgetRule(),
-            FunctionBudgetRule(),
-            CleanlinessRule(),
-            PureInitRule(),
-            DocstringRule(),
-            FailFastRule(),
-        ]
-    )
+    engine.register_rules(engine.default_rules())
     violations = engine.run(ctx)
     blocking = [
         v for v in violations if v.severity in (Severity.ERROR, Severity.FATAL)

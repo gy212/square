@@ -37,10 +37,15 @@ def stress_blade1_scope_violations() -> int:
     engine = AdjudicationEngine()
 
     # Scenario 1: Mixed allowed and disallowed files
-    task_spec_1 = """# Refactor feature
-| 允许修改的文件范围 |
-| :--- |
-| harness/foundation/ |
+    task_spec_1 = """## 摘要
+
+Refactor feature
+
+## 2. 架构归属与影响范围
+
+- **目标公共层**：`harness/foundation/`
+- **同级影响范围**：基础模型
+- **待移除旧路径**：无
 """
     diff_mixed = """diff --git a/harness/foundation/types.py b/harness/foundation/types.py
 +x = 1
@@ -49,15 +54,20 @@ diff --git a/harness/rules/engine.py b/harness/rules/engine.py
 """
     report = engine.adjudicate(task_spec_1, diff_mixed)
     assert report.verdict == Verdict.REJECT_REFACTOR, f"Expected REJECT_REFACTOR, got {report.verdict}"
-    assert "🔴 [P0-1] 修改超出已对齐的作用域范围" in report.markdown_output
+    assert "### [P0-1] 修改超出已对齐的作用域范围" in report.markdown_output
     assert any(b.blade == BladeType.ROOT_CAUSE and b.score == 0.0 for b in report.blade_evaluations)
     passed += 1
 
     # Scenario 2: Allowed scope without trailing slash
-    task_spec_2 = """# Task
-| 允许修改的文件范围 |
-| :--- |
-| harness/adjudication |
+    task_spec_2 = """## 摘要
+
+Task
+
+## 2. 架构归属与影响范围
+
+- **目标公共层**：`harness/adjudication`
+- **同级影响范围**：审查子模块
+- **待移除旧路径**：无
 """
     diff_allowed = """diff --git a/harness/adjudication/surgical_blades.py b/harness/adjudication/surgical_blades.py
 +z = 3
@@ -74,7 +84,7 @@ diff --git a/harness/rules/engine.py b/harness/rules/engine.py
 """
     report_comment = engine.adjudicate(task_spec_1, diff_expansion_comment)
     assert report_comment.verdict == Verdict.REJECT_REFACTOR
-    assert "🔴 [P0-1]" in report_comment.markdown_output
+    assert "### [P0-1]" in report_comment.markdown_output
     passed += 1
 
     print(f"  Passed {passed}/3 Blade 1 scope scenarios.")

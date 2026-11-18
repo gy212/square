@@ -46,6 +46,8 @@ from harness.foundation.types import (
     Verdict,
 )
 
+_REPO_ROOT = Path(__file__).resolve().parents[3]
+
 
 # ===========================================================================
 # Pairwise Interaction Tests (P01 ~ P10)
@@ -64,7 +66,7 @@ def test_t3_p01_f1_core_rigor_x_f13_dynamic_perception(
     # 1. Performative hash verification without modifications is intercepted
     ctx_hash = ExecutionContext(
         command="sha256sum harness/foundation/types.py",
-        working_dir="/home/square",
+        working_dir=str(_REPO_ROOT),
         modified_files=(),
         history_commands=("git status",),
     )
@@ -78,7 +80,7 @@ def test_t3_p01_f1_core_rigor_x_f13_dynamic_perception(
     # 2. Unconstrained test sweep is intercepted
     ctx_sweep = ExecutionContext(
         command="pytest",
-        working_dir="/home/square",
+        working_dir=str(_REPO_ROOT),
         modified_files=("harness/foundation/types.py",),
         history_commands=(),
     )
@@ -88,7 +90,7 @@ def test_t3_p01_f1_core_rigor_x_f13_dynamic_perception(
     # 3. Core rigor focused verification is directly approved
     ctx_focused = ExecutionContext(
         command="pytest tests/unit/test_config.py -k test_empty_yaml",
-        working_dir="/home/square",
+        working_dir=str(_REPO_ROOT),
         modified_files=("harness/config/loader.py",),
         history_commands=(),
     )
@@ -227,7 +229,7 @@ def test_t3_p04_f4_stop_loss_x_f13_perception_interception(
     # 1. Execution attempt with prior identical failed run in history (0 file edits)
     ctx_stuck = ExecutionContext(
         command=cmd,
-        working_dir="/home/square",
+        working_dir=str(_REPO_ROOT),
         modified_files=(),
         history_commands=(cmd,),
     )
@@ -246,7 +248,7 @@ def test_t3_p04_f4_stop_loss_x_f13_perception_interception(
     # 3. Agent steps back, follows first principles, modifies source code
     ctx_reset = ExecutionContext(
         command=cmd,
-        working_dir="/home/square",
+        working_dir=str(_REPO_ROOT),
         modified_files=("harness/fsm.py",),
         history_commands=(cmd,),
     )
@@ -282,7 +284,7 @@ def test_t3_p05_f5_minimal_verification_x_f14_fast_path(
     # 3. Unconstrained test sweep after doc-only change is intercepted
     ctx_doc_test = ExecutionContext(
         command="pytest tests",
-        working_dir="/home/square",
+        working_dir=str(_REPO_ROOT),
         modified_files=tuple(doc_files),
         history_commands=(),
     )
@@ -292,7 +294,7 @@ def test_t3_p05_f5_minimal_verification_x_f14_fast_path(
     # 4. Safe formatting command on doc is approved via fast-path
     ctx_fmt = ExecutionContext(
         command="black --check README.md",
-        working_dir="/home/square",
+        working_dir=str(_REPO_ROOT),
         modified_files=tuple(doc_files),
         history_commands=(),
     )
@@ -473,7 +475,7 @@ def test_t3_p09_f9_anti_complicity_x_f16_surgical_blade5(
     engine = engine_cls()
 
     # 1. Adjudicate PR containing poison test coupled to broken logic
-    task_spec = "实现会员费率计算并验证全部兄弟场景"
+    task_spec = "实现会员费率计算并验证全部同级场景"
     poison_diff = sample_diff_snippets["bad_motivation_poison_test"]
     report_poison = engine.adjudicate(task_spec=task_spec, pr_diff=poison_diff)
 
@@ -537,7 +539,7 @@ def test_t3_p10_f10_workflow_contracts_x_f15_cli_review(
     # 1. Setup task spec and diff in sandbox workspace
     task_file = sandbox_env.write_file(
         "task_spec.md",
-        "# [Bugfix][config] 修复数据解析边界异常\n\n> 统一修复解析异常，严禁特判。\n",
+        "# bug(config): 修复数据解析边界异常\n\n> 统一修复解析异常，严禁特判。\n",
     )
     diff_file = sandbox_env.write_file(
         "patch.diff",
@@ -568,13 +570,13 @@ def test_t3_p10_f10_workflow_contracts_x_f15_cli_review(
     assertions.assert_inverted_pyramid(report_content)
 
     # 5. Verify mandatory contract sections from specs/review_contract.md
-    assert "做法审视" in report_content
-    assert "必改阻断项" in report_content or "阻断项" in report_content
+    assert "## 1. 架构与路线评审" in report_content
+    assert "## 2. 阻断问题清单" in report_content or "阻断" in report_content
 
     # 6. Verify written report file exists and is identical
     assert output_report.is_file()
     file_content = output_report.read_text(encoding="utf-8")
-    assert "最终裁决" in file_content or "verdict" in file_content.lower()
+    assert "评审结论" in file_content or "verdict" in file_content.lower()
 
 
 # ===========================================================================
@@ -706,7 +708,7 @@ def test_t3_p13_f12_dual_engine_x_f19_dogfooding_architecture(
     harness_api: Any,
 ) -> None:
     """P13: Dual-engine parser (Standard AST & TreeSitter) audits framework's own source tree with 0 cheating violations."""
-    harness_dir = Path("/home/square/harness")
+    harness_dir = _REPO_ROOT / "harness"
     assert harness_dir.is_dir(), "harness/ source tree must exist"
 
     py_files = [

@@ -8,9 +8,7 @@ from typing import Any
 # Ensure project root is on sys.path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-import yaml
-
-from harness.config.loader import _detect_circular_references
+from harness.config.loader import load_config_from_str
 from harness.foundation.exceptions import ConfigurationError
 from harness.foundation.types import BadMotivationType, ExecutionContext
 from harness.perception.classifier import CommandClassifier, CommandInterceptor
@@ -49,56 +47,55 @@ def probe_1_is_fast_path() -> dict[str, Any]:
 
 
 def probe_2_circular_yaml() -> dict[str, Any]:
-    """Probe circular YAML anchor references with complex graphs."""
+    """Probe circular YAML anchor references with complex graphs via public loader."""
     results = []
 
     # Case 1: Direct self-loop
     try:
-        data1 = yaml.safe_load("node: &s\n  loop: *s")
-        _detect_circular_references(data1)
+        load_config_from_str("node: &s\n  loop: *s", format_hint="yaml")
         results.append({"desc": "direct_self_loop", "status": "FAIL", "reason": "No ConfigurationError raised"})
-    except ConfigurationError:
-        results.append({"desc": "direct_self_loop", "status": "PASS"})
+    except ConfigurationError as exc:
+        ok = "circular" in str(exc).lower()
+        results.append({"desc": "direct_self_loop", "status": "PASS" if ok else "FAIL"})
 
     # Case 2: 2-node cycle
     try:
-        data2 = yaml.safe_load("a: &a\n  b: &b\n    a: *a")
-        _detect_circular_references(data2)
+        load_config_from_str("a: &a\n  b: &b\n    a: *a", format_hint="yaml")
         results.append({"desc": "two_node_cycle", "status": "FAIL", "reason": "No ConfigurationError raised"})
-    except ConfigurationError:
-        results.append({"desc": "two_node_cycle", "status": "PASS"})
+    except ConfigurationError as exc:
+        ok = "circular" in str(exc).lower()
+        results.append({"desc": "two_node_cycle", "status": "PASS" if ok else "FAIL"})
 
     # Case 3: 3-node cycle
     try:
-        data3 = yaml.safe_load("a: &a\n  b: &b\n    c: &c\n      a: *a")
-        _detect_circular_references(data3)
+        load_config_from_str("a: &a\n  b: &b\n    c: &c\n      a: *a", format_hint="yaml")
         results.append({"desc": "three_node_cycle", "status": "FAIL", "reason": "No ConfigurationError raised"})
-    except ConfigurationError:
-        results.append({"desc": "three_node_cycle", "status": "PASS"})
+    except ConfigurationError as exc:
+        ok = "circular" in str(exc).lower()
+        results.append({"desc": "three_node_cycle", "status": "PASS" if ok else "FAIL"})
 
     # Case 4: Cyclic list
     try:
-        data4 = yaml.safe_load("items: &items\n  - 1\n  - *items")
-        _detect_circular_references(data4)
+        load_config_from_str("items: &items\n  - 1\n  - *items", format_hint="yaml")
         results.append({"desc": "cyclic_list", "status": "FAIL", "reason": "No ConfigurationError raised"})
-    except ConfigurationError:
-        results.append({"desc": "cyclic_list", "status": "PASS"})
+    except ConfigurationError as exc:
+        ok = "circular" in str(exc).lower()
+        results.append({"desc": "cyclic_list", "status": "PASS" if ok else "FAIL"})
 
     # Case 5: Valid DAG diamond (must NOT raise error)
     try:
-        data5 = yaml.safe_load("shared: &s\n  v: 1\na:\n  r: *s\nb:\n  r: *s")
-        _detect_circular_references(data5)
+        load_config_from_str("shared: &s\n  v: 1\na:\n  r: *s\nb:\n  r: *s", format_hint="yaml")
         results.append({"desc": "valid_dag_diamond", "status": "PASS"})
     except ConfigurationError as e:
         results.append({"desc": "valid_dag_diamond", "status": "FAIL", "reason": f"False positive: {e}"})
 
     # Case 6: Deep cycle nested under shared DAG
     try:
-        data6 = yaml.safe_load("shared: &s\n  v: 1\na:\n  r: *s\nb:\n  r: &c\n    loop: *c")
-        _detect_circular_references(data6)
+        load_config_from_str("shared: &s\n  v: 1\na:\n  r: *s\nb:\n  r: &c\n    loop: *c", format_hint="yaml")
         results.append({"desc": "deep_cycle_under_dag", "status": "FAIL", "reason": "No ConfigurationError raised"})
-    except ConfigurationError:
-        results.append({"desc": "deep_cycle_under_dag", "status": "PASS"})
+    except ConfigurationError as exc:
+        ok = "circular" in str(exc).lower()
+        results.append({"desc": "deep_cycle_under_dag", "status": "PASS" if ok else "FAIL"})
 
     return {"probe": "probe_2_circular_yaml", "results": results, "all_passed": all(r["status"] == "PASS" for r in results)}
 

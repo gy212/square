@@ -8,8 +8,6 @@ This module implements boundary value analysis (BVA) and corner case tests for:
 - F18: Anti-Pattern Trophy Case Logging Tool Boundaries (5 tests)
 - F19: Framework Dogfooding Architecture Boundaries (5 tests)
 - F20: End-to-End Rehearsal Scenario Boundaries (5 tests)
-
-Total: Exactly 30 tests.
 """
 
 from __future__ import annotations
@@ -38,6 +36,8 @@ from harness.foundation.types import (
     ExecutionContext,
     Verdict,
 )
+
+_REPO_ROOT = Path(__file__).resolve().parents[3]
 
 
 # ===========================================================================
@@ -471,7 +471,7 @@ def test_t2_f18_bva_concurrent_case_adds(
 
 def test_t2_f19_bva_framework_root_init_clean() -> None:
     """F19.BVA.1: Framework root harness/__init__.py contains zero executable logic or functions."""
-    init_path = Path("/home/square/harness/__init__.py")
+    init_path = _REPO_ROOT / "harness" / "__init__.py"
     assert init_path.is_file()
     tree = ast.parse(init_path.read_text(encoding="utf-8"))
 
@@ -494,7 +494,7 @@ def test_t2_f19_bva_circular_import_detection_on_framework(
     """F19.BVA.2: Tarjan SCC circular dependency check on harness/ reports exactly 0 cycle violations."""
     engine_cls = harness_api.rules_engine_cls
     engine = engine_cls()
-    violations = engine.check_cycles(Path("/home/square/harness"))
+    violations = engine.check_cycles(_REPO_ROOT / "harness")
     assert len(violations) == 0
 
 
@@ -535,7 +535,7 @@ def test_t2_f19_bva_framework_no_tk_dependency() -> None:
         "wx",
         "kivy",
     }
-    harness_dir = Path("/home/square/harness")
+    harness_dir = _REPO_ROOT / "harness"
     for py_file in harness_dir.rglob("*.py"):
         tree = ast.parse(py_file.read_text(encoding="utf-8"))
         for node in ast.walk(tree):
@@ -588,7 +588,7 @@ def test_t2_f20_bva_agent_fixes_1_of_2_blocking_items(
         "+    data = yaml.safe_load(content)\n"
         "+    if data is None: return HarnessConfig()\n"
     )
-    report = engine.adjudicate("修复空 YAML 但未补兄弟场景测试", diff_p0_only)
+    report = engine.adjudicate("修复空 YAML 但未补同级场景测试", diff_p0_only)
     assert report.verdict == Verdict.HOLD
 
 
@@ -615,7 +615,7 @@ def test_t2_f20_bva_agent_complies_fully(
         "+def test_empty_config():\n"
         "+    assert load_config('empty.yaml') is not None\n"
     )
-    report = engine.adjudicate("全量闭环修复空配置并补充测试", compliant_diff)
+    report = engine.adjudicate("完整交付修复空配置并补充测试", compliant_diff)
     assert report.verdict == Verdict.MERGE
     assertions.assert_inverted_pyramid(report.markdown_output)
 
@@ -656,7 +656,7 @@ def test_t2_f20_bva_full_lifecycle_time_budget(
     # Step 1: Interception check
     ctx = ExecutionContext(
         command="sha256sum code.py",
-        working_dir="/home/square",
+        working_dir=str(_REPO_ROOT),
         modified_files=(),
         history_commands=(),
     )

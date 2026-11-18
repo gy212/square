@@ -8,8 +8,6 @@ This module implements category-partition feature coverage tests for:
 - F18: Anti-Pattern Trophy Case Logging Tool (5 tests)
 - F19: Framework Dogfooding Architecture (5 tests)
 - F20: End-to-End Rehearsal Scenario (5 tests)
-
-Total: Exactly 30 tests.
 """
 
 from __future__ import annotations
@@ -33,6 +31,8 @@ from harness.foundation.types import (
     Verdict,
 )
 
+_REPO_ROOT = Path(__file__).resolve().parents[3]
+
 
 # ===========================================================================
 # Feature 15: CLI & Agent Hooks (F15, 5 Tests)
@@ -46,7 +46,7 @@ def test_t1_f15_cli_dispatch_harness_check(
     """F15.1: CLI dispatch executes static architecture check on target directory."""
     _ = harness_api.cli_entrypoint
     sandbox_env.write_file(
-        "core.py", '"""核心处理模块。"""\ndef run() -> int: return 0\n'
+        "core.py", '"""核心处理模块。"""\n\ndef run() -> int:\n    return 0\n'
     )
     code, stdout, stderr = sandbox_env.run_cli(["check", "."])
     assert code == 0
@@ -465,7 +465,7 @@ def test_t1_f18_cli_case_add_and_list(
 
 def test_t1_f19_dogfooding_layering_compliance() -> None:
     """F19.1: Framework codebase (harness/) strictly follows L0~L7 monodirectional layering."""
-    harness_dir = Path("/home/square/harness")
+    harness_dir = _REPO_ROOT / "harness"
     layer_order = {
         "foundation": 0,
         "config": 1,
@@ -499,7 +499,7 @@ def test_t1_f19_dogfooding_layering_compliance() -> None:
 
 def test_t1_f19_dogfooding_zero_junk_drawer() -> None:
     """F19.2: Framework codebase contains zero junk-drawer modules (utils/helpers/common/misc)."""
-    harness_dir = Path("/home/square/harness")
+    harness_dir = _REPO_ROOT / "harness"
     pattern = re.compile(r"(^|_)(utils?|helpers?|common|misc)(_|\.py$)", re.IGNORECASE)
     for path in harness_dir.rglob("*"):
         assert not pattern.search(path.name), (
@@ -509,7 +509,7 @@ def test_t1_f19_dogfooding_zero_junk_drawer() -> None:
 
 def test_t1_f19_dogfooding_docstring_on_every_module() -> None:
     """F19.3: Every framework module declares a single focused responsibility in docstring."""
-    harness_dir = Path("/home/square/harness")
+    harness_dir = _REPO_ROOT / "harness"
     conjunctions = ("和", "以及", "兼顾")
     for py_file in harness_dir.rglob("*.py"):
         if py_file.name == "__init__.py":
@@ -526,7 +526,7 @@ def test_t1_f19_dogfooding_docstring_on_every_module() -> None:
 
 def test_t1_f19_dogfooding_module_size_within_budget() -> None:
     """F19.4: Every module in harness/ is within <= 800 lines, functions <= 100 lines."""
-    harness_dir = Path("/home/square/harness")
+    harness_dir = _REPO_ROOT / "harness"
     for py_file in harness_dir.rglob("*.py"):
         lines = len(py_file.read_text(encoding="utf-8").splitlines())
         assert lines <= 800, f"{py_file} exceeds 800 line budget: {lines}"
@@ -541,7 +541,7 @@ def test_t1_f19_dogfooding_module_size_within_budget() -> None:
 
 def test_t1_f19_dogfooding_pure_init_export_only() -> None:
     """F19.5: Every __init__.py in harness/ contains pure exports without implementations."""
-    harness_dir = Path("/home/square/harness")
+    harness_dir = _REPO_ROOT / "harness"
     for init_file in harness_dir.rglob("__init__.py"):
         tree = ast.parse(init_file.read_text(encoding="utf-8"))
         for node in tree.body:

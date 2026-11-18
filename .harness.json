@@ -10,6 +10,8 @@
     "ban_compression_cheating": true,
     "pure_init_only": true,
     "require_docstring_responsibility": true,
+    "enforce_test_contract": true,
+    "warn_test_module_lines": 800,
     "ratchet_ceiling": 0,
     "allowed_layers": [
       "foundation",

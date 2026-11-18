@@ -69,7 +69,7 @@ class TestConfigValidationInvariants:
     """Verify in-memory schema validation boundaries and invariants."""
 
     def test_valid_config_passes(self) -> None:
-        validate_config(HarnessConfig())
+        assert validate_config(HarnessConfig()) is None
 
     @pytest.mark.parametrize(
         ("kwargs", "key"),
@@ -98,12 +98,15 @@ class TestConfigValidationInvariants:
         assert key in str(exc_info.value.key or exc_info.value)
 
     def test_warn_module_lines_equals_max_allowed(self) -> None:
-        validate_config(
-            HarnessConfig(rules=RuleConfig(max_module_lines=500, warn_module_lines=500))
+        assert (
+            validate_config(
+                HarnessConfig(rules=RuleConfig(max_module_lines=500, warn_module_lines=500))
+            )
+            is None
         )
 
     def test_ratchet_ceiling_zero_allowed(self) -> None:
-        validate_config(HarnessConfig(rules=RuleConfig(ratchet_ceiling=0)))
+        assert validate_config(HarnessConfig(rules=RuleConfig(ratchet_ceiling=0))) is None
 
 
 class TestConfigLoaderSyntaxAdversarial:

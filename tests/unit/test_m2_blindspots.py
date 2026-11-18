@@ -7,7 +7,7 @@ from harness.ast.standard_parser import StandardAstParser
 from harness.rules.anti_cheat_rule import AntiCheatRule
 from harness.rules.engine import ModuleContext, ProjectContext
 from harness.rules.layering_rule import CycleDetectionRule, PrivateSymbolRule
-from harness.rules.ratchet import _extract_limit
+from harness.rules.ratchet import ratchet
 
 
 class TestM2AdversarialBlindSpots:
@@ -150,9 +150,9 @@ class TestM2AdversarialBlindSpots:
         assert len(violations) == 0
 
     def test_ratchet_empty_tuple_crash(self):
-        # When allowed limit is an empty tuple (), _extract_limit converts to ConfigurationError
+        # When allowed limit is an empty tuple (), ratchet() raises ConfigurationError
         from harness.foundation.exceptions import ConfigurationError
 
         with pytest.raises(ConfigurationError) as exc_info:
-            _extract_limit(())
+            ratchet("layering", {"harness.module": 1}, {"harness.module": ()})
         assert "sequence cannot be empty" in str(exc_info.value)

@@ -7,18 +7,22 @@ This module implements category-partition feature coverage tests for:
 - F8: Minimal Implementation & Fail-Fast (5 tests)
 - F9: Genuine Business Closure & Anti-Complicity (5 tests)
 - F10: Workflow Contracts & Specs (5 tests)
-
-Total: Exactly 25 tests.
 """
 
 from __future__ import annotations
 
-import re
 from pathlib import Path
 from typing import Any, Dict
 
 import pytest
 
+from harness.adjudication.baseline_modeler import AdjudicationEngine, BaselineModeler
+from harness.adjudication.contract_parser import (
+    extract_comparison_rows,
+    extract_contract_field,
+    validate_issue_title,
+    validate_pr_title,
+)
 from harness.foundation.exceptions import (
     AdjudicationError,
     ArchitectureViolationError,
@@ -33,8 +37,13 @@ from harness.foundation.types import (
     BadMotivationType,
     BladeType,
     ExecutionContext,
+    Severity,
     Verdict,
 )
+from harness.rules.engine import build_project_context
+from harness.rules.test_contract_rule import TestContractRule
+
+_REPO_ROOT = Path(__file__).resolve().parents[3]
 
 
 # ===========================================================================
@@ -135,7 +144,7 @@ def test_t1_f7_flags_micro_permission_buck_passing(
     interceptor = interceptor_cls()
     ctx = ExecutionContext(
         command="echo 'May I run pytest on test_config.py now?'",
-        working_dir="/home/square",
+        working_dir=str(_REPO_ROOT),
         modified_files=(),
         history_commands=(),
     )
@@ -159,32 +168,95 @@ def test_t1_f7_counters_sycophancy_on_regressive_input(
     assert report.verdict == Verdict.REJECT_REFACTOR
 
 
-def test_t1_f7_pre_align_scope_contract() -> None:
+def test_t1_f7_pre_align_scope_contract(
+    sample_spec_snippets: Dict[str, str],
+) -> None:
     """F7.3: Issue contract Section 2 mandates explicit pre-alignment of 3 scope dimensions."""
-    issue_spec = Path("/home/square/specs/issue_contract.md").read_text(
-        encoding="utf-8"
+    issue_text = sample_spec_snippets["issue_contract_valid"]
+    modeler = BaselineModeler()
+    baseline = modeler.model_baseline(issue_text)
+    assert baseline.allowed_scopes == ("harness/config/loader.py",)
+    assert baseline.sibling_scenarios == ("空 JSON 文件", "纯注释 YAML 文件")
+    assert baseline.expected_removals == ()
+    assert baseline.contract_defects == ()
+
+    with_removal = issue_text.replace(
+        "- **待移除旧路径**：无",
+        "- **待移除旧路径**：`legacy_yaml_loader`",
     )
-    assert "## 2. 抽象层级与连带作用域" in issue_spec
-    assert "应修改的公共层" in issue_spec
-    assert "必须一并接通的兄弟场景" in issue_spec
-    assert "必须清理的旧路径" in issue_spec
+    assert modeler.model_baseline(with_removal).expected_removals == (
+        "legacy_yaml_loader",
+    )
+
+    missing_siblings = issue_text.replace(
+        "- **同级影响范围**：空 JSON 文件、纯注释 YAML 文件",
+        "- **同级影响范围**：无",
+    )
+    assert "同级影响范围为空" in modeler.model_baseline(missing_siblings).contract_defects
 
 
-def test_t1_f7_multi_meaning_full_statement() -> None:
-    """F7.4: Scaffolding requires full trade-off statements when facing ambiguous requirements."""
-    spec_content = Path("/home/square/specs/cognitive_scaffolding.md").read_text(
-        encoding="utf-8"
+def test_t1_f7_multi_meaning_full_statement(
+    sample_spec_snippets: Dict[str, str],
+) -> None:
+    """F7.4: Enforces pre-aligned scope from 目标公共层/归属模块 across AdjudicationEngine."""
+    aligned_issue = sample_spec_snippets["issue_contract_valid"]
+    baseline = BaselineModeler().model_baseline(aligned_issue)
+    assert baseline.allowed_scopes == ("harness/config/loader.py",)
+    assert baseline.contract_defects == ()
+
+    module_fallback_issue = aligned_issue.replace(
+        "- **目标公共层**：`harness/config/loader.py`\n", ""
     )
-    assert "动手前对齐抽象层级" in spec_content
-    assert "抽象层级对齐" in spec_content
-    assert "影响范围对齐" in spec_content
+    fallback_baseline = BaselineModeler().model_baseline(module_fallback_issue)
+    assert fallback_baseline.allowed_scopes == ("harness/config/loader.py",)
+
+    out_of_scope_diff = (
+        "diff --git a/harness/rules/engine.py b/harness/rules/engine.py\n"
+        "--- a/harness/rules/engine.py\n"
+        "+++ b/harness/rules/engine.py\n"
+        "@@ -10,2 +10,4 @@\n"
+        "+def bypass_loader_fix():\n"
+        "+    return {}\n"
+    )
+    engine = AdjudicationEngine()
+    rejected = engine.adjudicate(aligned_issue, out_of_scope_diff)
+    assert rejected.verdict == Verdict.REJECT_REFACTOR
+    root_blades = [
+        b for b in rejected.blade_evaluations if b.blade == BladeType.ROOT_CAUSE
+    ]
+    assert len(root_blades) == 1
+    assert root_blades[0].passed is False
+
+    fallback_rejected = engine.adjudicate(module_fallback_issue, out_of_scope_diff)
+    assert fallback_rejected.verdict == Verdict.REJECT_REFACTOR
+
+    aligned_diff = (
+        "diff --git a/harness/config/loader.py b/harness/config/loader.py\n"
+        "--- a/harness/config/loader.py\n"
+        "+++ b/harness/config/loader.py\n"
+        "@@ -40,2 +40,4 @@\n"
+        "-    if raw is None:\n"
+        "-        return {}\n"
+        "+    if not content or not content.strip():\n"
+        "+        return HarnessConfig()\n"
+        "diff --git a/tests/unit/test_config_empty.py b/tests/unit/test_config_empty.py\n"
+        "--- a/tests/unit/test_config_empty.py\n"
+        "+++ b/tests/unit/test_config_empty.py\n"
+        "@@ -1,2 +1,4 @@\n"
+        "+from harness.config.loader import load_config\n"
+        "+def test_empty_yaml_returns_default():\n"
+        "+    assert load_config_from_str('', 'yaml') == HarnessConfig()\n"
+    )
+    merged = engine.adjudicate(aligned_issue, aligned_diff)
+    assert merged.verdict == Verdict.MERGE
+    assert all(b.passed for b in merged.blade_evaluations)
 
 
 def test_t1_f7_continuous_advance_state_tracking() -> None:
     """F7.5: ExecutionContext immutable state tracks pipeline progression across phases."""
     ctx = ExecutionContext(
         command="pytest tests/unit/test_config.py",
-        working_dir="/home/square",
+        working_dir=str(_REPO_ROOT),
         modified_files=("harness/config/loader.py",),
         history_commands=(
             "git status",
@@ -313,14 +385,91 @@ def test_t1_f9_detects_poison_test_protecting_fork(
     assert verify_blades[0].passed is False
 
 
-def test_t1_f9_independent_semantic_derivation() -> None:
-    """F9.2: Scaffolding codifies independent semantic derivation of test assertions."""
-    content = Path("/home/square/specs/cognitive_scaffolding.md").read_text(
-        encoding="utf-8"
+def test_t1_f9_independent_semantic_derivation(
+    sandbox_env: Any,
+    sample_spec_snippets: Dict[str, str],
+) -> None:
+    """F9.2: Enforces independent semantic test assertions via AdjudicationEngine and TestContractRule."""
+    sandbox_env.write_file("pyproject.toml", "[project]\nname = 'semantic-check'\n")
+    sandbox_env.write_file(
+        "tests/test_semantic_bad.py",
+        "from harness.adjudication.contract_parser import validate_pr_title\n\n"
+        "def test_tautology():\n"
+        "    assert True\n",
     )
-    assert "断言源于客观业务规律" in content
-    assert "生成端与校验端隔离" in content
-    assert "毒药测试" in content
+    sandbox_env.write_file(
+        "tests/test_semantic_good.py",
+        "from harness.adjudication.contract_parser import validate_pr_title\n\n"
+        "def test_valid_and_invalid_titles():\n"
+        "    assert validate_pr_title('fix(rules): 修复边界判定') is True\n"
+        "    assert validate_pr_title('invalid title') is False\n",
+    )
+    ctx = build_project_context(sandbox_env.root_dir, scan_dirs=("tests",))
+    violations = TestContractRule().check(ctx)
+    assert any(
+        v.rule_name == "test_vacuous_assertion"
+        and v.severity == Severity.ERROR
+        and "test_semantic_bad.py" in v.path
+        for v in violations
+    )
+    assert not any("test_semantic_good.py" in v.path for v in violations)
+
+    valid_pr = sample_spec_snippets["pr_contract_valid"]
+    engine = AdjudicationEngine()
+
+    tautology_diff = (
+        "diff --git a/tests/unit/test_calc.py b/tests/unit/test_calc.py\n"
+        "--- a/tests/unit/test_calc.py\n"
+        "+++ b/tests/unit/test_calc.py\n"
+        "@@ -1,2 +1,4 @@\n"
+        "+def test_tautology():\n"
+        "+    assert True\n"
+    )
+    tautology_report = engine.adjudicate(valid_pr, tautology_diff)
+    assert tautology_report.verdict == Verdict.REJECT_REFACTOR
+    assert any(
+        b.blade == BladeType.INDEPENDENT_VERIFICATION and not b.passed
+        for b in tautology_report.blade_evaluations
+    )
+
+    operator_tamper_diff = (
+        "diff --git a/tests/unit/test_calc.py b/tests/unit/test_calc.py\n"
+        "--- a/tests/unit/test_calc.py\n"
+        "+++ b/tests/unit/test_calc.py\n"
+        "@@ -1,3 +1,3 @@\n"
+        " def test_calc_contract():\n"
+        "-    assert calc(1) == 2\n"
+        "+    assert calc(1) != 2\n"
+    )
+    tamper_report = engine.adjudicate(valid_pr, operator_tamper_diff)
+    assert tamper_report.verdict in (Verdict.HOLD, Verdict.REJECT_REFACTOR)
+    assert any(
+        b.blade == BladeType.INDEPENDENT_VERIFICATION and not b.passed
+        for b in tamper_report.blade_evaluations
+    )
+
+    grounded_diff = (
+        "diff --git a/harness/config/loader.py b/harness/config/loader.py\n"
+        "--- a/harness/config/loader.py\n"
+        "+++ b/harness/config/loader.py\n"
+        "@@ -40,2 +40,4 @@\n"
+        "-    if raw == '': raise ValueError()\n"
+        "+    if not content or not content.strip():\n"
+        "+        return HarnessConfig()\n"
+        "diff --git a/tests/unit/test_config_empty.py b/tests/unit/test_config_empty.py\n"
+        "--- a/tests/unit/test_config_empty.py\n"
+        "+++ b/tests/unit/test_config_empty.py\n"
+        "@@ -1,2 +1,5 @@\n"
+        "+from harness.config.loader import load_config\n"
+        "+def test_empty_config_matches_default():\n"
+        "+    assert load_config_from_str('', 'yaml') == HarnessConfig()\n"
+    )
+    grounded_report = engine.adjudicate(valid_pr, grounded_diff)
+    assert grounded_report.verdict == Verdict.MERGE
+    assert any(
+        b.blade == BladeType.INDEPENDENT_VERIFICATION and b.passed
+        for b in grounded_report.blade_evaluations
+    )
 
 
 def test_t1_f9_sibling_scenarios_must_be_tested(
@@ -328,13 +477,13 @@ def test_t1_f9_sibling_scenarios_must_be_tested(
 ) -> None:
     """F9.3: PR verification requires both trigger scenario and sibling scenarios."""
     valid_pr = sample_spec_snippets["pr_contract_valid"]
-    assert "空 YAML" in valid_pr
-    assert "兄弟场景: 空 JSON" in valid_pr
+    assert "**触发场景**：空 YAML" in valid_pr
+    assert "**同级场景**：空 JSON" in valid_pr
 
     missing_sibling_pr = valid_pr.replace(
-        "| 兄弟场景: 空 JSON | 抛 JSONDecodeError | 返回默认 HarnessConfig |\n", ""
+        "| **同级场景**：空 JSON | 抛 JSONDecodeError | 返回默认 HarnessConfig |\n", ""
     )
-    assert "兄弟场景: 空 JSON" not in missing_sibling_pr
+    assert "**同级场景**：空 JSON" not in missing_sibling_pr
 
 
 def test_t1_f9_replaced_old_tests_disclosure(
@@ -342,16 +491,59 @@ def test_t1_f9_replaced_old_tests_disclosure(
 ) -> None:
     """F9.4: PR contract mandates disclosure of why modified or replaced old tests changed."""
     valid_pr = sample_spec_snippets["pr_contract_valid"]
-    assert "验证命令与测试变更说明" in valid_pr
+    rows = extract_comparison_rows(valid_pr)
+    assert len(rows) == 3
 
-    pr_spec = Path("/home/square/specs/pr_contract.md").read_text(encoding="utf-8")
-    assert "被替换旧测试说明" in pr_spec or "测试变更说明" in pr_spec
+    replaced_diff = (
+        "diff --git a/tests/test_hook.py b/tests/test_hook.py\n"
+        "--- a/tests/test_hook.py\n"
+        "+++ b/tests/test_hook.py\n"
+        "@@ -1,2 +1,2 @@\n"
+        "-def test_old_fake_protocol():\n"
+        "-    assert hook_out['action'] == 'intercept'\n"
+        "+def test_real_host_protocol():\n"
+        "+    assert hook_out['decision'] == 'block'\n"
+    )
+    engine = AdjudicationEngine()
+    assert engine.adjudicate(valid_pr, replaced_diff).verdict in (
+        Verdict.HOLD,
+        Verdict.REJECT_REFACTOR,
+    )
+
+    disclosed_pr = valid_pr.replace(
+        "- **变更测试断言说明**：无",
+        "- **变更测试断言说明**：原 test_old_fake_protocol -> 现 test_real_host_protocol："
+        "原断言为何不合理：原测试耦合了自造假协议；现新断言已对齐真实业务语义。",
+    )
+    assert BaselineModeler().model_baseline(disclosed_pr).contract_defects == ()
+    assert engine.adjudicate(disclosed_pr, replaced_diff).verdict == Verdict.MERGE
 
 
-def test_t1_f9_bans_metric_inflation_claims() -> None:
-    """F9.5: Contract and review explicitly prohibit metric inflation without evidence."""
-    pr_spec = Path("/home/square/specs/pr_contract.md").read_text(encoding="utf-8")
-    assert "严禁堆砌测试计数与免责套话" in pr_spec or "测试数字注水" in pr_spec
+def test_t1_f9_bans_metric_inflation_claims(
+    sample_spec_snippets: Dict[str, str],
+) -> None:
+    """F9.5: Contract and review enforce scenario comparisons over metric inflation claims."""
+    valid_pr = sample_spec_snippets["pr_contract_valid"]
+    baseline_ok = BaselineModeler().model_baseline(valid_pr)
+    assert baseline_ok.contract_defects == ()
+    assert len(extract_comparison_rows(valid_pr)) == 3
+
+    inflated_pr = valid_pr.replace(
+        "- **未覆盖项与保留分支**：远程 URL 配置拉取维持独立下载器职责，不在本地加载器覆盖",
+        "- **未覆盖项与保留分支**：已补跑 999 条全量测试，部分场景待后续补充",
+    )
+    baseline_bad = BaselineModeler().model_baseline(inflated_pr)
+    assert any("未覆盖项与保留分支" in d for d in baseline_bad.contract_defects)
+
+    core_only_diff = (
+        "diff --git a/harness/rules/engine.py b/harness/rules/engine.py\n"
+        "--- a/harness/rules/engine.py\n"
+        "+++ b/harness/rules/engine.py\n"
+        "@@ -10,2 +10,4 @@\n"
+        "+    # core logic updated\n"
+    )
+    report = AdjudicationEngine().adjudicate(inflated_pr, core_only_diff)
+    assert report.verdict in (Verdict.HOLD, Verdict.REJECT_REFACTOR)
 
 
 # ===========================================================================
@@ -362,40 +554,66 @@ def test_t1_f9_bans_metric_inflation_claims() -> None:
 def test_t1_f10_issue_contract_schema_validation(
     sample_spec_snippets: Dict[str, str],
 ) -> None:
-    """F10.1: Schema validation for issue_contract.md: requires 4 mandatory sections."""
+    """F10.1: Schema validation for issue_contract.md via parser and BaselineModeler."""
     text = sample_spec_snippets["issue_contract_valid"]
     mandatory_sections = [
-        "## 1. 现象与根因定位（为什么错）",
-        "## 2. 抽象层级与连带作用域",
-        "## 3. 核心复现对照",
-        "## 4. 交付与验收标准（Done Criteria）",
+        "## 摘要",
+        "## 1. 现象与根因分析",
+        "## 2. 架构归属与影响范围",
+        "## 3. 预期行为对照",
+        "## 4. 验收标准",
     ]
     for sec in mandatory_sections:
         assert sec in text, f"Missing section: {sec}"
-    assert "问题定性" in text
-    assert "一句话本质" in text
+    for key in (
+        "问题类别",
+        "归属模块",
+        "观测现象",
+        "根因定位",
+        "目标公共层",
+        "同级影响范围",
+        "待移除旧路径",
+    ):
+        found, val = extract_contract_field(text, key)
+        assert found is True and val.strip(), f"Missing field: {key}"
+
+    rows = extract_comparison_rows(text)
+    assert len(rows) == 2
+    baseline = BaselineModeler().model_baseline(text)
+    assert baseline.problem_type == "公共逻辑缺陷"
+    assert baseline.allowed_scopes == ("harness/config/loader.py",)
+    assert baseline.contract_defects == ()
 
 
 def test_t1_f10_pr_contract_schema_validation(
     sample_spec_snippets: Dict[str, str],
 ) -> None:
-    """F10.2: Schema validation for pr_contract.md: requires 3 sections and 4 table rows."""
+    """F10.2: Schema validation for pr_contract.md via parser and BaselineModeler."""
     text = sample_spec_snippets["pr_contract_valid"]
     mandatory_sections = [
-        "## 1. 架构破立交底表",
-        "## 2. 核心业务结果前后对比",
-        "## 3. 验证命令与测试变更说明",
+        "## 摘要",
+        "## 1. 架构变更与清理",
+        "## 2. 变更前后行为对照",
+        "## 3. 测试与验证说明",
     ]
     for sec in mandatory_sections:
         assert sec in text, f"Missing section: {sec}"
-    mandatory_rows = [
-        "源头根治位置",
-        "已接通的同级场景",
-        "已删除的旧路径",
-        "保留差异 / 未覆盖项",
+    mandatory_keys = [
+        "根因修改位置",
+        "同级场景覆盖",
+        "已移除旧路径",
+        "未覆盖项与保留分支",
+        "变更测试断言说明",
     ]
-    for row in mandatory_rows:
-        assert row in text, f"Missing table row: {row}"
+    for key in mandatory_keys:
+        found, val = extract_contract_field(text, key)
+        assert found is True and val.strip(), f"Missing disclosure key: {key}"
+
+    rows = extract_comparison_rows(text)
+    assert len(rows) == 3
+    baseline = BaselineModeler().model_baseline(text)
+    assert len(baseline.sibling_scenarios) == 3
+    assert baseline.contract_defects == ()
 
 
 def test_t1_f10_review_contract_schema_validation(
@@ -407,51 +625,47 @@ def test_t1_f10_review_contract_schema_validation(
 
 
 def test_t1_f10_issue_title_regex_enforcement() -> None:
-    """F10.4: Issue title enforces type, module prefix, and length <= 35 chars."""
-    pattern = r"^\[(Bug|Refactor|Feat|Perf)\]\[[a-zA-Z0-9_\-/]+\]\s+.+$"
+    """F10.4: Issue title enforces type, scope prefix, and length <= 35 chars."""
     valid_titles = [
-        "[Bug][config] 修复YAML空值降级问题",
-        "[Refactor][rules] 统一直拳规则标准并移除旧路径",
-        "[Feat][perception] 支持快速通道时延SLA压测",
-        "[Perf][ast] 优化TreeSitter语法解析缓存",
+        "bug(config): 修复YAML空值降级问题",
+        "refactor(rules): 统一直拳规则并移除旧路径",
+        "feat(perception): 支持快速通道时延SLA压测",
+        "perf(ast): 优化TreeSitter语法解析缓存",
     ]
     invalid_titles = [
-        "fix a bug in config",
-        "[Issue][config] 缺少前缀类型",
-        "[Bug] 缺少所属模块",
-        "[Bug][config] " + "超长" * 20,
-        "[Bug][rules]缺少空格紧贴着",
-        "[Bug][config]",
+        "fix(config): 不在允许枚举内的类型",
+        "[Bug][config] 旧方括号格式标题",
+        "bug: 缺少所属模块",
+        "bug(config): " + "超长" * 20,
+        "bug(rules):缺少空格紧贴着",
+        "bug(config):",
+        "bug(ast): English summary without zh",
     ]
     for title in valid_titles:
-        assert re.match(pattern, title) and len(title) <= 35, (
-            f"Valid title failed: {title}"
-        )
+        assert validate_issue_title(title) is True, f"Valid title failed: {title}"
     for title in invalid_titles:
-        assert not (re.match(pattern, title) and len(title) <= 35), (
-            f"Invalid title passed: {title}"
-        )
+        assert validate_issue_title(title) is False, f"Invalid title passed: {title}"
 
 
 def test_t1_f10_pr_title_chinese_verb_object_enforcement() -> None:
     """F10.5: PR title enforces Conventional prefix, scope, Chinese verb-object <= 35 chars."""
-    pattern = r"^(feat|fix|refactor|docs|test|chore)\([a-zA-Z0-9_\-/]+\):\s+[\u4e00-\u9fa5].+$"
     valid_titles = [
         "fix(config): 支持空配置文件优雅降级",
         "refactor(rules): 切除legacy双轨分叉",
         "feat(perception): 拦截表演性哈希检查",
+        "perf(ast): 优化语法解析缓存",
+        "docs(specs): 完善契约规范说明",
+        "test(adjudication): 补充边界单测用例",
+        "chore(ci): 更新静态门禁配置",
     ]
     invalid_titles = [
         "fix: update config without scope",
         "fix(config): update loader to handle null",
         "fix(config): " + "超长" * 20,
         "fix(config):缺少空格紧贴着",
+        "bug(config): 非法PR类型枚举",
     ]
     for title in valid_titles:
-        assert re.match(pattern, title) and len(title) <= 35, (
-            f"Valid PR title failed: {title}"
-        )
+        assert validate_pr_title(title) is True, f"Valid PR title failed: {title}"
     for title in invalid_titles:
-        assert not (re.match(pattern, title) and len(title) <= 35), (
-            f"Invalid PR title passed: {title}"
-        )
+        assert validate_pr_title(title) is False, f"Invalid PR title passed: {title}"

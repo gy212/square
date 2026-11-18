@@ -14,7 +14,12 @@ from harness.foundation.types import Severity
 from harness.rules.anti_cheat_rule import AntiCheatRule
 from harness.rules.budget_rule import FunctionBudgetRule, ModuleBudgetRule
 from harness.rules.cleanliness_rule import CleanlinessRule, DocstringRule, PureInitRule
-from harness.rules.engine import ModuleContext, ProjectContext, RuleEngine
+from harness.rules.engine import (
+    ModuleContext,
+    ProjectContext,
+    RuleEngine,
+    build_project_context,
+)
 from harness.rules.fail_fast_rule import FailFastRule
 from harness.rules.layering_rule import (
     CycleDetectionRule,
@@ -23,6 +28,7 @@ from harness.rules.layering_rule import (
     PrivateSymbolRule,
 )
 from harness.rules.ratchet import RatchetEngine, ratchet
+from harness.rules.test_contract_rule import TestContractRule
 
 
 def _create_module_context(
@@ -51,7 +57,9 @@ def _create_module_context(
 def _create_project_context(modules: dict[str, ModuleContext]) -> ProjectContext:
     """Helper to build a ProjectContext from a dict of modules."""
     return ProjectContext(
-        root_path=Path("/home/square"), modules=modules, config=RuleConfig()
+        root_path=Path(__file__).resolve().parents[2],
+        modules=modules,
+        config=RuleConfig(),
     )
 
 
@@ -613,42 +621,40 @@ class TestRatchetAndEngine:
         with pytest.raises(ArchitectureViolationError):
             engine.check_and_raise(ctx)
 
-    def test_extract_limit_edge_cases(self) -> None:
-        """_extract_limit handles valid numbers and converts invalid types to ConfigurationError."""
-        from harness.rules.ratchet import _extract_limit
-
+    def test_ratchet_limit_edge_cases(self) -> None:
+        """ratchet() handles valid limit formats and converts invalid types to ConfigurationError."""
         # Standard int and string numeric
-        assert _extract_limit(5) == 5
-        assert _extract_limit(0) == 0
-        assert _extract_limit("7") == 7
+        assert ratchet("rule", {"k": 5}, {"k": 5}) == []
+        assert ratchet("rule", {"k": 0}, {"k": 0}) == []
+        assert ratchet("rule", {"k": 7}, {"k": "7"}) == []
 
         # Tuples of varying lengths
-        assert _extract_limit((3,)) == 3
-        assert _extract_limit((4, "phase1")) == 4
-        assert _extract_limit((10, "phase2", "extra_annotation")) == 10
+        assert ratchet("rule", {"k": 3}, {"k": (3,)}) == []
+        assert ratchet("rule", {"k": 4}, {"k": (4, "phase1")}) == []
+        assert ratchet("rule", {"k": 10}, {"k": (10, "phase2", "extra_annotation")}) == []
 
         # Empty tuple and empty list must raise ConfigurationError
         with pytest.raises(ConfigurationError) as exc_empty_tup:
-            _extract_limit(())
+            ratchet("rule", {"k": 1}, {"k": ()})
         assert "sequence cannot be empty" in str(exc_empty_tup.value)
 
         with pytest.raises(ConfigurationError) as exc_empty_lst:
-            _extract_limit([])
+            ratchet("rule", {"k": 1}, {"k": []})
         assert "sequence cannot be empty" in str(exc_empty_lst.value)
 
         # Booleans must raise ConfigurationError (not treated as 0 or 1)
         with pytest.raises(ConfigurationError) as exc_bool:
-            _extract_limit(True)
+            ratchet("rule", {"k": 1}, {"k": True})
         assert "expected integer, got boolean" in str(exc_bool.value)
 
         # Negative limits must raise ConfigurationError
         with pytest.raises(ConfigurationError) as exc_neg:
-            _extract_limit(-1)
+            ratchet("rule", {"k": 1}, {"k": -1})
         assert "cannot be negative" in str(exc_neg.value)
 
         # Non-numeric string must raise ConfigurationError
         with pytest.raises(ConfigurationError) as exc_str:
-            _extract_limit("not_a_number")
+            ratchet("rule", {"k": 1}, {"k": "not_a_number"})
         assert "expected integer" in str(exc_str.value)
 
     def test_ratchet_empty_tuple_raises_configuration_error(self) -> None:
@@ -669,3 +675,64 @@ class TestRatchetAndEngine:
         )
         assert state.current_violations == 0
         assert len(state.entries) == 0
+
+
+class TestScanBudgetAndNestedClosure:
+    """Verify incomplete directory traversal fails fast and nested helpers retain local receiver bindings."""
+
+    def test_scan_budget_exhaustion_raises_blocking_error_while_exact_fit_succeeds(
+        self, tmp_path: Path
+    ) -> None:
+        """Exhausting max_scan_dirs with directories still queued raises ArchitectureViolationError."""
+        (tmp_path / "pyproject.toml").write_text("[project]\nname='demo'\n", encoding="utf-8")
+        pkg_a = tmp_path / "pkg_a"
+        pkg_b = tmp_path / "pkg_b"
+        pkg_a.mkdir()
+        pkg_b.mkdir()
+        (pkg_a / "mod_a.py").write_text('"""Module A."""\nx = 1\n', encoding="utf-8")
+        (pkg_b / "mod_b.py").write_text('"""Module B."""\ny = 2\n', encoding="utf-8")
+
+        with pytest.raises(ArchitectureViolationError) as exc_info:
+            build_project_context(tmp_path, scan_dirs=(".",), max_scan_dirs=2)
+        assert exc_info.value.rule_name == "scan_budget"
+        assert exc_info.value.violations[0].severity == Severity.FATAL
+
+        complete_ctx = build_project_context(tmp_path, scan_dirs=(".",), max_scan_dirs=3)
+        assert set(complete_ctx.modules) == {"pkg_a.mod_a", "pkg_b.mod_b"}
+
+    def test_nested_helper_closing_over_local_instance_retains_verified_receiver(self) -> None:
+        """Called nested helper invoking checker.verify() passes while uncalled nested helper fails."""
+        code_called = (
+            '"""Nested closure check."""\n'
+            "from app import run\n\n"
+            "class Checker:\n"
+            "    def verify(self, val):\n"
+            "        assert val == 1\n\n"
+            "def test_called_nested_closure():\n"
+            "    checker = Checker()\n"
+            "    def _check():\n"
+            "        checker.verify(run())\n"
+            "    _check()\n"
+        )
+        code_uncalled = (
+            '"""Uncalled nested closure check."""\n'
+            "from app import run\n\n"
+            "class Checker:\n"
+            "    def verify(self, val):\n"
+            "        assert val == 1\n\n"
+            "def test_uncalled_nested_closure():\n"
+            "    checker = Checker()\n"
+            "    run()\n"
+            "    def _check():\n"
+            "        checker.verify(1)\n"
+        )
+        rule = TestContractRule()
+        m_ok = _create_module_context("tests/test_ok.py", "tests.test_ok", code_called)
+        ctx_ok = ProjectContext(root_path=Path("."), modules={}, test_modules={"tests/test_ok.py": m_ok})
+        assert [v for v in rule.check(ctx_ok) if v.rule_name == "test_vacuous_assertion"] == []
+
+        m_bad = _create_module_context("tests/test_bad.py", "tests.test_bad", code_uncalled)
+        ctx_bad = ProjectContext(root_path=Path("."), modules={}, test_modules={"tests/test_bad.py": m_bad})
+        vacuous = [v for v in rule.check(ctx_bad) if v.rule_name == "test_vacuous_assertion"]
+        assert len(vacuous) == 1
+        assert "test_uncalled_nested_closure" in vacuous[0].message

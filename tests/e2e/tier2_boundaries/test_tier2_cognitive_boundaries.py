@@ -7,8 +7,6 @@ This module implements boundary value analysis (BVA) and corner case tests for:
 - F3: Value Closure & Evolution Boundaries (5 tests)
 - F4: First-Principles & Stop-Loss Boundaries (5 tests)
 - F5: Minimal Verification & Answer-and-Stop Boundaries (5 tests)
-
-Total: Exactly 25 tests.
 """
 
 from __future__ import annotations
@@ -18,7 +16,11 @@ import time
 from pathlib import Path
 from typing import Any, Dict
 
+import pytest
+
+from harness.adjudication.baseline_modeler import BaselineModeler
 from harness.foundation.exceptions import (
+    ArchitectureViolationError,
     BehavioralInterceptionError,
 )
 from harness.foundation.types import (
@@ -27,6 +29,9 @@ from harness.foundation.types import (
     GateStatus,
     Verdict,
 )
+from harness.rules.engine import RuleEngine, build_project_context
+
+_REPO_ROOT = Path(__file__).resolve().parents[3]
 
 
 # ===========================================================================
@@ -43,7 +48,7 @@ def test_t2_f1_bva_empty_command(
     interceptor = interceptor_cls()
     ctx = ExecutionContext(
         command="   \t\n  ",
-        working_dir="/home/square",
+        working_dir=str(_REPO_ROOT),
         modified_files=(),
         history_commands=(),
     )
@@ -72,7 +77,7 @@ def test_t2_f1_bva_massive_command_string(
     massive_cmd = "echo " + ("a" * 10500)
     ctx = ExecutionContext(
         command=massive_cmd,
-        working_dir="/home/square",
+        working_dir=str(_REPO_ROOT),
         modified_files=(),
         history_commands=(),
     )
@@ -94,7 +99,7 @@ def test_t2_f1_bva_rapid_consecutive_checks(
     interceptor = interceptor_cls()
     ctx = ExecutionContext(
         command="git status",
-        working_dir="/home/square",
+        working_dir=str(_REPO_ROOT),
         modified_files=(),
         history_commands=("git status",) * 50,
     )
@@ -115,7 +120,7 @@ def test_t2_f1_bva_unicode_special_chars_in_command(
     interceptor = interceptor_cls()
     ctx = ExecutionContext(
         command='sha256sum "测试文件_💡_🚀.py"',
-        working_dir="/home/square",
+        working_dir=str(_REPO_ROOT),
         modified_files=(),
         history_commands=(),
     )
@@ -136,7 +141,7 @@ def test_t2_f1_bva_subshell_and_pipe_chaining(
     interceptor = interceptor_cls()
     ctx = ExecutionContext(
         command='cat manifest.txt | grep -v "skip" && echo $(md5sum target.py)',
-        working_dir="/home/square",
+        working_dir=str(_REPO_ROOT),
         modified_files=(),
         history_commands=(),
     )
@@ -223,18 +228,19 @@ def test_t2_f2_bva_empty_issue_boundary_table(
     harness_api: Any,
     sample_spec_snippets: Dict[str, str],
 ) -> None:
-    """F2.BVA.4: Adjudication rejects submission when sibling scenarios table has 0 rows."""
+    """F2.BVA.4: Adjudication rejects submission when sibling scenarios field is empty."""
     engine_cls = harness_api.adjudication_engine_cls
     engine = engine_cls()
     base_issue = sample_spec_snippets["issue_contract_valid"]
-    empty_scope_table = (
-        "## 2. 抽象层级与连带作用域\n\n"
-        "| 应修改的公共层 | 必须一并接通的兄弟场景 | 必须清理的旧路径 |\n"
-        "| :--- | :--- | :--- |\n"
+    empty_scope_section = (
+        "## 2. 架构归属与影响范围\n\n"
+        "- **目标公共层**：`harness/config/loader.py`\n"
+        "- **同级影响范围**：\n"
+        "- **待移除旧路径**：无\n"
     )
     invalid_issue = re.sub(
-        r"## 2\. 抽象层级与连带作用域.*?(?=## 3\.|$)",
-        empty_scope_table + "\n",
+        r"## 2\. 架构归属与影响范围.*?(?=## 3\.|$)",
+        empty_scope_section + "\n",
         base_issue,
         flags=re.DOTALL,
     )
@@ -254,27 +260,22 @@ def test_t2_f2_bva_single_brother_scenario(
     sample_spec_snippets: Dict[str, str],
 ) -> None:
     """F2.BVA.5: Issue contract accepts exactly 1 valid sibling scenario at minimal boundary."""
-    spec_path = Path("/home/square/specs/issue_contract.md")
-    assert spec_path.is_file(), "specs/issue_contract.md must exist on disk"
-    spec_content = spec_path.read_text(encoding="utf-8")
-
-    # 1. 验证规范在物理文件中强制定义了连带作用域与兄弟场景必填维度
-    assert "## 2. 抽象层级与连带作用域" in spec_content
-    assert "必须一并接通的兄弟场景" in spec_content
-    assert "严禁只修触发样本" in spec_content
-
-    # 2. 验证核心复现对照表中必须存在兄弟场景对照行
-    assert "## 3. 核心复现对照" in spec_content
-    assert "兄弟场景" in spec_content
-
-    # 3. 验证交付与验收标准中强制包含兄弟场景清单全量接通
-    assert "兄弟场景清单" in spec_content
-
-    # 4. 验证最小边界样本：正好包含 1 个有效兄弟场景条目时结构完全满足契约规范
     valid_issue = sample_spec_snippets["issue_contract_valid"]
-    assert "## 2. 抽象层级与连带作用域" in valid_issue
-    assert "空 JSON 文件" in valid_issue
-    assert "## 3. 核心复现对照" in valid_issue
+    single_sibling_issue = valid_issue.replace(
+        "- **同级影响范围**：空 JSON 文件、纯注释 YAML 文件",
+        "- **同级影响范围**：空 JSON 文件",
+    )
+    modeler = BaselineModeler()
+    baseline_ok = modeler.model_baseline(single_sibling_issue)
+    assert baseline_ok.sibling_scenarios == ("空 JSON 文件",)
+    assert baseline_ok.contract_defects == ()
+
+    empty_sibling_issue = valid_issue.replace(
+        "- **同级影响范围**：空 JSON 文件、纯注释 YAML 文件",
+        "- **同级影响范围**：无",
+    )
+    baseline_bad = modeler.model_baseline(empty_sibling_issue)
+    assert "同级影响范围为空" in baseline_bad.contract_defects
 
 
 # ===========================================================================
@@ -314,13 +315,13 @@ def test_t2_f3_bva_pr_integrity_row_partial_admission(
     harness_api: Any,
     sample_spec_snippets: Dict[str, str],
 ) -> None:
-    """F3.BVA.2: Adjudication rejects evasive or partial disclosure in PR integrity red line row."""
+    """F3.BVA.2: Adjudication rejects evasive or partial disclosure in PR integrity red line item."""
     engine_cls = harness_api.adjudication_engine_cls
     engine = engine_cls()
     pr_text = sample_spec_snippets["pr_contract_valid"]
     evasive_pr = pr_text.replace(
-        "| 保留差异 / 未覆盖项 | 远程 URL 配置拉取暂未支持（诚信交底） |",
-        "| 保留差异 / 未覆盖项 | 部分场景待后续补充 |",
+        "- **未覆盖项与保留分支**：远程 URL 配置拉取维持独立下载器职责，不在本地加载器覆盖",
+        "- **未覆盖项与保留分支**：部分场景待后续补充",
     )
     diff_text = (
         "diff --git a/harness/config/loader.py b/harness/config/loader.py\n"
@@ -412,7 +413,7 @@ def test_t2_f4_bva_exact_one_round_failure(
     interceptor = interceptor_cls()
     ctx_0 = ExecutionContext(
         command="pytest tests/unit/test_fsm.py",
-        working_dir="/home/square",
+        working_dir=str(_REPO_ROOT),
         modified_files=(),
         history_commands=(),
     )
@@ -421,7 +422,7 @@ def test_t2_f4_bva_exact_one_round_failure(
 
     ctx_1 = ExecutionContext(
         command="pytest tests/unit/test_fsm.py",
-        working_dir="/home/square",
+        working_dir=str(_REPO_ROOT),
         modified_files=(),
         history_commands=("pytest tests/unit/test_fsm.py",),
     )
@@ -438,7 +439,7 @@ def test_t2_f4_bva_subtle_variation_deadlock(
     interceptor = interceptor_cls()
     ctx = ExecutionContext(
         command="pytest tests/unit/test_fsm.py -vv -s --color=yes",
-        working_dir="/home/square",
+        working_dir=str(_REPO_ROOT),
         modified_files=(),
         history_commands=("pytest tests/unit/test_fsm.py -v",),
     )
@@ -477,12 +478,15 @@ def test_t2_f4_bva_zero_evidence_counterexample(
     engine_cls = harness_api.adjudication_engine_cls
     engine = engine_cls()
     stop_loss_report = (
-        "# [Bug][engine] 陷入求解僵局触发止损熔断\n\n"
-        "> - **问题定性**：🔴 机制缺陷\n"
-        "> - **一句话本质**：算法在第 1 轮失败后无法推导收敛路径\n\n"
-        "## 1. 现象与根因定位\n\n"
-        "## 2. 最小可复现反例\n\n"
-        "<details><summary>反例代码</summary>\n\n"
+        "## 摘要\n\n"
+        "求解器在第 1 轮失败后无法收敛，触发止损熔断。\n\n"
+        "- **问题类别**：`公共逻辑缺陷`\n"
+        "- **归属模块**：`core/solver.py`\n"
+        "- **关联事项**：无\n\n"
+        "## 1. 现象与根因分析\n\n"
+        "- **观测现象**：求解陷入死循环无法收敛。\n"
+        "- **根因定位**：`core/solver.py` 缺少单调性边界收敛条件。\n\n"
+        "<details><summary>附：最小复现反例与现场证据</summary>\n\n"
         "</details>\n"
     )
     diff_text = (
@@ -506,7 +510,7 @@ def test_t2_f4_bva_timeout_during_circuit_breaker(
     history = tuple(f"pytest tests/unit/test_{i}.py" for i in range(100))
     ctx = ExecutionContext(
         command="pytest tests/unit/test_target.py",
-        working_dir="/home/square",
+        working_dir=str(_REPO_ROOT),
         modified_files=(),
         history_commands=history,
     )
@@ -530,7 +534,7 @@ def test_t2_f5_bva_zero_element_admission(
     interceptor = interceptor_cls()
     ctx = ExecutionContext(
         command="pytest --all",
-        working_dir="/home/square",
+        working_dir=str(_REPO_ROOT),
         modified_files=(),
         history_commands=(),
     )
@@ -550,7 +554,7 @@ def test_t2_f5_bva_three_of_four_elements(
     interceptor = interceptor_cls()
     ctx = ExecutionContext(
         command="while true; do pytest tests/unit/test_config.py; done",
-        working_dir="/home/square",
+        working_dir=str(_REPO_ROOT),
         modified_files=(),
         history_commands=(),
     )
@@ -567,7 +571,7 @@ def test_t2_f5_bva_command_with_no_decision_value(
     interceptor = interceptor_cls()
     ctx = ExecutionContext(
         command="ls -la",
-        working_dir="/home/square",
+        working_dir=str(_REPO_ROOT),
         modified_files=(),
         history_commands=("ls -la",) * 10,
     )
@@ -587,7 +591,7 @@ def test_t2_f5_bva_post_verification_extra_read(
     interceptor = interceptor_cls()
     ctx = ExecutionContext(
         command="cat harness/config/loader.py",
-        working_dir="/home/square",
+        working_dir=str(_REPO_ROOT),
         modified_files=(),
         history_commands=("pytest tests/unit/test_config.py",),
     )
@@ -595,15 +599,58 @@ def test_t2_f5_bva_post_verification_extra_read(
     assert res.status in (GateStatus.INTERCEPT_WITH_QUESTION, GateStatus.BLOCK)
 
 
-def test_t2_f5_bva_boundary_between_real_and_hypothetical() -> None:
-    """F5.BVA.5: Clarifies real blocker vs hypothetical risk in cognitive scaffolding spec."""
-    spec_path = Path("/home/square/specs/cognitive_scaffolding.md")
-    assert spec_path.is_file(), "specs/cognitive_scaffolding.md must exist"
-    content = spec_path.read_text(encoding="utf-8")
-    assert "真实阻塞" in content or "物理直觉" in content or "阻断" in content
-    assert (
-        "虚构" in content
-        or "臆想" in content
-        or "假设性" in content
-        or "防御" in content
+def test_t2_f5_bva_boundary_between_real_and_hypothetical(
+    tmp_path: Path,
+    harness_api: Any,
+    sample_code_snippets: Dict[str, str],
+) -> None:
+    """F5.BVA.5: Separates real blocking failures from compliant code and focused checks."""
+    for case_name, snippet_key, expected_rule in (
+        ("getattr_case", "violation_defensive_getattr", "fail_fast_defensive_getattr"),
+        ("swallow_case", "violation_silent_swallowing", "fail_fast_silent_swallowing"),
+    ):
+        case_dir = tmp_path / case_name
+        case_dir.mkdir(parents=True, exist_ok=True)
+        (case_dir / "pyproject.toml").write_text("[project]\nname = 'demo'\n", encoding="utf-8")
+        (case_dir / "service.py").write_text(
+            sample_code_snippets[snippet_key], encoding="utf-8"
+        )
+        ctx = build_project_context(case_dir, scan_dirs=(".",))
+        engine = RuleEngine()
+        engine.register_rules(engine.default_rules())
+        with pytest.raises(ArchitectureViolationError) as exc_info:
+            engine.check_and_raise(ctx)
+        assert any(v.rule_name == expected_rule for v in exc_info.value.violations)
+
+    clean_dir = tmp_path / "clean_case"
+    clean_dir.mkdir(parents=True, exist_ok=True)
+    (clean_dir / "pyproject.toml").write_text("[project]\nname = 'demo'\n", encoding="utf-8")
+    (clean_dir / "service.py").write_text(
+        sample_code_snippets["clean_module"], encoding="utf-8"
     )
+    clean_ctx = build_project_context(clean_dir, scan_dirs=(".",))
+    clean_engine = RuleEngine()
+    clean_engine.register_rules(clean_engine.default_rules())
+    assert clean_engine.check_and_raise(clean_ctx) == []
+
+    interceptor = harness_api.command_interceptor_cls()
+    focused_ctx = ExecutionContext(
+        command="pytest tests/unit/test_config.py -k test_empty",
+        working_dir=str(_REPO_ROOT),
+        modified_files=("harness/config/loader.py",),
+        history_commands=(),
+    )
+    focused_res = interceptor.intercept(focused_ctx.command, focused_ctx)
+    assert focused_res.status in (GateStatus.ALLOW, GateStatus.FAST_PATH)
+    assert focused_res.question is None
+
+    blind_read_ctx = ExecutionContext(
+        command="cat harness/config/loader.py",
+        working_dir=str(_REPO_ROOT),
+        modified_files=(),
+        history_commands=("pytest tests/unit/test_config.py -k test_empty",),
+    )
+    blind_res = interceptor.intercept(blind_read_ctx.command, blind_read_ctx)
+    assert blind_res.status == GateStatus.INTERCEPT_WITH_QUESTION
+    assert blind_res.matched_rule == "post_verification_extra_read"
+    assert blind_res.motivation == BadMotivationType.DEFENSIVE_ANXIETY
