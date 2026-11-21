@@ -1,50 +1,38 @@
 # Square 仓库开发与审查强制准则（AGENTS.md）
 
-本文件是 AI Coding Agent 在本仓库开展需求分析、编码修改、测试验证、提交 PR 与独立审查时的**强制行为准绳**。任何修改必须自持（Dogfooding）遵守本框架的全部架构与认知规范。
+本文件是 Square 仓库的单一事实来源（SSOT），所有变更须自持（Dogfooding）遵守以下规范索引、本仓专属架构约束与下方托管门禁准则。
 
-## 一、强制规范文档索引
+## 一、规范文档索引
 
-本仓库六份源头契约按任务环节分为**常驻遵循**与**按需读取**两档：
+- **常驻遵循契约**（需求分析、沟通、编码与写测时遵循）：
+  - 工程与测试核心契约：[specs/engineering_contract.md](specs/engineering_contract.md)
+  - 人机协作与沟通契约：[specs/communication_contract.md](specs/communication_contract.md)
+- **可插拔技术栈样例包**（排查 Python / CLI / AST 静态分析边界时查阅）：
+  - Python / CLI / 静态分析边界样例包：[specs/packs/python_cli.md](specs/packs/python_cli.md)
+- **按需读取契约**（仅进入对应环节时按需读取，日常编码与问答严禁预读）：
+  - Issue 编写与分诊：[specs/issue_contract.md](specs/issue_contract.md)
+  - PR 描述与变更验证：[specs/pr_contract.md](specs/pr_contract.md)
+  - 独立代码审查与五维手术刀：[specs/review_contract.md](specs/review_contract.md)
 
-- **常驻遵循契约**（需求分析、日常沟通、编码修改与测试验证时遵循）：
-  - 认知脚手架与九大不良动机防范：[specs/cognitive_scaffolding.md](specs/cognitive_scaffolding.md)
-  - 软件测试与等价类饱和度契约：[specs/test_contract.md](specs/test_contract.md)
-  - 人机协作与日常沟通契约：[specs/communication_contract.md](specs/communication_contract.md)
-- **按需读取契约**（**仅在进入对应环节时按需读取，日常编码与问答严禁预读**）：
-  - Issue 编写与根因锁定契约：[specs/issue_contract.md](specs/issue_contract.md)（仅在编写或分析 Issue 时读取）
-  - PR 描述与架构变更验证契约：[specs/pr_contract.md](specs/pr_contract.md)（仅在编写或更新 PR 描述时读取）
-  - 独立代码审查与五把手术刀契约：[specs/review_contract.md](specs/review_contract.md)（仅在执行独立代码审查时读取）
+## 二、本仓专属架构约束
 
-## 二、十大核心工程铁律
-
-1. **本体归属与禁止样本特判（§1）**：动手前先问“本质属于哪一层、同级场景有哪些、换新输入能否无需改代码自动生效”。严禁按触发样本写 `if` 硬编码或把个体写成类。
-2. **建用一体与破旧立新（§2 / §7）**：新公共抽象必须当场接通所有同级调用方并彻底删除旧路径；严禁保留 `legacy` 双轨妥协，坚持单一事实来源（SSOT）。
-3. **第一性原理与一轮熔断（§3）**：优先极简直观的因果方案；第 1 轮受阻或复杂度失控时立即停手止损，交出最小反例探讨替代解。
-4. **最小验证与回答即停（§4）**：每次检查前明确“待回答问题 / 最小对象 / 最小检查 / 停止条件”；单点验证得到确定结论即停，严禁无范围全量扫跑、重复自检或无意义文件哈希校验。
-5. **高内聚与架构硬预算（§5 / §9）**：
-   - `harness/` 遵循 L0–L6 严格单向分层（`foundation -> config/ast -> rules -> perception -> adjudication -> cases -> cli`），且 L1 `ast` 与 `config` 互不依赖，严禁循环导入。
-   - 非测试模块 `<= 800` 行（`600` 行预警）、函数 `<= 100` 行；模块顶部第一句话声明唯一职责；严禁 `utils`/`helpers`/`common`/`misc` 杂物箱；`__init__.py` 仅做纯导出。
-   - 严禁分号拼接单行多语句、嵌套三元表达式或无语义机械切片。
-6. **显式对齐、清晰沟通与反对盲从（§6）**：任务含糊先对齐抽象层级与影响范围，对齐与排障阶段首屏给结论、每次聚焦最核心一件事，受阻时先用人话讲清卡点（存在分叉时给出备选方案与推荐，纯缺权限或配置时直说缺项与卡点）；获得明确任务授权后一气呵成推进至落地，不碎步索权；表达保留因果连接词、禁生造复合黑话与空泛免责套话，全文禁贴价值高帽与元谄媚，发现方案导致架构倒退时直指后果与替代做法。
-7. **外部校验与内部快速失败（§8）**：仅在外部物理边界（用户输入、文件、CLI/Hook stdin）做防御校验；内部模块间信任类型契约，严禁 `getattr(self, "_...")` 糊墙与空 `except: pass` 静默吞异常。原子文件读写统一经由 `harness.foundation.atomic_io`。
-8. **真实闭环与防同谋测试（§10）**：测试预期由业务语义独立推导，严禁编写保护错误特判的毒药测试；触发场景与同级场景必须同时验证。
-9. **核心严谨性唯一标准（§35–§36）**：严谨性只看“是否切中本质、是否真实跑通、证据是否对位”，不以检查次数、无关全量测试数量或免责话术衡量；存在未知边界时写明“已确认事实 + 具体缺失输入或失效条件”。
-10. **Commit / PR / Review 契约**：Issue、Commit 与 PR 标题统一用 `<type>(<scope>): <35字以内简体中文简明表述>`；PR 正文必须完整包含 `specs/pr_contract.md` 的四大强制章节，严禁全英文撰写 PR、测试数字注水与防御性免责套话。
+- **L0–L6 单向分层**：`harness/` 严格遵循 `L0 foundation -> L1 config/ast -> L2 rules -> L3 perception -> L4 adjudication -> L5 cases -> L6 cli`，严禁逆向依赖与循环导入；且 L1 中 `harness.config` 与 `harness.ast` 须保持双向隔离，互不依赖。
+- **底层原语单入口**：原子文件读写统一经由 `harness/foundation/atomic_io.py`（`atomic_io_allowed_paths` 唯一白名单）；`subprocess` 调用仅允许出现在 `harness/cli/` 与 `tests/`（对应 `.harness.json` 的 `subprocess_allowed_paths`）。
 
 <!-- square:start -->
-## Square 约束工程准则（Square Constraint Engineering Rules）
+## Square 约束工程准则
 
-Square is active in this repository. Follow these mandatory rules for all changes:
+本仓库已启用 Square 约束工程门禁，所有代码与文档变更须遵守以下核心准则：
 
-- **Static Architecture Gate（静态架构门禁）**: Run `square check .` (or `python3 -m harness.cli.entrypoint check .`) to verify unidirectional layering, no circular imports, module `<= 800` lines, function `<= 100` lines, module docstrings, and pure `__init__.py` exports.
-- **Root-Cause Fixes（源头根治与破旧立新）**: Fix issues at the root cause; never add symptom-masking fallbacks, sample-specific hardcoded branches, or legacy dual-track compatibility shims.
-- **No Junk Drawers（禁止杂物箱）**: Do not create `utils`, `helpers`, `common`, or `misc` modules; keep logic inside domain-specific modules.
-- **Fail-Fast Contracts（内部快速失败）**: Never use defensive `getattr(self, "_...")` walling or silent exception swallowing (`except: pass`).
-- **Targeted Tests（最小单点验证）**: Run targeted tests on minimal affected files (e.g. `pytest tests/unit/test_target.py -q`) instead of blind full-repo `pytest` sweeps or purposeless hash checks (`md5sum`/`sha256sum`).
-- **Test Contract（软件测试与等价类契约）**: 编写测试须覆盖触发/同级/负向等价类、真实边界与创建→更新→删除→重入四态闭环；严禁条数配额凑数、永真/空壳断言、跨模块导入生产 `_` 私有符号、直读文档做字面断言或按轮次乱建测试脚本；终端仅定向跑最小受影响测试文件。
-- **PR / Issue / Review 契约（强制简体中文与规范结构）**:
-  - Commit/PR 标题必须使用 `<type>(<scope>): <简体中文简明动宾短语>`（35 字以内），严禁全英文撰写 PR。
-  - PR 正文必须完整包含四大强制章节：`## 摘要`、`## 1. 架构变更与清理`（根因修改位置 / 同级场景覆盖 / 已移除旧路径 / 未覆盖项与保留分支）、`## 2. 变更前后行为对照`（触发场景、同级场景与边界场景变更前 vs 变更后）、`## 3. 测试与验证说明`（含变更测试断言说明）；严禁堆砌测试计数与免责套话。
-  - Issue 与代码审查（`square review`）须坚持源头根治、同级场景全量覆盖、反锚定独立建模与逐函数代码级证伪。
-- **Communication Contract（人机协作与日常沟通契约）**: 公认术语直用，无共识逻辑拆为动宾短句并保留因果连接词，严禁生造复合黑话；对齐与排障阶段先给核心结论、每次聚焦一件事（最多追问 1 个关键问题），执行或补充阶段一次给足步骤与依据；用“已确认事实 + 具体缺失输入或失效条件”替代空泛免责套话（“不是 A 而是 B”仅用于纠正真实误区）；全文禁贴价值高帽、禁元谄媚与卑微检讨戏，有坑直指后果与改法；受阻提问先用人话讲清卡点，存在分叉时给出可行备选利弊与默认推荐，纯缺权限或配置时直说缺项与卡点。
+- **`R-COHESION` 静态架构门禁与高内聚**：运行 `square check .`（或 `python3 -m harness.cli.entrypoint check .`）校验单向分层、零循环依赖、非测试模块 `<= 800` 行（`600` 行预警）、函数 `<= 100` 行、模块顶部非空职责说明、纯导出 `__init__.py`、禁跨模块访问 `_` 私有符号；严禁创建 `utils`/`helpers`/`common`/`misc` 杂物箱，严禁分号拼接、嵌套三元或 `part2`/`_impl` 机械切片。
+- **`R-ONTOLOGY` / `R-SSOT` 根因修复与破旧立新**：按本体归属定位公共抽象层并覆盖同级场景，严禁按触发样本写 `if` 硬编码或症状兜底；新方案须当场接通同级调用方并清理旧路径，严禁保留无故双轨或 `legacy` 兼容层（跨仓公共契约或已登记跟踪 Issue 的分阶段交付除外）。
+- **`R-FIRST-PRINCIPLES` 第一性原理与受阻熔断**：优先最简直观的因果方案；仅当核心架构假设被证伪或修补导致复杂度失控时停手熔断，交出最小反例与替代方案，常规边界报错自行修复。
+- **`R-FAIL-FAST` 外边界校验与内部快速失败**：仅在外部物理边界（用户输入、文件、CLI/Hook stdin）做校验；内部模块间信任契约，严禁 `getattr(self, "_...")` 防御糊墙或 `except: pass` 静默吞异常（非核心旁路须在显式边界捕获并记录原因后降级）。
+- **`R-MIN-VERIFY` 最小单点验证与回答即停**：每次验证前明确待回答问题与最小检查对象，定向跑最小受影响测试（如 `pytest tests/unit/test_target.py -q`），得到确定结论即停；共享基座改动须补跑直接下游回归，严禁盲目全仓扫跑或无意义 `md5sum`/`sha256sum` 校验。
+- **`R-TEST` 测试红线与等价类覆盖**：写测求全、跑测求准——覆盖触发/同级/负向等价类、真实外部边界与创建→更新→删除→重入生命周期（外部不可控副作用允许最小 Fake/Stub 隔离）；严禁配额凑数、永真/空壳断言、跨模块导入生产 `_` 私有符号、直读文档做字面断言或按轮次乱建测试脚本。
+- **`R-ALIGNMENT` / `R-COMM` 清晰对齐与直白沟通**：需求含糊或架构受阻先对齐，获得明确授权后连续推进至落地不碎步索权；沟通直给结论、用通顺短句与因果连接词、禁生造黑话与价值高帽或谄媚套话；未知边界须明示“已确认事实 + 缺失输入或失效条件”；发现方案倒退时直指后果与替代做法，受阻时先用人话讲清卡点（有分叉给利弊与推荐，纯缺权限/配置直说缺项）。
+- **`R-WORKFLOW` Commit / Issue / PR / Review 底线**：
+  - 标题统一为 `<type>(<scope>): <简体中文描述>`（分阶段 PR 附 `(#<Issue编号>, k/N)`），冒号后中文描述正文 `<= 35` 字（不含前缀与分阶段后缀）；Commit / PR 的 `<type>` 限 7 类：`feat` / `fix` / `refactor` / `perf` / `docs` / `test` / `chore`（Issue 用 `bug` 替代 `fix`）。
+  - Issue 与 PR 按变更规模轻重分级（纯文档/配置/测试用轻量版，业务或接口改动用完整根因与对照版）；区分未完成 `Draft` 与阶段闭环交付 `(#N, k/N)`，未覆盖项须绑定后续跟踪 Issue；严禁全英文撰写或堆砌测试数字与免责套话。
+  - 代码审查（`square review`）坚持独立基线建模、同级场景覆核与逐变更风险单元代码级证伪。
 <!-- square:end -->

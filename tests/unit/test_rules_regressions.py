@@ -13,6 +13,7 @@ from harness.foundation.exceptions import ConfigurationError
 from harness.foundation.types import Severity
 from harness.rules import (
     CycleDetectionRule,
+    DocstringRule,
     FailFastRule,
     FunctionBudgetRule,
     LayeringRule,
@@ -209,9 +210,20 @@ class TestCycleAndLayeringRegressions:
         m_cfg_to_ast = _make_mod(
             "harness/config/bad.py", "harness.config.bad", "from harness.ast.standard_parser import StandardAstParser\n"
         )
-        v_peer = LayeringRule().check(_make_ctx({"harness.config.bad": m_cfg_to_ast}))
-        assert len(v_peer) == 1
-        assert "Layer 1 peer isolation violation" in v_peer[0].message
+        m_cfg_rel_ast = _make_mod("harness/config/rel_bad.py", "harness.config.rel_bad", "from .. import ast\n")
+        v_peer = LayeringRule().check(
+            _make_ctx({"harness.config.bad": m_cfg_to_ast, "harness.config.rel_bad": m_cfg_rel_ast})
+        )
+        assert len(v_peer) == 2
+        assert all("Layer 1 peer isolation violation" in v.message for v in v_peer)
+        assert {v.symbol for v in v_peer} == {
+            "peer:harness.ast.standard_parser.StandardAstParser",
+            "peer:harness.ast",
+        }
+
+        m_cfg_intra = _make_mod("harness/config/loader.py", "harness.config.loader", "from harness.config.schema import RuleConfig\n")
+        m_ast_intra = _make_mod("harness/ast/sub.py", "harness.ast.sub", "from harness.ast.standard_parser import StandardAstParser\n")
+        assert LayeringRule().check(_make_ctx({"harness.config.loader": m_cfg_intra, "harness.ast.sub": m_ast_intra})) == []
 
     def test_layering_relative_parent_and_root_module_regressions(self) -> None:
         """Relative parent imports (from .. import api) and root modules are checked properly."""
@@ -382,6 +394,14 @@ class TestPrimitivesAndMinorRuleRegressions:
             _make_ctx({"app": m_init_bad}, test_modules={"tests/__init__.py": m_tests_init_bad})
         )
         assert len(v_init) == 3
+
+        m_doc_conj = _make_mod("app/conj.py", "app.conj", '"""处理解析以及校验，兼顾 and 清理。"""\nx = 1\n')
+        m_doc_blank = _make_mod("app/blank.py", "app.blank", '"""   \n"""\nx = 1\n')
+        m_doc_missing = _make_mod("app/nodoc.py", "app.nodoc", "x = 1\n")
+        v_doc = DocstringRule().check(
+            _make_ctx({"app.conj": m_doc_conj, "app.blank": m_doc_blank, "app.nodoc": m_doc_missing})
+        )
+        assert {v.path for v in v_doc} == {"app/blank.py", "app/nodoc.py"}
 
         code_ff = (
             "import builtins\n"

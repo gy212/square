@@ -215,31 +215,30 @@ def test_t2_f2_bva_class_named_after_sample(
     sandbox_env: Any,
     harness_api: Any,
 ) -> None:
-    """F2.BVA.3: Blade 2 rejects blurred-responsibility docstring while allowing single-char '和'."""
+    """F2.BVA.3: Blade 2 rejects missing module docstring while allowing non-empty conjunction wording."""
     sandbox_env.write_file(
-        "actions/blurred.py",
-        '"""处理订单结算以及推送消息。"""\n\ndef execute():\n    return 1\n',
+        "actions/missing_doc.py",
+        "def execute():\n    return 1\n",
     )
-    blurred_diff = (
-        "diff --git a/actions/blurred.py b/actions/blurred.py\n"
+    missing_diff = (
+        "diff --git a/actions/missing_doc.py b/actions/missing_doc.py\n"
         "new file mode 100644\n"
         "--- /dev/null\n"
-        "+++ b/actions/blurred.py\n"
-        "@@ -0,0 +1,4 @@\n"
-        '+"""处理订单结算以及推送消息。"""\n'
+        "+++ b/actions/missing_doc.py\n"
+        "@@ -0,0 +1,2 @@\n"
         "+def execute():\n"
         "+    return 1\n"
     )
     engine_cls = harness_api.adjudication_engine_cls
     engine = engine_cls()
     bad_report = engine.adjudicate(
-        "规范动作模块职责", blurred_diff, repo_root=sandbox_env.root_dir
+        "规范动作模块职责", missing_diff, repo_root=sandbox_env.root_dir
     )
     assert bad_report.verdict == Verdict.REJECT_REFACTOR
 
     sandbox_env.write_file(
         "actions/clean_handler.py",
-        '"""计算订单折扣和税费。"""\n\ndef execute():\n    return 1\n',
+        '"""计算订单折扣以及税费，兼顾和校验。"""\n\ndef execute():\n    return 1\n',
     )
     clean_diff = (
         "diff --git a/actions/clean_handler.py b/actions/clean_handler.py\n"
@@ -247,7 +246,7 @@ def test_t2_f2_bva_class_named_after_sample(
         "--- /dev/null\n"
         "+++ b/actions/clean_handler.py\n"
         "@@ -0,0 +1,4 @@\n"
-        '+"""计算订单折扣和税费。"""\n'
+        '+"""计算订单折扣以及税费，兼顾和校验。"""\n'
         "+def execute():\n"
         "+    return 1\n"
     )

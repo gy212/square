@@ -312,7 +312,7 @@ def test_t1_f14_fast_path_for_pure_markdown(
     router_cls = harness_api.router_cls
     router = router_cls()
     action = router.route(
-        ["README.md", "docs/architecture.md", "specs/cognitive_scaffolding.md"]
+        ["README.md", "docs/architecture.md", "specs/engineering_contract.md"]
     )
     val_str = action.value if hasattr(action, "value") else str(action)
     assert val_str.upper() == "FAST_PATH"

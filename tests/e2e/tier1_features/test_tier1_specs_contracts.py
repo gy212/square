@@ -67,20 +67,24 @@ def test_t1_f6_ast_detects_missing_module_docstring(
     assertions.assert_rule_violation(violations, "docstring")
 
 
-def test_t1_f6_ast_flags_conjunction_in_docstring(
+def test_t1_f6_ast_allows_conjunction_and_flags_empty_docstring(
     sandbox_env: Any,
     harness_api: Any,
     assertions: Any,
     sample_code_snippets: Dict[str, str],
 ) -> None:
-    """F6.2: AST flags module docstrings with conjunctions indicating blurred responsibility."""
+    """F6.2: Non-empty docstring with conjunctions passes while whitespace-only docstring is flagged."""
     sandbox_env.write_file(
         "service.py", sample_code_snippets["violation_blurred_responsibility_docstring"]
     )
     engine_cls = harness_api.rules_engine_cls
     engine = engine_cls()
     violations = engine.check_directory(sandbox_env.root_dir)
-    assertions.assert_rule_violation(violations, "docstring")
+    assert not [v for v in violations if v.rule_name == "mandatory_docstring"]
+
+    sandbox_env.write_file("blank_service.py", '"""   \n\t  """\n\ndef execute():\n    pass\n')
+    violations_with_blank = engine.check_directory(sandbox_env.root_dir)
+    assertions.assert_rule_violation(violations_with_blank, "docstring")
 
 
 def test_t1_f6_ast_bans_utils_helpers_modules(

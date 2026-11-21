@@ -190,7 +190,7 @@ def test_fast_path_sla_non_code_files() -> None:
     router = TieredRouter()
     sample_files = [
         "README.md",
-        "specs/cognitive_scaffolding.md",
+        "specs/engineering_contract.md",
         "config.yaml",
         ".gitignore",
         "docs/guidelines.txt",

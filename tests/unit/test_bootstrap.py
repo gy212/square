@@ -70,12 +70,19 @@ class TestBootstrapInitProject:
         assert expected_claude == "square hook --agent claude"
         assert expected_pre.startswith(expected_python)
 
-        for doc_name in ("AGENTS.md", "CLAUDE.md"):
-            content = (tmp_path / doc_name).read_text(encoding="utf-8")
-            assert SQUARE_MARKER_START in content
-            assert SQUARE_MARKER_END in content
-            assert "square check ." in content
-            assert "Communication Contract" in content
+        agents_doc = (tmp_path / "AGENTS.md").read_text(encoding="utf-8")
+        claude_doc = (tmp_path / "CLAUDE.md").read_text(encoding="utf-8")
+        for doc_text in (agents_doc, claude_doc):
+            assert SQUARE_MARKER_START in doc_text and SQUARE_MARKER_END in doc_text
+        for token in (
+            "square check .", "R-COHESION", "R-SSOT", "R-WORKFLOW", "<= 35",
+            "`feat`", "`fix`", "`refactor`", "`perf`", "`docs`", "`test`", "`chore`",
+        ):
+            assert token in agents_doc
+        assert "Square Constraint Engineering Rules" not in agents_doc
+        assert "## 1. 架构变更与清理" not in agents_doc
+        assert "AGENTS.md" in claude_doc and "SSOT" in claude_doc
+        assert "square check ." not in claude_doc and len(claude_doc) < len(agents_doc)
 
         repo_root = Path(__file__).resolve().parents[2]
         sync_dir = tmp_path / "repo_sync"
@@ -110,19 +117,8 @@ class TestBootstrapInitProject:
             (pkg_dir / "__init__.py").write_text("", encoding="utf-8")
 
         for ignored in (
-            "tests",
-            "docs",
-            ".git",
-            ".venv",
-            "venv",
-            "node_modules",
-            "dist",
-            "build",
-            ".tox",
-            ".nox",
-            ".agents",
-            ".claude",
-            "__pycache__",
+            "tests", "docs", ".git", ".venv", "venv", "node_modules", "dist",
+            "build", ".tox", ".nox", ".agents", ".claude", "__pycache__",
         ):
             ignored_dir = tmp_path / ignored
             ignored_dir.mkdir()
@@ -251,6 +247,14 @@ class TestBootstrapInitProject:
         assert first["files"][".agents/hooks.json"] == "updated"
         assert first["files"][".claude/settings.json"] == "updated"
 
+        updated_agents = (tmp_path / "AGENTS.md").read_text(encoding="utf-8")
+        assert updated_agents.startswith("# Team Agents\n\nKeep this header.\n")
+        assert "R-COHESION" in updated_agents
+        updated_claude = (tmp_path / "CLAUDE.md").read_text(encoding="utf-8")
+        assert "# User Intro" in updated_claude and "# Footer" in updated_claude
+        assert "stale" not in updated_claude and "square check ." not in updated_claude
+        assert "AGENTS.md" in updated_claude
+
         claude_data = json.loads(
             (tmp_path / ".claude" / "settings.json").read_text(encoding="utf-8")
         )
@@ -266,41 +270,35 @@ class TestBootstrapInitProject:
         )
 
         second = init_project(tmp_path, force=False)
-        assert second["files"][".harness.json"] == "skipped"
-        assert second["files"]["AGENTS.md"] == "unchanged"
-        assert second["files"]["CLAUDE.md"] == "unchanged"
-        assert second["files"][".agents/hooks.json"] == "unchanged"
-        assert second["files"][".claude/settings.json"] == "unchanged"
+        assert second["files"] == {
+            ".harness.json": "skipped", "AGENTS.md": "unchanged", "CLAUDE.md": "unchanged",
+            ".agents/hooks.json": "unchanged", ".claude/settings.json": "unchanged",
+        }
 
         for doc_name in ("AGENTS.md", "CLAUDE.md"):
             (tmp_path / doc_name).unlink()
         recreated = init_project(tmp_path, force=False)
-        assert recreated["files"]["AGENTS.md"] == "created"
-        assert recreated["files"]["CLAUDE.md"] == "created"
+        assert recreated["files"]["AGENTS.md"] == recreated["files"]["CLAUDE.md"] == "created"
         reentered = init_project(tmp_path, force=False)
-        assert reentered["files"]["AGENTS.md"] == "unchanged"
-        assert reentered["files"]["CLAUDE.md"] == "unchanged"
+        assert reentered["files"]["AGENTS.md"] == reentered["files"]["CLAUDE.md"] == "unchanged"
 
         forced = init_project(tmp_path, force=True)
         assert forced["files"][".harness.json"] == "updated"
-        assert (
-            json.loads((tmp_path / ".harness.json").read_text(encoding="utf-8"))[
-                "project_name"
-            ]
-            == tmp_path.name
-        )
+        assert json.loads((tmp_path / ".harness.json").read_text(encoding="utf-8"))["project_name"] == tmp_path.name
 
-    def test_init_markdown_marker_boundaries_and_corruption(
-        self, tmp_path: Path
-    ) -> None:
+    def test_init_markdown_marker_boundaries_and_corruption(self, tmp_path: Path) -> None:
         safe_doc = (
             f"# Guide\n仅在 `{SQUARE_MARKER_START} ... {SQUARE_MARKER_END}` 内托管。\n\n"
             f"```markdown\n{SQUARE_MARKER_START}\ndemo\n{SQUARE_MARKER_END}\n```\n"
         )
-        (tmp_path / "AGENTS.md").write_text(safe_doc, encoding="utf-8")
-        assert init_project(tmp_path)["files"]["AGENTS.md"] == "updated"
-        assert (tmp_path / "AGENTS.md").read_text(encoding="utf-8").startswith(safe_doc)
-        assert init_project(tmp_path)["files"]["AGENTS.md"] == "unchanged"
+        for doc_name in ("AGENTS.md", "CLAUDE.md"):
+            (tmp_path / doc_name).write_text(safe_doc, encoding="utf-8")
+        first = init_project(tmp_path)
+        for doc_name in ("AGENTS.md", "CLAUDE.md"):
+            assert first["files"][doc_name] == "updated"
+            assert (tmp_path / doc_name).read_text(encoding="utf-8").startswith(safe_doc)
+        second = init_project(tmp_path)
+        assert second["files"]["AGENTS.md"] == second["files"]["CLAUDE.md"] == "unchanged"
 
         bad_payloads = (
             f"# Intro\n{SQUARE_MARKER_END}\n",
@@ -309,14 +307,15 @@ class TestBootstrapInitProject:
             f"{SQUARE_MARKER_START}\na\n{SQUARE_MARKER_END}\n{SQUARE_MARKER_START}\nb\n{SQUARE_MARKER_END}\n",
             f"## Header {SQUARE_MARKER_START}\n{SQUARE_MARKER_END}\n",
         )
-        for idx, raw in enumerate(bad_payloads):
-            case_dir = tmp_path / f"bad_{idx}"
-            case_dir.mkdir()
-            target = case_dir / "AGENTS.md"
-            target.write_text(raw, encoding="utf-8")
-            with pytest.raises(ConfigurationError):
-                init_project(case_dir)
-            assert target.read_text(encoding="utf-8") == raw
+        for doc_name in ("AGENTS.md", "CLAUDE.md"):
+            for idx, raw in enumerate(bad_payloads):
+                case_dir = tmp_path / f"bad_{doc_name}_{idx}"
+                case_dir.mkdir()
+                target = case_dir / doc_name
+                target.write_text(raw, encoding="utf-8")
+                with pytest.raises(ConfigurationError):
+                    init_project(case_dir)
+                assert target.read_text(encoding="utf-8") == raw
 
     def test_init_with_baseline_and_python_bin_options(self, tmp_path: Path) -> None:
         proj = tmp_path / "legacy_proj"

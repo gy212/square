@@ -136,18 +136,56 @@ class TestLayeringRule:
         violations = rule.check(ctx)
         assert len(violations) == 0
 
-    def test_layer1_peer_isolation_ast_importing_config(self) -> None:
-        """L1 AST parser importing L1 Config violates peer isolation."""
-        code = "from harness.config.schema import RuleConfig\n"
-        m_ast = _create_module_context(
-            "harness/ast/custom.py", "harness.ast.custom", code
+    def test_layer1_peer_isolation_bidirectional_and_legal_dependencies(self) -> None:
+        """L1 ast <-> config imports violate peer isolation; intra-package and downward imports pass."""
+        m_ast_bad = _create_module_context(
+            "harness/ast/custom.py",
+            "harness.ast.custom",
+            "from harness.config.schema import RuleConfig\n",
         )
-        ctx = _create_project_context({"harness.ast.custom": m_ast})
+        m_cfg_bad = _create_module_context(
+            "harness/config/custom.py",
+            "harness.config.custom",
+            "from harness.ast.standard_parser import StandardAstParser\nfrom .. import ast\n",
+        )
+        m_ast_ok = _create_module_context(
+            "harness/ast/sub.py",
+            "harness.ast.sub",
+            "from harness.ast.base import Base\nfrom harness.foundation.types import Severity\n",
+        )
+        m_cfg_ok = _create_module_context(
+            "harness/config/loader.py",
+            "harness.config.loader",
+            "from harness.config.schema import RuleConfig\nfrom harness.foundation.exceptions import ConfigurationError\n",
+        )
+        m_l2_ok = _create_module_context(
+            "harness/rules/sample.py",
+            "harness.rules.sample",
+            "from harness.ast.standard_parser import StandardAstParser\nfrom harness.config.schema import RuleConfig\n",
+        )
 
         rule = LayeringRule()
-        violations = rule.check(ctx)
-        assert len(violations) == 1
-        assert "Layer 1 peer isolation violation" in violations[0].message
+        ast_violations = rule.check(_create_project_context({"harness.ast.custom": m_ast_bad}))
+        assert len(ast_violations) == 1
+        assert "Layer 1 peer isolation violation" in ast_violations[0].message
+        assert ast_violations[0].symbol == "peer:harness.config.schema.RuleConfig"
+
+        cfg_violations = rule.check(_create_project_context({"harness.config.custom": m_cfg_bad}))
+        assert len(cfg_violations) == 2
+        assert all("Layer 1 peer isolation violation" in v.message for v in cfg_violations)
+        assert {v.symbol for v in cfg_violations} == {
+            "peer:harness.ast.standard_parser.StandardAstParser",
+            "peer:harness.ast",
+        }
+
+        legal_ctx = _create_project_context(
+            {
+                "harness.ast.sub": m_ast_ok,
+                "harness.config.loader": m_cfg_ok,
+                "harness.rules.sample": m_l2_ok,
+            }
+        )
+        assert rule.check(legal_ctx) == []
 
 
 class TestCycleDetectionRule:
@@ -541,25 +579,33 @@ class TestCleanlinessRules:
         assert "__init__.py must only export public API" in violations[0].message
 
     def test_mandatory_docstring_present_passes(self) -> None:
-        """Module with first-sentence core responsibility passes."""
-        code = '"""Defines core domain rules engine."""\n\nx = 1\n'
-        m = _create_module_context("harness/ok.py", "harness.ok", code)
-        ctx = _create_project_context({"harness.ok": m})
+        """Non-empty opening docstring passes regardless of conjunction wording."""
+        samples = {
+            "harness.ok": _create_module_context(
+                "harness/ok.py", "harness.ok", '"""Defines core domain rules and engine."""\n\nx = 1\n'
+            ),
+            "harness.cn_conj": _create_module_context(
+                "harness/cn_conj.py",
+                "harness.cn_conj",
+                '"""负责校验输入以及生成报告，兼顾边界处理。"""\n\nx = 1\n',
+            ),
+        }
+        ctx = _create_project_context(samples)
 
         rule = DocstringRule()
         violations = rule.check(ctx)
         assert len(violations) == 0
 
-    def test_mandatory_docstring_missing_rejected(self) -> None:
-        """Module without docstring raises violation."""
-        code = "x = 1\n"
-        m = _create_module_context("harness/bad.py", "harness.bad", code)
-        ctx = _create_project_context({"harness.bad": m})
+    def test_mandatory_docstring_missing_or_blank_rejected(self) -> None:
+        """Module without docstring or with whitespace-only docstring raises violation."""
+        m_missing = _create_module_context("harness/bad.py", "harness.bad", "x = 1\n")
+        m_blank = _create_module_context("harness/blank.py", "harness.blank", '"""   \n\t  """\nx = 1\n')
+        ctx = _create_project_context({"harness.bad": m_missing, "harness.blank": m_blank})
 
         rule = DocstringRule()
         violations = rule.check(ctx)
-        assert len(violations) == 1
-        assert "Module docstring missing or empty" in violations[0].message
+        assert len(violations) == 2
+        assert all("Module docstring missing or empty" in v.message for v in violations)
 
 
 class TestFailFastRule:
@@ -948,11 +994,14 @@ class TestRuleConfigTogglesAndExternalBoundaries:
         assert not any(v.rule_name == expected_rule for v in direct_off)
 
     def test_docstring_and_private_symbol_false_positive_fixes(self) -> None:
-        """Empty __init__.py, '用户认证和授权', and stdlib private imports pass; real violations fail."""
+        """Empty __init__.py, conjunction docstrings, and stdlib private imports pass; missing/blank docs fail."""
         empty_init = _create_module_context("app/__init__.py", "app", "", is_pkg=True)
         blank_init = _create_module_context("app/__init__.py", "app", '"""   """\n', is_pkg=True)
+        missing_doc = _create_module_context("app/nodoc.py", "app.nodoc", "x = 1\n")
         cn_ok = _create_module_context("app/auth.py", "app.auth", '"""用户认证和授权。"""\nx = 1\n')
-        cn_bad = _create_module_context("app/bill.py", "app.bill", '"""负责结算以及通知。"""\nx = 1\n')
+        cn_conj = _create_module_context(
+            "app/bill.py", "app.bill", '"""负责结算以及通知，兼顾 and 校验。"""\nx = 1\n'
+        )
         stdlib_priv = _create_module_context(
             "app/ext.py", "app.ext", '"""Ext."""\nimport os\nfrom typing import _GenericAlias\n_ = os._exit\n'
         )
@@ -961,9 +1010,14 @@ class TestRuleConfigTogglesAndExternalBoundaries:
         )
 
         doc_rule = DocstringRule()
-        assert doc_rule.check(_create_project_context({"app": empty_init, "app.auth": cn_ok})) == []
+        assert (
+            doc_rule.check(
+                _create_project_context({"app": empty_init, "app.auth": cn_ok, "app.bill": cn_conj})
+            )
+            == []
+        )
         assert len(doc_rule.check(_create_project_context({"app": blank_init}))) == 1
-        assert len(doc_rule.check(_create_project_context({"app.bill": cn_bad}))) == 1
+        assert len(doc_rule.check(_create_project_context({"app.nodoc": missing_doc}))) == 1
 
         priv_rule = PrivateSymbolRule()
         assert priv_rule.check(_create_project_context({"app.ext": stdlib_priv})) == []
