@@ -507,6 +507,33 @@ class TestHookSessionAndProtocolRegressions:
         file_b.unlink()
         assert evaluate_hook_stdin(second, agent="antigravity") == {"decision": "ask"}
 
+    def test_hook_post_test_readonly_inspection_and_buck_passing_boundaries(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Hook allows post-test source inspection and normal echo while blocking duplicate test and permission queries."""
+        monkeypatch.setattr(hook_session, "SESSION_DIR", tmp_path / "hook_sessions")
+        work = tmp_path / "work"
+        work.mkdir()
+        (work / "a.py").write_text("x = 1\n", encoding="utf-8")
+        sid = "post_read_and_echo_session"
+
+        def _invoke(cmd: str) -> dict[str, object]:
+            return evaluate_hook_stdin(
+                {
+                    "conversationId": sid,
+                    "cwd": str(work),
+                    "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}},
+                },
+                agent="antigravity",
+            )
+
+        assert _invoke("pytest a.py") == {"decision": "ask"}
+        assert _invoke("sed -n '1,10p' a.py") == {"decision": "ask"}
+        assert _invoke("nl -ba a.py") == {"decision": "ask"}
+        assert _invoke("pytest a.py")["decision"] == "deny"
+        assert _invoke('echo "请确认下版本"') == {"decision": "ask"}
+        assert _invoke('echo "需要我继续修改吗？"')["decision"] == "deny"
+
     def test_hook_case_hint_injection_and_corrupt_registry_resilience(
         self, tmp_path: Path
     ) -> None:

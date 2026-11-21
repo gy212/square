@@ -8,7 +8,6 @@ from harness.foundation.types import Severity, Violation
 from harness.rules.engine import ArchitectureRule, ProjectContext
 
 _JUNK_NAME = re.compile(r"(^|_)(utils?|helpers?|common|misc)(_|$)", re.IGNORECASE)
-_BLURRED_CONJUNCTIONS: tuple[str, ...] = ("以及", "兼顾", "同时负责", "并负责")
 
 
 class CleanlinessRule(ArchitectureRule):
@@ -113,7 +112,7 @@ class PureInitRule(ArchitectureRule):
 
 
 class DocstringRule(ArchitectureRule):
-    """Enforces that every Python module declares its single core responsibility in docstring."""
+    """Enforces that every Python module declares a non-empty opening responsibility docstring."""
 
     @property
     def rule_name(self) -> str:
@@ -145,42 +144,6 @@ class DocstringRule(ArchitectureRule):
                         symbol="missing",
                     )
                 )
-                continue
-
-            first_line = docstring.strip().split("\n")[0].strip()
-            if not first_line:
-                violations.append(
-                    Violation(
-                        rule_name=self.rule_name,
-                        path=mod_ctx.rel_path,
-                        lineno=1,
-                        message=(
-                            f"Module docstring in {mod_ctx.rel_path} lacks a clear opening summary: "
-                            "first sentence must declare single core responsibility."
-                        ),
-                        severity=Severity.ERROR,
-                        symbol="empty",
-                    )
-                )
-                continue
-
-            first_sentence = first_line.split(".")[0].split("。")[0]
-            for conj in _BLURRED_CONJUNCTIONS:
-                if conj in first_sentence:
-                    violations.append(
-                        Violation(
-                            rule_name=self.rule_name,
-                            path=mod_ctx.rel_path,
-                            lineno=1,
-                            message=(
-                                f"Module docstring in {mod_ctx.rel_path} contains blurred responsibility "
-                                f"conjunction '{conj}': single responsibility rule violated."
-                            ),
-                            severity=Severity.ERROR,
-                            symbol=f"conj:{conj}",
-                        )
-                    )
-                    break
 
         return violations
 

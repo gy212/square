@@ -23,6 +23,10 @@ from harness.adjudication.contract_parser import (
     validate_issue_title,
     validate_pr_title,
 )
+from harness.adjudication.contract_validator import (
+    validate_issue_contract,
+    validate_pr_contract,
+)
 from harness.foundation.exceptions import (
     AdjudicationError,
     ArchitectureViolationError,
@@ -67,20 +71,24 @@ def test_t1_f6_ast_detects_missing_module_docstring(
     assertions.assert_rule_violation(violations, "docstring")
 
 
-def test_t1_f6_ast_flags_conjunction_in_docstring(
+def test_t1_f6_ast_allows_conjunction_and_flags_empty_docstring(
     sandbox_env: Any,
     harness_api: Any,
     assertions: Any,
     sample_code_snippets: Dict[str, str],
 ) -> None:
-    """F6.2: AST flags module docstrings with conjunctions indicating blurred responsibility."""
+    """F6.2: Non-empty docstring with conjunctions passes while whitespace-only docstring is flagged."""
     sandbox_env.write_file(
         "service.py", sample_code_snippets["violation_blurred_responsibility_docstring"]
     )
     engine_cls = harness_api.rules_engine_cls
     engine = engine_cls()
     violations = engine.check_directory(sandbox_env.root_dir)
-    assertions.assert_rule_violation(violations, "docstring")
+    assert not [v for v in violations if v.rule_name == "mandatory_docstring"]
+
+    sandbox_env.write_file("blank_service.py", '"""   \n\t  """\n\ndef execute():\n    pass\n')
+    violations_with_blank = engine.check_directory(sandbox_env.root_dir)
+    assertions.assert_rule_violation(violations_with_blank, "docstring")
 
 
 def test_t1_f6_ast_bans_utils_helpers_modules(
@@ -221,7 +229,8 @@ def test_t1_f7_multi_meaning_full_statement(
     assert baseline.contract_defects == ()
 
     module_fallback_issue = aligned_issue.replace(
-        "- **目标公共层**：`harness/config/loader.py`\n", ""
+        "- **目标公共层**：`harness/config/loader.py`\n",
+        "- **归属模块**：`harness/config/loader.py`\n",
     )
     fallback_baseline = BaselineModeler().model_baseline(module_fallback_issue)
     assert fallback_baseline.allowed_scopes == ("harness/config/loader.py",)
@@ -555,7 +564,7 @@ def test_t1_f9_bans_metric_inflation_claims(
     assert len(extract_comparison_rows(valid_pr)) == 3
 
     inflated_pr = valid_pr.replace(
-        "- **未覆盖项与保留分支**：远程 URL 配置拉取维持独立下载器职责，不在本地加载器覆盖",
+        "- **未覆盖项与保留分支**：无（本地加载入口已全部闭环，远程 URL 配置拉取维持独立下载器职责）",
         "- **未覆盖项与保留分支**：已补跑 999 条全量测试，部分场景待后续补充",
     )
     baseline_bad = BaselineModeler().model_baseline(inflated_pr)
@@ -593,7 +602,7 @@ def test_t1_f10_issue_contract_schema_validation(
         assert sec in text, f"Missing section: {sec}"
     for key in (
         "问题类别",
-        "归属模块",
+        "关联事项",
         "观测现象",
         "根因定位",
         "目标公共层",
@@ -609,12 +618,13 @@ def test_t1_f10_issue_contract_schema_validation(
     assert baseline.problem_type == "公共逻辑缺陷"
     assert baseline.allowed_scopes == ("harness/config/loader.py",)
     assert baseline.contract_defects == ()
+    assert validate_issue_contract(text, title="bug(config): 空配置解析源头未归一导致属性异常").valid is True
 
 
 def test_t1_f10_pr_contract_schema_validation(
     sample_spec_snippets: Dict[str, str],
 ) -> None:
-    """F10.2: Schema validation for pr_contract.md via parser and BaselineModeler."""
+    """F10.2: Schema validation for pr_contract.md via parser, validator, and BaselineModeler."""
     text = sample_spec_snippets["pr_contract_valid"]
     mandatory_sections = [
         "## 摘要",
@@ -640,6 +650,7 @@ def test_t1_f10_pr_contract_schema_validation(
     baseline = BaselineModeler().model_baseline(text)
     assert len(baseline.sibling_scenarios) == 3
     assert baseline.contract_defects == ()
+    assert validate_pr_contract(text, title="fix(config): 在配置解析源头统一处理空文件输入").valid is True
 
 
 def test_t1_f10_review_contract_schema_validation(
@@ -651,12 +662,15 @@ def test_t1_f10_review_contract_schema_validation(
 
 
 def test_t1_f10_issue_title_regex_enforcement() -> None:
-    """F10.4: Issue title enforces type, scope prefix, and length <= 35 chars."""
+    """F10.4: Issue title enforces 7 types, scope prefix, and description body <= 35 chars."""
     valid_titles = [
         "bug(config): 修复YAML空值降级问题",
         "refactor(rules): 统一直拳规则并移除旧路径",
         "feat(perception): 支持快速通道时延SLA压测",
         "perf(ast): 优化TreeSitter语法解析缓存",
+        "docs(specs): 精简常驻契约说明",
+        "test(adjudication): 补充边界等价类测试",
+        "chore(repo): 更新仓库门禁配置",
     ]
     invalid_titles = [
         "fix(config): 不在允许枚举内的类型",
@@ -674,10 +688,10 @@ def test_t1_f10_issue_title_regex_enforcement() -> None:
 
 
 def test_t1_f10_pr_title_chinese_verb_object_enforcement() -> None:
-    """F10.5: PR title enforces Conventional prefix, scope, Chinese verb-object <= 35 chars."""
+    """F10.5: PR title enforces 7 types, optional staged suffix, and Chinese body <= 35 chars."""
     valid_titles = [
         "fix(config): 支持空配置文件优雅降级",
-        "refactor(rules): 切除legacy双轨分叉",
+        "refactor(rules): 切除legacy双轨分叉 (#12, 1/2)",
         "feat(perception): 拦截表演性哈希检查",
         "perf(ast): 优化语法解析缓存",
         "docs(specs): 完善契约规范说明",
@@ -690,6 +704,7 @@ def test_t1_f10_pr_title_chinese_verb_object_enforcement() -> None:
         "fix(config): " + "超长" * 20,
         "fix(config):缺少空格紧贴着",
         "bug(config): 非法PR类型枚举",
+        "refactor(rules): 越界分阶段后缀 (#12, 3/2)",
     ]
     for title in valid_titles:
         assert validate_pr_title(title) is True, f"Valid PR title failed: {title}"

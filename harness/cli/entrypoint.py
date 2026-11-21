@@ -12,6 +12,7 @@ from typing import Any
 
 from harness.cli.bootstrap import init_project
 from harness.cli.check_runner import run_baseline, run_check
+from harness.cli.contract_runner import run_contract_check
 from harness.cli.hooks import evaluate_hook_stdin, parse_hook_stdin
 from harness.cli.review_runner import (
     run_case_add,
@@ -108,9 +109,75 @@ def _setup_review(subparsers: Any) -> None:
         default=False,
         help="Explicitly authorize semantic LLM review when configured by repository config",
     )
+    review_parser.add_argument(
+        "--draft",
+        dest="is_draft",
+        action="store_true",
+        default=False,
+        help="Treat PR as Draft to emit early non-blocking Comment feedback",
+    )
     review_parser.add_argument("--cases-db", dest="cases_db", default=None, help="Override anti-pattern case registry JSONL path")
     review_parser.add_argument("--output", "-o", dest="output", default=None, help="Output report file path")
     review_parser.add_argument("--config", dest="config", default=None, help="Path to harness configuration file")
+
+
+def _setup_contract_check(subparsers: Any) -> None:
+    """Register contract-check subcommand for Issue, PR, and Review document validation."""
+    contract_parser = subparsers.add_parser(
+        "contract-check",
+        help="Validate Issue, PR, or Review Markdown document against Square contracts",
+    )
+    contract_parser.add_argument(
+        "--type",
+        dest="contract_type",
+        choices=["issue", "pr", "review"],
+        required=True,
+        help="Contract document type to validate (issue, pr, or review)",
+    )
+    contract_parser.add_argument(
+        "file",
+        help="Path to contract Markdown file, or '-' to read from stdin",
+    )
+    contract_parser.add_argument(
+        "--title",
+        dest="title",
+        default=None,
+        help="Explicit Issue/PR title (recommended since compliant bodies omit leading '# ')",
+    )
+    contract_parser.add_argument(
+        "--mode",
+        dest="mode",
+        choices=["auto", "standard", "lightweight"],
+        default="auto",
+        help="Contract template mode (auto, standard, or lightweight)",
+    )
+    contract_parser.add_argument(
+        "--diff",
+        dest="diff_path",
+        default=None,
+        help="Path to unified diff file for PR lightweight eligibility check",
+    )
+    contract_parser.add_argument(
+        "--changed-file",
+        dest="changed_files",
+        action="append",
+        default=None,
+        help="Changed repository file path for PR lightweight eligibility check (repeatable)",
+    )
+    contract_parser.add_argument(
+        "--draft",
+        dest="is_draft",
+        action="store_true",
+        default=False,
+        help="Validate PR contract as an in-progress Draft PR",
+    )
+    contract_parser.add_argument(
+        "--format",
+        dest="output_format",
+        choices=["text", "json"],
+        default="text",
+        help="Validation output format (text or json)",
+    )
 
 
 def _setup_case(subparsers: Any) -> None:
@@ -272,6 +339,7 @@ def _build_parser() -> argparse.ArgumentParser:
     subparsers = parser.add_subparsers(dest="subcommand", required=True)
     _setup_check_and_baseline(subparsers)
     _setup_review(subparsers)
+    _setup_contract_check(subparsers)
     _setup_case(subparsers)
     _setup_init_and_hook(subparsers)
     return parser
@@ -442,6 +510,18 @@ def _dispatch_subcommand(args: argparse.Namespace) -> int:
             cases_db=args.cases_db,
             output=args.output,
             config_path=args.config,
+            is_draft=args.is_draft,
+        )
+    if args.subcommand == "contract-check":
+        return run_contract_check(
+            contract_type=args.contract_type,
+            file_path=args.file,
+            title=args.title,
+            mode=args.mode,
+            output_format=args.output_format,
+            diff_path=args.diff_path,
+            changed_files=args.changed_files,
+            is_draft=args.is_draft,
         )
     if args.subcommand == "case":
         return _handle_case(args)

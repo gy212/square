@@ -507,11 +507,10 @@ def sample_spec_snippets() -> Dict[str, str]:
             "## 摘要\n\n"
             "配置加载器遇到空文件或纯注释文件时未在解析源头返回默认配置对象，导致上层读取属性时直接抛出 AttributeError。\n\n"
             "- **问题类别**：`公共逻辑缺陷`\n"
-            "- **归属模块**：`harness/config/loader.py`\n"
             "- **关联事项**：无\n\n"
             "## 1. 现象与根因分析\n\n"
             "- **观测现象**：在传入空 YAML 配置文件时，进程在启动阶段抛出 AttributeError 异常退出。\n"
-            "- **根因定位**：[`harness/config/loader.py#L42`](file:///path/to/repo/harness/config/loader.py#L42) —— `yaml.safe_load` 对空内容返回 `None`，加载器未在源头将其归一为空字典就直接取字段。\n\n"
+            "- **根因定位**：`harness/config/loader.py#L42` —— `yaml.safe_load` 对空内容返回 `None`，加载器未在源头将其归一为空字典就直接取字段。\n\n"
             "## 2. 架构归属与影响范围\n\n"
             "- **目标公共层**：`harness/config/loader.py`\n"
             "- **同级影响范围**：空 JSON 文件、纯注释 YAML 文件\n"
@@ -538,10 +537,10 @@ def sample_spec_snippets() -> Dict[str, str]:
             "- **关联事项**：Closes #42\n"
             "- **交付范围**：`完整交付`\n\n"
             "## 1. 架构变更与清理\n\n"
-            "- **根因修改位置**：[`harness/config/loader.py`](file:///path/to/repo/harness/config/loader.py) 在配置反序列化入口统一将空内容归一为默认配置字典。\n"
+            "- **根因修改位置**：`harness/config/loader.py` —— 在配置反序列化入口统一将空内容归一为默认配置字典。\n"
             "- **同级场景覆盖**：空 YAML、空 JSON、纯空白字符文件\n"
             "- **已移除旧路径**：删除了调用方重复判空的容错补丁\n"
-            "- **未覆盖项与保留分支**：远程 URL 配置拉取维持独立下载器职责，不在本地加载器覆盖\n\n"
+            "- **未覆盖项与保留分支**：无（本地加载入口已全部闭环，远程 URL 配置拉取维持独立下载器职责）\n\n"
             "## 2. 变更前后行为对照\n\n"
             "| 验证场景 | 变更前表现 | 变更后表现 |\n"
             "| :--- | :--- | :--- |\n"
@@ -550,7 +549,7 @@ def sample_spec_snippets() -> Dict[str, str]:
             "| **边界场景**：纯空白字符文件 | 抛出解析异常 | 返回默认 HarnessConfig |\n\n"
             "## 3. 测试与验证说明\n\n"
             "- **新增与更新测试**：\n"
-            "  - [`tests/unit/test_config_empty.py`](file:///path/to/repo/tests/unit/test_config_empty.py)：覆盖空 YAML、空 JSON 与纯空白字符配置闭环。\n"
+            "  - `tests/unit/test_config_empty.py`：覆盖空 YAML、空 JSON 与纯空白字符配置闭环。\n"
             "- **变更测试断言说明**：无\n"
             "- **最小验证命令**：\n"
             "  ```bash\n"
@@ -559,21 +558,18 @@ def sample_spec_snippets() -> Dict[str, str]:
         ),
         "review_contract_valid": (
             "# PR #12 审查报告\n"
-            "- **审查对象**：[PR #12](https://example.com/pr/12) (head `a1b2c3d`, base `main`)\n"
+            "- **审查对象**：PR #12 (head `a1b2c3d`, base `main`)\n"
             "- **评审结论**：`驳回重构`\n"
             "- **核心结论**：发现修改越出契约对齐作用域，且旧函数删除后在调用方存在未迁移残留引用。\n\n"
             "## 1. 架构与路线评审\n\n"
             "| 评审维度 | 当前方案缺陷 | 建议重构方案 |\n"
             "| :--- | :--- | :--- |\n"
-            "| **维度一：问题根因** | 修改超出目标公共层 `harness/config/loader.py` 边界 | 收敛变更至配置解析源头并移除下游兜底 |\n\n"
-            "## 2. 阻断问题清单\n\n"
-            "### [P0-1] 修改超出已对齐的作用域范围\n\n"
-            "- **代码位置**：[`harness/outside/bypass.py#L1`](file:///path/to/repo/harness/outside/bypass.py#L1)\n"
-            "- **问题本质**：未按契约在 `harness/config/loader.py` 源头处理空输入，反而跨边界修改下游模块。\n"
-            "- **复现对比**：传入空 JSON 配置时预期按统一规则返回默认配置，当前路径仍抛出解析异常。\n"
-            "- **修复方案**：回退越界改动，在配置加载源头统一归一化空输入并删除旧调用方。\n"
-            "- **测试缺口**：需补充空 YAML 与空 JSON 同级场景的独立验证。\n\n"
-            "## 3. 复审验收标准\n\n"
+            "| **维度一：根因定位** | 修改超出目标公共层 `harness/config/loader.py` 边界 | 收敛变更至配置解析源头并移除下游兜底 |\n\n"
+            "- **宏观驳回证据**：\n"
+            "  - **更简等价方案草图**：回退越界改动，在 `harness/config/loader.py` 源头统一归一化空输入并删除旧调用方。\n"
+            "  - **原方案代价对比**：下游模块 `harness/outside/bypass.py` 局部兜底会导致空 JSON 等同级入口继续崩溃。\n"
+            "  - **涉及路径**：`harness/config/loader.py`、`harness/outside/bypass.py`\n\n"
+            "## 2. 复审验收标准\n\n"
             "- [ ] **收敛修改范围**：移除 `harness/outside/bypass.py` 越界改动。\n"
             "- [ ] **同级场景覆盖**：在 `harness/config/loader.py` 源头统一修复并补充定向验证。\n"
         ),
@@ -590,68 +586,22 @@ class AssertionHelpers:
 
     @staticmethod
     def assert_inverted_pyramid(report_text: str) -> None:
-        """断言审查报告严格满足首屏亮明评审结论与核心结论的倒金字塔格式。"""
+        """断言审查报告严格满足 specs/review_contract.md 首屏 3 项与四态连续编号契约。"""
+        from harness.adjudication.contract_validator import validate_review_contract
+
         assert report_text and isinstance(report_text, str), (
             "审查报告内容必须为非空字符串"
         )
         lines = [
             line.strip() for line in report_text.strip().splitlines() if line.strip()
         ]
-        assert len(lines) >= 3, (
-            f"报告内容行数过短（实际行数: {len(lines)}），无法满足倒金字塔基本结构"
+        assert len(lines) >= 4, (
+            f"报告内容行数过短（实际行数: {len(lines)}），无法满足首屏 3 项与倒金字塔基本结构"
         )
-
-        # 检查首屏必须严格包含允许集合内的评审结论与独立核心结论（含带审查对象行的标准 4 行首屏）
-        has_review_target_line = len(lines) >= 4 and "审查对象" in lines[1]
-        window_lines = lines[:4] if has_review_target_line else lines[:3]
-        top_3, summary_window = "\n".join(lines[:3]), "\n".join(window_lines)
-        verdict_re = re.compile(r"^[-*]\s+\*\*评审结论\*\*\s*[：:]\s*(.+)$")
-        allowed_verdicts = {"驳回重构", "暂缓合并", "准予合并", "REJECT_REFACTOR", "HOLD", "MERGE"}
-        verdict_line_idx: Optional[int] = None
-        verdict_val: Optional[str] = None
-        for idx, line in enumerate(window_lines):
-            match = verdict_re.match(line)
-            if match:
-                verdict_line_idx = idx
-                verdict_val = match.group(1).strip().strip("`").strip()
-                break
-        assert verdict_line_idx is not None and verdict_val in allowed_verdicts, (
-            f"报告前 3 行未包含明确的评审结论标识或结论值非法。前三行实际内容:\n{top_3}"
-        )
-
-        # 独立校验首屏存在非空核心结论（绝不让“评审结论”行自身重复满足核心结论检查）
-        summary_re = re.compile(r"^[-*]\s+\*\*核心结论\*\*\s*[：:]\s*(.+)$")
-        non_verdict_lines = [line for idx, line in enumerate(window_lines) if idx != verdict_line_idx]
-        summary_text = ""
-        for line in non_verdict_lines:
-            match = summary_re.match(line)
-            if match:
-                summary_text = match.group(1).strip().strip("`").strip()
-                break
-        if not summary_text:
-            for line in non_verdict_lines:
-                if any(tok in line.lower() for tok in ("核心结论", "结论", "原因", "fatal_cause", "verdict")):
-                    parts = re.split(r"[：:]", line, maxsplit=1)
-                    candidate = parts[1].strip().strip("`").strip() if len(parts) > 1 else line
-                    if candidate:
-                        summary_text = candidate
-                        break
-        assert summary_text, (
-            f"报告首屏未包含非空核心结论。首屏实际内容:\n{summary_window}"
-        )
-
-        # 检查报告主体需覆盖手术刀评审维度或阻断问题清单
-        blade_keywords = [
-            "根因", "抽象", "演进", "复杂度", "验证", "阻断项", "阻断问题清单",
-            "架构与路线评审", "P0", "P1", "手术刀", "root_cause", "root cause",
-            "abstraction", "abstraction_granularity", "evolution",
-            "evolution_thoroughness", "complexity", "complexity_roi",
-            "verification", "independent_verification", "surgical",
-            "surgical_blade", "surgical_blades", "blocking", "p0", "p1",
-        ]
-        report_lower = report_text.lower()
-        has_blade = any(keyword.lower() in report_lower for keyword in blade_keywords)
-        assert has_blade, "报告全文缺少五把手术刀评审维度或阻断问题清单内容"
+        res = validate_review_contract(report_text)
+        if not res.valid:
+            details = "; ".join(f"[{i.code}] {i.message}" for i in res.issues)
+            raise AssertionError(f"评审报告未通过 Review 契约独立校验（首屏评审结论/章节结构异常）：{details}")
 
     @staticmethod
     def assert_rule_violation(

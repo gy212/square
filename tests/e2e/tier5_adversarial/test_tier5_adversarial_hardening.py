@@ -123,7 +123,7 @@ def test_t5_duplicate_verification_path_normalization() -> None:
 
 
 def test_t5_post_verification_reading_utilities() -> None:
-    """GAP-L2-04: nl, sed, awk, grep post-verification reading must be intercepted."""
+    """GAP-L2-04: Legitimate post-test source reads are allowed while hashes, duplicate tests, and watch loops are blocked."""
     clf = CommandClassifier()
     ctx = ExecutionContext(
         command="",
@@ -131,15 +131,24 @@ def test_t5_post_verification_reading_utilities() -> None:
         modified_files=(),
         history_commands=("pytest tests/unit/test_foo.py",),
     )
-    cmds = [
+    allowed_reads = [
         "nl harness/foo.py",
         'sed -n "1,20p" harness/foo.py',
         'awk "{print}" harness/foo.py',
         'grep -n "" harness/foo.py',
     ]
-    for cmd in cmds:
+    for cmd in allowed_reads:
         rule, _, _ = clf.classify(cmd, context=ctx)
-        assert rule == "post_verification_extra_read", f"Failed to intercept: {cmd}"
+        assert rule is None, f"Legitimate read should be allowed: {cmd} (got {rule})"
+
+    blocked_cases = [
+        ("sha256sum harness/foo.py", "purposeless_hash_check"),
+        ("pytest tests/unit/test_foo.py", "duplicate_verification_check"),
+        ("watch -n 1 ls", "unconstrained_sweep"),
+    ]
+    for cmd, expected_rule in blocked_cases:
+        rule, _, _ = clf.classify(cmd, context=ctx)
+        assert rule == expected_rule, f"Expected {expected_rule} for {cmd}, got {rule}"
 
 
 def test_t5_quote_aware_command_splitting_and_grep_false_positives() -> None:
@@ -332,10 +341,47 @@ Fix core bug
     diff = """diff --git a/harness/outside/evil.py b/harness/outside/evil.py
 +x = 1
 """
+    from harness.adjudication.contract_validator import validate_review_contract
+
     engine = AdjudicationEngine()
     report = engine.adjudicate(task_spec, diff)
     assert report.verdict == Verdict.REJECT_REFACTOR
-    assert "### [P0-1] 修改超出已对齐的作用域范围" in report.markdown_output
+    assert "[P0] 修改超出已对齐的作用域范围" in report.markdown_output
+    assert "- **宏观驳回证据**：" in report.markdown_output
+    assert "- **更简等价方案草图**：" in report.markdown_output
+    assert "- **原方案代价对比**：" in report.markdown_output
+    assert "- **涉及路径**：`harness/outside/evil.py`" in report.markdown_output
+    assert "## 2. 阻断问题清单" not in report.markdown_output
+    assert "待整改模块核心变更点" not in report.markdown_output
+    assert "file:///" not in report.markdown_output
+    assert "## 2. 复审验收标准" in report.markdown_output
+    assert "## 3. 复审验收标准" not in report.markdown_output
+    assert validate_review_contract(report.markdown_output).valid is True
+
+
+def test_t5_emit_prompt_dynamically_mounts_tech_stack_packs(tmp_path: Path) -> None:
+    """E2E SSOT: review --emit-prompt mounts specs/packs/*.md when present and omits gracefully otherwise."""
+    repo_with = tmp_path / "repo_with_packs"
+    (repo_with / "specs" / "packs").mkdir(parents=True)
+    (repo_with / "specs" / "packs" / "python_cli.md").write_text(
+        "# Python / CLI 样例包\n\n- E2E_DYNAMIC_PACK_MARKER\n",
+        encoding="utf-8",
+    )
+    (repo_with / "app").mkdir()
+    (repo_with / "app" / "core.py").write_text('"""Core."""\n\nVAL = 1\n', encoding="utf-8")
+
+    diff = "diff --git a/app/core.py b/app/core.py\n+VAL = 1\n"
+    engine = AdjudicationEngine(rule_config=RuleConfig(allowed_layers=()))
+    rep_with = engine.adjudicate("更新核心常量", diff, repo_root=repo_with)
+    assert "E2E_DYNAMIC_PACK_MARKER" in rep_with.prompt_bundle_markdown
+    assert "## 技术栈边界样例附录（SSOT 动态挂载）" in rep_with.prompt_bundle_markdown
+
+    repo_without = tmp_path / "external_repo"
+    (repo_without / "app").mkdir(parents=True)
+    (repo_without / "app" / "core.py").write_text('"""Core."""\n\nVAL = 1\n', encoding="utf-8")
+    rep_without = engine.adjudicate("外部仓库更新", diff, repo_root=repo_without)
+    assert rep_without.verdict == Verdict.MERGE
+    assert "## 技术栈边界样例附录（SSOT 动态挂载）" not in rep_without.prompt_bundle_markdown
 
 
 def test_t5_match_case_sample_hardcoding_rejected(tmp_path: Path) -> None:

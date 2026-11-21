@@ -13,6 +13,7 @@ Targeting:
 
 from __future__ import annotations
 
+from pathlib import Path
 import time
 
 import pytest
@@ -22,6 +23,7 @@ from harness.adjudication.baseline_modeler import (
     BaselineModeler,
     CounterfactualBaseline,
 )
+from harness.adjudication.contract_validator import validate_review_contract
 from harness.adjudication.formatter import InvertedPyramidFormatter
 from harness.adjudication.surgical_blades import (
     BladeResult,
@@ -360,22 +362,42 @@ class TestBlade4StopLossReports:
         res = evaluator.evaluate(task_spec, diff, baseline)[0]
         assert res.passed is False
 
+    def test_stop_loss_new_spec_term_requires_counterexample_block(self) -> None:
+        no_block_spec = (
+            "## 摘要\n\n架构假设证伪，上报受阻熔断。\n\n"
+            "- **关联事项**：无\n"
+            "- **根因状态**：`受阻熔断汇报`\n"
+        )
+        baseline_bad = BaselineModeler().model_baseline(no_block_spec)
+        assert "熔断停手汇报未提供最小复现反例代码" in baseline_bad.contract_defects
+
+        with_block_spec = (
+            no_block_spec
+            + "\n<details>\n<summary>附：最小复现反例与现场证据</summary>\n\n"
+            "```python\nassert reproduce() == 'fail'\n```\n</details>\n"
+        )
+        baseline_ok = BaselineModeler().model_baseline(with_block_spec)
+        assert "熔断停手汇报未提供最小复现反例代码" not in baseline_ok.contract_defects
+
 
 class TestInvertedPyramidTopThreeLines:
-    """Format assertions: top 3 lines must strictly be title, verdict, fatal cause."""
+    """Format assertions: top lines, zero-gap section numbering, and Review contract round-trip."""
 
     @pytest.mark.parametrize(
-        "verdict", [Verdict.REJECT_REFACTOR, Verdict.HOLD, Verdict.MERGE]
+        "verdict",
+        [Verdict.REJECT_REFACTOR, Verdict.HOLD, Verdict.COMMENT, Verdict.MERGE],
     )
     def test_top_three_lines_exact_format(self, verdict: Verdict) -> None:
         formatter = InvertedPyramidFormatter()
+        is_passing = verdict in (Verdict.MERGE, Verdict.COMMENT)
         blades = [
             BladeResult(
                 blade=BladeType.ROOT_CAUSE,
-                passed=(verdict == Verdict.MERGE),
-                score=1.0 if verdict == Verdict.MERGE else 0.0,
-                observations=(),
-                fatal_cause="数据源头缺失兜底" if verdict != Verdict.MERGE else None,
+                passed=is_passing,
+                score=1.0 if is_passing else 0.0,
+                observations=("数据源头未收口至公共层",) if not is_passing else (),
+                fatal_cause="数据源头缺失兜底" if not is_passing else None,
+                remediation="在公共源头统一校验" if not is_passing else None,
             )
         ]
         output = formatter.format(
@@ -387,22 +409,176 @@ class TestInvertedPyramidTopThreeLines:
             fatal_cause="核心致命因果链点破",
         )
         lines = [line.strip() for line in output.strip().splitlines() if line.strip()]
-        assert len(lines) >= 3
+        assert len(lines) >= 4
         assert lines[0] == "# PR 审查报告"
-        assert lines[1].startswith("- **评审结论**：")
-        if verdict == Verdict.REJECT_REFACTOR:
-            assert "`驳回重构`" in lines[1]
-        elif verdict == Verdict.HOLD:
-            assert "`暂缓合并`" in lines[1]
-        else:
-            assert "`准予合并`" in lines[1]
-        assert lines[2] == "- **核心结论**：核心致命因果链点破"
+        assert lines[1] == "- **审查对象**：本地变更"
+        assert lines[2].startswith("- **评审结论**：")
+        expected_label = {
+            Verdict.REJECT_REFACTOR: "`驳回重构`",
+            Verdict.HOLD: "`暂缓合并`",
+            Verdict.COMMENT: "`早期意见`",
+            Verdict.MERGE: "`准予合并`",
+        }[verdict]
+        assert expected_label in lines[2]
+        assert lines[3] == "- **核心结论**：核心致命因果链点破"
+        assert "- **核心整改方向**：" not in output
         assert "## 1. 架构与路线评审" in output
-        if verdict == Verdict.MERGE:
-            assert "## 2. 阻断问题清单" not in output
-        else:
+        assert "file:///" not in output
+        assert "待整改模块核心变更点" not in output
+
+        if verdict == Verdict.HOLD:
             assert "## 2. 阻断问题清单" in output
             assert "## 3. 复审验收标准" in output
+            assert "- **测试缺口**：" in output
+        elif verdict == Verdict.REJECT_REFACTOR:
+            assert "- **宏观驳回证据**：" in output
+            assert "- **更简等价方案草图**：" in output
+            assert "- **原方案代价对比**：" in output
+            assert "## 2. 阻断问题清单" not in output
+            assert "## 2. 复审验收标准" in output
+            assert "## 3. 复审验收标准" not in output
+            assert "复现对比" not in output
+            assert "测试缺口" not in output
+        else:
+            assert "## 2. 阻断问题清单" not in output
+            assert "## 2. 复审验收标准" not in output
+            assert "## 3. 复审验收标准" not in output
+
+        # Every formatter state must round-trip cleanly through validate_review_contract
+        review_check = validate_review_contract(output)
+        assert review_check.valid is True and review_check.issues == ()
+
+    def test_formatter_strips_file_uri_links_case_insensitive_and_relativizes(self) -> None:
+        formatter = InvertedPyramidFormatter()
+        blades = [
+            BladeResult(
+                blade=BladeType.ROOT_CAUSE,
+                passed=False,
+                score=0.5,
+                observations=("见 [loader.py](FILE:///home/square/harness/config/loader.py)",),
+                fatal_cause="[P1] 引用了 FILE:///home/square/harness/config/loader.py#L10",
+                remediation="改为相对路径 harness/config/loader.py",
+                severity="P1",
+            )
+        ]
+        out = formatter.format(
+            task_spec="路径格式校验",
+            pr_diff="diff --git a/harness/config/loader.py b/harness/config/loader.py\n+x=1\n",
+            baseline=None,
+            blade_evaluations=blades,
+            verdict=Verdict.HOLD,
+            fatal_cause="[P1] 绝对文件链接污染",
+            repo_root="/home/square",
+        )
+        assert "file:///" not in out.lower()
+        assert "home/square" not in out
+        assert "harness/config/loader.py#L10" in out
+        assert validate_review_contract(out).valid is True
+
+    def test_formatter_relativizes_without_repo_root_and_strips_bare_file_scheme(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.chdir(tmp_path)
+        formatter = InvertedPyramidFormatter()
+        out = formatter.format(
+            task_spec="无 repo_root 路径脱敏",
+            pr_diff="diff --git a/other.py b/other.py\n+x=1\n",
+            baseline=None,
+            blade_evaluations=[],
+            verdict=Verdict.HOLD,
+            fatal_cause=(
+                "禁止使用 FILE:// 与 `file:///` 协议（见 file:///home/square/harness/config/loader.py，"
+                "file:///home/square/README.md 及 file:///home/alice/myrepo/src/app.py）"
+            ),
+            repo_root=None,
+        )
+        assert "file://" not in out.lower()
+        assert "home/square" not in out
+        assert "harness/config/loader.py" in out
+        assert "README.md" in out
+        assert "src/app.py" in out
+        assert validate_review_contract(out).valid is True
+
+    def test_review_contract_validator_hold_empty_observations_and_negative_cases(self) -> None:
+        formatter = InvertedPyramidFormatter()
+        # HOLD with observations=() must still emit all 5 mandatory keys and pass validation
+        empty_obs_blade = [
+            BladeResult(
+                blade=BladeType.ROOT_CAUSE,
+                passed=False,
+                score=0.5,
+                observations=(),
+                fatal_cause="[P1] 缺少源头校验",
+                remediation="在源头补充校验",
+                severity="P1",
+            )
+        ]
+        hold_empty_obs = formatter.format(
+            task_spec="任务",
+            pr_diff="diff --git a/app/core.py b/app/core.py\n+x=1\n",
+            baseline=None,
+            blade_evaluations=empty_obs_blade,
+            verdict=Verdict.HOLD,
+            fatal_cause="[P1] 缺少源头校验",
+        )
+        assert "- **复现对比**：" in hold_empty_obs
+        assert "- **测试缺口**：" in hold_empty_obs
+        assert validate_review_contract(hold_empty_obs).valid is True
+
+        # Reject report with legacy section jump ## 1 -> ## 3 & unexpected top key -> FAIL
+        bad_jump = (
+            "# PR 审查报告\n"
+            "- **评审结论**：`驳回重构`\n"
+            "- **核心结论**：方向偏离\n"
+            "- **核心整改方向**：多余首屏字段\n\n"
+            "## 1. 架构与路线评审\n\n"
+            "- **宏观驳回证据**：\n"
+            "  - **更简等价方案草图**：方案 A\n"
+            "  - **原方案代价对比**：代价过高\n\n"
+            "## 3. 复审验收标准\n\n"
+            "- [ ] 重构闭环\n"
+        )
+        res_jump = validate_review_contract(bad_jump)
+        assert res_jump.valid is False
+        assert {"unexpected_field", "section_numbering"} <= {i.code for i in res_jump.issues}
+
+        # HOLD missing 复现对比 & 测试缺口 + FILE:/// leak -> FAIL
+        bad_hold = (
+            "# PR #5 审查报告\n"
+            "- **审查对象**：PR #5 (head `abc1234`, base `def5678`)\n"
+            "- **评审结论**：`暂缓合并`\n"
+            "- **核心结论**：存在阻断项\n\n"
+            "## 1. 架构与路线评审\n\n方向成立。\n\n"
+            "## 2. 阻断问题清单\n\n"
+            "### [P1-1] 缺少边界处理\n\n"
+            "- **代码位置**：FILE:///home/square/a.py\n"
+            "- **问题本质**：未处理空输入\n"
+            "- **修复方案**：补充空输入分支\n\n"
+            "## 3. 复审验收标准\n\n"
+            "- [ ] 补齐测试\n"
+        )
+        res_hold = validate_review_contract(bad_hold)
+        assert res_hold.valid is False
+        assert {"file_uri", "missing_field"} <= {i.code for i in res_hold.issues}
+
+        # Valid numbered PR review report with 审查对象 -> PASS
+        good_numbered = (
+            "# PR #5 审查报告\n"
+            "- **审查对象**：PR #5 (head `abc1234`, base `def5678`)\n"
+            "- **评审结论**：`准予合并`\n"
+            "- **核心结论**：架构与测试全部闭环\n\n"
+            "## 1. 架构与路线评审\n\n设计简洁统一。\n\n"
+            "## 附：非阻断建议（P2）\n\n"
+            "- `harness/a.py#L10`：可提取公共常量\n"
+        )
+        assert validate_review_contract(good_numbered).valid is True
+        # Backticked real local file:// path in review report must also fail with file_uri
+        bad_backtick_review = good_numbered.replace(
+            "`harness/a.py#L10`",
+            "`file:///home/square/harness/a.py#L10`",
+        )
+        res_bt_rev = validate_review_contract(bad_backtick_review)
+        assert res_bt_rev.valid is False and "file_uri" in {i.code for i in res_bt_rev.issues}
 
 
 class TestAdversarialEdgeCases:

@@ -22,6 +22,16 @@ from harness.foundation.exceptions import (
     GateViolationError,
     HarnessError,
 )
+from harness.foundation.markdown_scan import (
+    ScannedMarkdownLine,
+    extract_single_backtick_spans,
+    has_fenced_details_block,
+    scan_markdown_document,
+    split_markdown_table_row_raw,
+    strip_inline_code_spans,
+    strip_markdown_html_comments,
+    unescape_markdown_table_cell,
+)
 from harness.foundation.types import (
     AdjudicationReport,
     AntiPatternCase,
@@ -64,9 +74,10 @@ class TestDomainEnums:
         expected = {
             "REJECT_REFACTOR": "reject_refactor",
             "HOLD": "hold",
+            "COMMENT": "comment",
             "MERGE": "merge",
         }
-        assert len(Verdict) == 3
+        assert len(Verdict) == 4
         for name, value in expected.items():
             assert Verdict[name].value == value
 
@@ -345,3 +356,107 @@ class TestAtomicIO:
         # Verify no .tmp files leaked in directory
         tmp_files = list(tmp_path.glob("*.tmp*"))
         assert len(tmp_files) == 0
+
+
+class TestMarkdownScanPrimitives:
+    """Test CommonMark-aware L0 markdown lexical scanning primitives."""
+
+    def test_strip_inline_code_spans_escapes_and_exact_backtick_runs(self) -> None:
+        # Escaped backticks must NOT open code spans (checked BEFORE unescaping)
+        assert strip_inline_code_spans(r"keep \`<占位符>\` literal") == r"keep \`<占位符>\` literal"
+        assert strip_inline_code_spans(r"double \\`code` stripped") == r"double \\ stripped"
+        assert strip_inline_code_spans(r"triple \\\`not_code` stays") == r"triple \\\`not_code` stays"
+        # Backslash inside code span is literal in CommonMark
+        assert strip_inline_code_spans(r"`code\` after") == " after"
+        # Exact run-length matching: unclosed single backtick does not match double backticks
+        assert strip_inline_code_spans("unclosed `<!-- real") == "unclosed `<!-- real"
+        assert strip_inline_code_spans("``a`` <!-- bare --> ``b``") == " <!-- bare --> "
+        assert strip_inline_code_spans("`` `<!--` `` ok") == " ok"
+        assert strip_inline_code_spans("```a``b``") == "```a"
+        assert extract_single_backtick_spans("A `<占位符>` B `` `<忽略>` `` C \\`<转义>`") == ("<占位符>",)
+
+    def test_scan_markdown_document_fences_and_multiline_html_comments(self) -> None:
+        doc = (
+            "说明 `<!--` 起始符。\n"
+            "\n"
+            "## 1. 正常章节\n"
+            "\n"
+            "说明 `-->` 闭合符。\n"
+            "<!--\n"
+            "```\n"
+            "## 注释内假章节\n"
+            "-->\n"
+            "## 2. 注释后真实章节\n"
+            "~~~markdown\n"
+            "<!-- 围栏内注释 -->\n"
+            "## 围栏内假章节\n"
+            "~~~\n"
+            "````markdown\n"
+            "```\n"
+            "still fenced\n"
+            "````\n"
+        )
+        scanned = scan_markdown_document(doc)
+        assert all(isinstance(ln, ScannedMarkdownLine) for ln in scanned)
+        # Cross-paragraph inline-code `<!--` ... `-->` must NOT swallow ## 1
+        assert scanned[0].has_html_comment is False and scanned[0].in_html_comment is False
+        assert scanned[2].text_no_comment == "## 1. 正常章节" and scanned[2].in_html_comment is False
+        assert scanned[4].in_html_comment is False
+        # Real multiline comment hides inner fence and heading; fence inside comment does not open
+        assert scanned[5].has_html_comment is True and scanned[5].in_html_comment is True
+        assert scanned[6].in_fence is False and scanned[6].in_html_comment is True
+        assert scanned[7].in_html_comment is True and scanned[7].text_no_comment == ""
+        assert scanned[8].in_html_comment is True
+        # Heading immediately after comment closes is visible
+        assert scanned[9].in_html_comment is False and scanned[9].text_no_comment == "## 2. 注释后真实章节"
+        # Tilde fence protects inner comment and heading
+        assert scanned[10].in_fence is True and scanned[11].in_fence is True
+        assert scanned[11].has_html_comment is False and scanned[12].in_fence is True
+        # 4-backtick outer fence is not closed by 3-backtick inner line
+        assert scanned[14].in_fence is True and scanned[15].in_fence is True and scanned[16].in_fence is True
+
+        stripped = strip_markdown_html_comments(doc)
+        assert "## 1. 正常章节" in stripped
+        assert "## 注释内假章节" not in stripped
+        assert "## 2. 注释后真实章节" in stripped
+        assert "<!-- 围栏内注释 -->" in stripped
+
+    def test_split_table_row_raw_and_details_fenced_blocks(self) -> None:
+        # Unclosed backtick must not swallow subsequent pipes; escaped backtick is not code
+        assert split_markdown_table_row_raw("| `unclosed | cell2 | cell3 |") == ["`unclosed", "cell2", "cell3"]
+        assert split_markdown_table_row_raw(r"| \`<占位符>\` | a \| b | tail \\|") == [
+            r"\`<占位符>\`",
+            r"a \| b",
+            r"tail \\",
+        ]
+        assert split_markdown_table_row_raw("| `` `a | b` `` | `x | y` | ok |") == [
+            "`` `a | b` ``",
+            "`x | y`",
+            "ok",
+        ]
+        assert unescape_markdown_table_cell(r"a \| b") == "a | b"
+        assert unescape_markdown_table_cell(r"tail \\") == "tail \\"
+        assert unescape_markdown_table_cell(r"`keep \| inside` and \| out") == r"`keep \| inside` and | out"
+        # CommonMark §2.4: non-punctuation backslashes (Windows paths / regex) must be preserved
+        assert split_markdown_table_row_raw(r"| C:\temp\foo | \d+\n | a \| b |") == [
+            r"C:\temp\foo",
+            r"\d+\n",
+            r"a \| b",
+        ]
+        assert unescape_markdown_table_cell(r"C:\temp\foo") == r"C:\temp\foo"
+        assert unescape_markdown_table_cell(r"\d+\n\w+") == r"\d+\n\w+"
+
+        valid_details = "<details>\n<summary>反例</summary>\n\n```python\nassert 1 == 2\n```\n</details>\n"
+        tilde_details = "<details>\n<summary>反例</summary>\n\n~~~text\nerror output\n~~~\n</details>\n"
+        empty_fence = "<details>\n<summary>反例</summary>\n\n```python\n```\n</details>\n"
+        fenced_example = "````markdown\n" + valid_details + "````\n"
+        inline_code_tags = "请用 `<details>` 包裹：\n\n```python\nprint(1)\n```\n\n结束用 `</details>`。\n"
+        valid_then_empty = (
+            "<details>\n<summary>反例</summary>\n\n```python\nprint(1)\n```\n\n```\n```\n</details>\n"
+        )
+        assert has_fenced_details_block(valid_details) is True
+        assert has_fenced_details_block(tilde_details) is True
+        assert has_fenced_details_block(empty_fence) is False
+        assert has_fenced_details_block(fenced_example) is False
+        assert has_fenced_details_block(inline_code_tags) is False
+        assert has_fenced_details_block(valid_then_empty) is True

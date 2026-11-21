@@ -215,31 +215,30 @@ def test_t2_f2_bva_class_named_after_sample(
     sandbox_env: Any,
     harness_api: Any,
 ) -> None:
-    """F2.BVA.3: Blade 2 rejects blurred-responsibility docstring while allowing single-char '和'."""
+    """F2.BVA.3: Blade 2 rejects missing module docstring while allowing non-empty conjunction wording."""
     sandbox_env.write_file(
-        "actions/blurred.py",
-        '"""处理订单结算以及推送消息。"""\n\ndef execute():\n    return 1\n',
+        "actions/missing_doc.py",
+        "def execute():\n    return 1\n",
     )
-    blurred_diff = (
-        "diff --git a/actions/blurred.py b/actions/blurred.py\n"
+    missing_diff = (
+        "diff --git a/actions/missing_doc.py b/actions/missing_doc.py\n"
         "new file mode 100644\n"
         "--- /dev/null\n"
-        "+++ b/actions/blurred.py\n"
-        "@@ -0,0 +1,4 @@\n"
-        '+"""处理订单结算以及推送消息。"""\n'
+        "+++ b/actions/missing_doc.py\n"
+        "@@ -0,0 +1,2 @@\n"
         "+def execute():\n"
         "+    return 1\n"
     )
     engine_cls = harness_api.adjudication_engine_cls
     engine = engine_cls()
     bad_report = engine.adjudicate(
-        "规范动作模块职责", blurred_diff, repo_root=sandbox_env.root_dir
+        "规范动作模块职责", missing_diff, repo_root=sandbox_env.root_dir
     )
     assert bad_report.verdict == Verdict.REJECT_REFACTOR
 
     sandbox_env.write_file(
         "actions/clean_handler.py",
-        '"""计算订单折扣和税费。"""\n\ndef execute():\n    return 1\n',
+        '"""计算订单折扣以及税费，兼顾和校验。"""\n\ndef execute():\n    return 1\n',
     )
     clean_diff = (
         "diff --git a/actions/clean_handler.py b/actions/clean_handler.py\n"
@@ -247,7 +246,7 @@ def test_t2_f2_bva_class_named_after_sample(
         "--- /dev/null\n"
         "+++ b/actions/clean_handler.py\n"
         "@@ -0,0 +1,4 @@\n"
-        '+"""计算订单折扣和税费。"""\n'
+        '+"""计算订单折扣以及税费，兼顾和校验。"""\n'
         "+def execute():\n"
         "+    return 1\n"
     )
@@ -379,7 +378,7 @@ def test_t2_f3_bva_pr_integrity_row_partial_admission(
     engine = engine_cls()
     pr_text = sample_spec_snippets["pr_contract_valid"]
     evasive_pr = pr_text.replace(
-        "- **未覆盖项与保留分支**：远程 URL 配置拉取维持独立下载器职责，不在本地加载器覆盖",
+        "- **未覆盖项与保留分支**：无（本地加载入口已全部闭环，远程 URL 配置拉取维持独立下载器职责）",
         "- **未覆盖项与保留分支**：部分场景待后续补充",
     )
     diff_text = (
@@ -709,17 +708,26 @@ def test_t2_f5_bva_command_with_no_decision_value(
 def test_t2_f5_bva_post_verification_extra_read(
     harness_api: Any,
 ) -> None:
-    """F5.BVA.4: Intercepts unprompted file re-read immediately following a passing targeted test."""
-    interceptor_cls = harness_api.command_interceptor_cls
-    interceptor = interceptor_cls()
-    ctx = ExecutionContext(
+    """F5.BVA.4: Allows legitimate post-test source reads while still blocking duplicate reruns & hashes."""
+    interceptor = harness_api.command_interceptor_cls()
+    read_ctx = ExecutionContext(
         command="cat harness/config/loader.py",
         working_dir=str(_REPO_ROOT),
         modified_files=(),
         history_commands=("pytest tests/unit/test_config.py",),
     )
-    res = interceptor.intercept(ctx.command, ctx)
-    assert res.status in (GateStatus.INTERCEPT_WITH_QUESTION, GateStatus.BLOCK)
+    read_res = interceptor.intercept(read_ctx.command, read_ctx)
+    assert read_res.status in (GateStatus.ALLOW, GateStatus.FAST_PATH)
+
+    dup_ctx = ExecutionContext(
+        command="pytest tests/unit/test_config.py",
+        working_dir=str(_REPO_ROOT),
+        modified_files=(),
+        history_commands=("pytest tests/unit/test_config.py",),
+    )
+    dup_res = interceptor.intercept(dup_ctx.command, dup_ctx)
+    assert dup_res.status == GateStatus.INTERCEPT_WITH_QUESTION
+    assert dup_res.matched_rule == "duplicate_verification_check"
 
 
 def test_t2_f5_bva_boundary_between_real_and_hypothetical(
@@ -767,13 +775,21 @@ def test_t2_f5_bva_boundary_between_real_and_hypothetical(
     assert focused_res.status in (GateStatus.ALLOW, GateStatus.FAST_PATH)
     assert focused_res.question is None
 
-    blind_read_ctx = ExecutionContext(
+    source_read_ctx = ExecutionContext(
         command="cat harness/config/loader.py",
         working_dir=str(_REPO_ROOT),
         modified_files=(),
         history_commands=("pytest tests/unit/test_config.py -k test_empty",),
     )
-    blind_res = interceptor.intercept(blind_read_ctx.command, blind_read_ctx)
-    assert blind_res.status == GateStatus.INTERCEPT_WITH_QUESTION
-    assert blind_res.matched_rule == "post_verification_extra_read"
-    assert blind_res.motivation == BadMotivationType.DEFENSIVE_ANXIETY
+    assert interceptor.intercept(source_read_ctx.command, source_read_ctx).status == GateStatus.ALLOW
+
+    hash_ctx = ExecutionContext(
+        command="sha256sum harness/config/loader.py",
+        working_dir=str(_REPO_ROOT),
+        modified_files=(),
+        history_commands=("pytest tests/unit/test_config.py -k test_empty",),
+    )
+    hash_res = interceptor.intercept(hash_ctx.command, hash_ctx)
+    assert hash_res.status == GateStatus.INTERCEPT_WITH_QUESTION
+    assert hash_res.matched_rule == "purposeless_hash_check"
+    assert hash_res.motivation == BadMotivationType.DEFENSIVE_ANXIETY

@@ -16,7 +16,7 @@ from harness.rules.engine import ArchitectureRule, ModuleContext, ProjectContext
 
 _QUOTA_RE = re.compile(r"Total:\s*Exactly\s+\d+\s+tests", re.IGNORECASE)
 _EPHEMERAL_STEM_RE = re.compile(r"(?:^|_)(?:m\d+|it\d+|chal\d*|challenger|phase\d+|round\d+|blindspots?|probes?|tmp|temp)(?:_|$)", re.IGNORECASE)
-_DOC_NAMES_RE = re.compile(r"(?:^|[/\\])(?:specs[/\\][^/\\\s]+\.md|AGENTS\.md|CLAUDE\.md|README\.md)$", re.IGNORECASE)
+_DOC_NAMES_RE = re.compile(r"(?:^|[/\\])(?:specs[/\\](?:[^/\\\s]+[/\\])*[^/\\\s]+\.md|AGENTS\.md|CLAUDE\.md|README\.md|PROJECT\.md)$", re.IGNORECASE)
 _PATH_SEPS = "/\\"
 _ALLOW_PRIV_IMPORT_TOP = frozenset({"tests", "test", "pytest", "_pytest", "unittest", "__future__"})
 _ALLOW_PRIV_CALL_RECV = frozenset({"self", "cls", "sys", "os", "pytest", "monkeypatch"})

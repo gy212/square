@@ -4,6 +4,11 @@ from __future__ import annotations
 
 from harness.cli.bootstrap import build_hook_command, init_project
 from harness.cli.check_runner import run_baseline, run_check
+from harness.cli.contract_runner import (
+    format_contract_result_json,
+    format_contract_result_text,
+    run_contract_check,
+)
 from harness.cli.hook_session import (
     SESSION_DIR,
     is_verification_command,
@@ -41,6 +46,8 @@ __all__ = [
     "SESSION_DIR",
     "build_hook_command",
     "evaluate_hook_stdin",
+    "format_contract_result_json",
+    "format_contract_result_text",
     "init_project",
     "is_verification_command",
     "load_session_history",
@@ -51,6 +58,7 @@ __all__ = [
     "run_case_export",
     "run_case_list",
     "run_check",
+    "run_contract_check",
     "run_review",
     "save_session_history",
     "scan_workspace_state",

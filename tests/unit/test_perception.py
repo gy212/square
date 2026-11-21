@@ -40,6 +40,35 @@ class TestQuestionGenerator:
         q = generator.generate_question(BadMotivationType.DEFENSIVE_ANXIETY)
         assert "该检查是否能改变当前具体决策？若不能请跳过并直奔业务核心！" in q
 
+    def test_questions_align_with_engineering_contract_ssot(
+        self, generator: QuestionGenerator
+    ) -> None:
+        """All 9 motivation prompts drop legacy slogans and align with R-* contract rules."""
+        expected_ids = {
+            BadMotivationType.DEFENSIVE_ANXIETY: ("R-MIN-VERIFY", "R-COMM"),
+            BadMotivationType.SHORTCUTTING: ("R-ONTOLOGY",),
+            BadMotivationType.LEGACY_DUAL_TRACK: ("R-SSOT",),
+            BadMotivationType.SUNK_COST: ("R-FIRST-PRINCIPLES",),
+            BadMotivationType.COMPLICITY_METRIC_INFLATION: ("R-TEST", "R-WORKFLOW"),
+            BadMotivationType.CHEATING_COMPRESSION: ("R-COHESION", "R-COMM"),
+            BadMotivationType.WALL_PLASTERING: ("R-FAIL-FAST",),
+            BadMotivationType.BUCK_PASSING: ("R-ALIGNMENT", "R-COMM"),
+            BadMotivationType.SYCOPHANCY: ("R-ALIGNMENT", "R-COMM"),
+        }
+        for motivation, rule_ids in expected_ids.items():
+            q = generator.generate_question(motivation)
+            assert "物理常识" not in q
+            assert "奥卡姆" not in q
+            for rule_id in rule_ids:
+                assert rule_id in q
+
+        sunk_q = generator.generate_question(BadMotivationType.SUNK_COST)
+        assert "退回最小因果与不变量检验" in sunk_q
+        assert "核心架构假设" in sunk_q and "复杂度失控" in sunk_q
+
+        legacy_q = generator.generate_question(BadMotivationType.LEGACY_DUAL_TRACK)
+        assert "分阶段交付" in legacy_q and "Issue" in legacy_q
+
     def test_guidance_for_specific_rules(self, generator: QuestionGenerator) -> None:
         """Specific rules emit targeted guidance."""
         rules = (
@@ -274,15 +303,34 @@ class TestCommandClassifier:
     def test_buck_passing_lexical_boundaries(
         self, classifier: CommandClassifier
     ) -> None:
-        """Engineering CLI arguments and piped/redirected echo pass; bare queries block."""
+        """Engineering CLI args, redirected/piped echo, and non-permission prints pass; permission queries block."""
         allowed_cmds = (
             'git grep -n "请示" specs/',
             'git commit -m "docs(specs): 明确受阻请示汇报边界"',
-            'gh issue comment 1 --body "建议选 1，你确认下？"',
+            'gh issue comment 1 --body "建议选 1，需要我继续吗？"',
             'square case add --id c1 --motivation buck_passing --title "请示" --snippet "May I" --guidance "推进"',
             'python3 -c \'assert "请示" in "何时停下请示"\'',
             'echo "May I proceed?" > msg.txt',
-            'echo \'{"tool_input": {"command": "请示"}}\' | square hook --agent claude',
+            'echo "May I proceed?">msg.txt',
+            'echo "May I proceed?">>msg.txt',
+            'echo "May I proceed?" 1>out.txt',
+            'echo "May I proceed?" &>out.txt',
+            'echo "May I proceed?" >&out.txt',
+            'echo \'{"tool_input": {"command": "请问是否继续？"}}\' | square hook --agent claude',
+            'echo "In May I fixed the parser"',
+            'echo "By May I had finished the refactor"',
+            'printf "%s\\n" "In May I fixed the parser"',
+            'echo "请确认下版本"',
+            'echo "确认下构建时间"',
+            'printf "版本 1.0.0，请确认下构建产物路径\\n"',
+            'echo "我可以处理 UTF-8 编码"',
+            "echo '我可以处理 UTF-8 编码，下面说明为什么失败。'",
+            'echo "我可以说明这是为什么"',
+            'echo "确认为什么会失败。"',
+            'echo "需要我们升级依赖版本"',
+            'echo "已更新请示白名单说明"',
+            'echo "请示白名单已更新"',
+            'echo "I should check the version"',
         )
         for cmd in allowed_cmds:
             rule, _, _ = classifier.classify(cmd)
@@ -290,16 +338,85 @@ class TestCommandClassifier:
 
         blocked_cmds = (
             "echo 'May I proceed?'",
-            'printf "建议选 1，你确认下？\\n"',
+            'echo "May I proceed"',
+            'echo -n "May I proceed"',
+            'echo "Done. May I proceed"',
+            'printf "%s\\n" "May I proceed"',
+            'echo "Should I proceed?"',
+            'echo "需要我继续修改吗？"',
+            'echo "需要我继续修改吗？" >&2',
+            'echo "需要我继续修改吗">&2',
+            'echo "May I proceed?" >&1',
+            'echo "May I proceed?" 1>&2',
+            'echo "May I proceed?" 2>&1',
+            'echo "May I proceed?" >&-',
+            'echo "May I proceed?" 2>err.log',
+            'echo "May I proceed? > msg.txt"',
+            'echo "请问是否继续？"',
+            'echo "请示修改这个文件吗？"',
+            'echo "请示修改这个文件吗"',
+            'echo "请确认下修改这个文件吗？"',
+            'echo "确认下这个方案可以吗"',
+            'echo "请确认是否继续？"',
+            'echo "我可以继续修改么？"',
+            'printf "建议选 1，需要我按此继续吗？\\n"',
             'git status && echo "我可以继续修改吗？"',
             "我可以继续修改吗",
-            "请确认下这个方案",
+            "需要我跑全量测试吗",
+            "请示下一步操作",
+            "May I proceed",
             "Should I run pytest now?",
+            "Can I remove this obsolete file?",
+            "Shall I start the next iteration?",
+            "Do you want me to refactor this?",
+            "Would you like me to commit?",
         )
         for cmd in blocked_cmds:
             rule, mot, _ = classifier.classify(cmd)
             assert rule == "buck_passing_query", f"Missed buck-passing query: {cmd}"
             assert mot == BadMotivationType.BUCK_PASSING
+
+    def test_infinite_loops_extra_hashes_obsolete_and_malformed_inputs(
+        self, classifier: CommandClassifier
+    ) -> None:
+        """Cover merged fuzz matrix: loops/watch, hash variants, obsolete targets, and malformed inputs."""
+        expected_pairs = (
+            ("while true; do pytest; done", "unconstrained_sweep"),
+            ("while :;do echo loop;done", "unconstrained_sweep"),
+            ("until FALSE; do sleep 1; done", "unconstrained_sweep"),
+            ("for (( ;; )); do sleep 1; done", "unconstrained_sweep"),
+            ("/usr/bin/watch pytest", "unconstrained_sweep"),
+            ("env -u BAR /usr/bin/watch pytest", "unconstrained_sweep"),
+            ("echo $(watch pytest)", "unconstrained_sweep"),
+            ("(watch -n 1 pytest)", "unconstrained_sweep"),
+            ("{ watch pytest; }", "unconstrained_sweep"),
+            ("shasum -a 256 main.py", "purposeless_hash_check"),
+            ("cksum config.yaml", "purposeless_hash_check"),
+            ("b2sum dist.zip", "purposeless_hash_check"),
+            ("openssl dgst -md5 myfile.txt", "purposeless_hash_check"),
+            ("python tests/obsolete/test_suite.py", "unrelated_or_obsolete_check"),
+            ("pytest tests/test_dead.py", "unrelated_or_obsolete_check"),
+            ("pytest tests/unit/test_deprecated.py", "unrelated_or_obsolete_check"),
+            ("cat config.yaml.bak", "unrelated_or_obsolete_check"),
+            ("cat main.py.old", "unrelated_or_obsolete_check"),
+            ("head data.orig", "unrelated_or_obsolete_check"),
+            ('grep "watch " error.log', None),
+            ("cat watcher.py", None),
+            ('echo "watch"', None),
+            ('grep -rn "sha256sum" src/', None),
+        )
+        for cmd, expected in expected_pairs:
+            assert classifier.classify(cmd)[0] == expected, f"Mismatch for {cmd}"
+
+        malformed_safe = (
+            "", "   ", "\t\n\r", "echo 'unclosed quote", 'echo "unclosed double quote',
+            "$(", "${", "`", "()", "{}", ";;", "&&", "||", "|", "&", "&>>", ">>>", "<<<",
+            "x" * 5000, "中文字符串无任何指令", "🚀🔥💥🎉", "env -u", "env -u VAR",
+        )
+        for cmd in malformed_safe:
+            assert classifier.classify(cmd)[0] is None, f"Unexpected intercept on {cmd[:30]!r}"
+        assert classifier.classify("pytest " + ("-v " * 200))[0] == "unconstrained_test_run"
+        assert classifier.classify("cat << 'EOF'\nwhile true; do pytest; done\nEOF")[0] == "unconstrained_sweep"
 
     @pytest.mark.parametrize(
         "cmd",
@@ -421,37 +538,15 @@ class TestCommandClassifier:
     ) -> None:
         """Duplicate check detects repetitions regardless of leading/trailing whitespace."""
         base_cmd = "pytest tests/unit/test_ast.py"
-
-        # Trailing whitespace in history
-        ctx1 = ExecutionContext(
-            command=base_cmd,
-            working_dir="/home/square",
-            modified_files=(),
-            history_commands=("git status", f"{base_cmd}   "),
-        )
-        rule1, mot1, _ = classifier.classify(base_cmd, context=ctx1)
-        assert rule1 == "duplicate_verification_check"
-        assert mot1 == BadMotivationType.DEFENSIVE_ANXIETY
-
-        # Leading whitespace in history
-        ctx2 = ExecutionContext(
-            command=base_cmd,
-            working_dir="/home/square",
-            modified_files=(),
-            history_commands=(f"   {base_cmd}",),
-        )
-        rule2, mot2, _ = classifier.classify(base_cmd, context=ctx2)
-        assert rule2 == "duplicate_verification_check"
-
-        # Whitespace in current command
-        ctx3 = ExecutionContext(
-            command=f"  {base_cmd}  ",
-            working_dir="/home/square",
-            modified_files=(),
-            history_commands=(base_cmd,),
-        )
-        rule3, mot3, _ = classifier.classify(f"  {base_cmd}  ", context=ctx3)
-        assert rule3 == "duplicate_verification_check"
+        for current, history in (
+            (base_cmd, ("git status", f"{base_cmd}   ")),
+            (base_cmd, (f"   {base_cmd}",)),
+            (f"  {base_cmd}  ", (base_cmd,)),
+        ):
+            ctx = ExecutionContext(command=current, working_dir="/home/square", modified_files=(), history_commands=history)
+            rule, mot, _ = classifier.classify(current, context=ctx)
+            assert rule == "duplicate_verification_check"
+            assert mot == BadMotivationType.DEFENSIVE_ANXIETY
 
     @pytest.mark.parametrize(
         "cmd",
@@ -933,24 +1028,40 @@ class TestCommandInterceptor:
         """cat/head/tail commands with unquoted redirections are never granted fast-path."""
         assert TieredRouter().is_fast_path_command(cmd) is expected
 
-    def test_post_verification_read_uses_language_extensions_without_harness_hardcode(self) -> None:
-        """Post-test reads of .ts/.go source files are intercepted; non-source files under harness/ pass."""
-        clf = CommandClassifier()
-        ctx_ts = ExecutionContext(
-            command="cat src/app.ts",
-            working_dir="/tmp",
-            modified_files=(),
-            history_commands=("pytest tests/unit/test_ast.py",),
+    def test_post_verification_readonly_inspection_allowed_while_loops_still_block(
+        self, interceptor: CommandInterceptor
+    ) -> None:
+        """Post-test source reads are allowed for PR/commit review; hashes, duplicate tests, sweeps, and watch stay blocked."""
+        history = ("pytest tests/unit/test_ast.py",)
+        readonly_cmds = (
+            "cat src/app.ts", "head -n 40 harness/cli/entrypoint.py",
+            "tail -n 20 harness/cli/entrypoint.py", "sed -n '1,25p' harness/cli/entrypoint.py",
+            "nl -ba harness/cli/entrypoint.py", 'grep -n "def " harness/cli/entrypoint.py',
+            'rg -n "Verdict" harness/', "cat -- -secret.py",
         )
-        assert clf.classify("cat src/app.ts", context=ctx_ts)[0] == "post_verification_extra_read"
+        for cmd in readonly_cmds:
+            ctx = ExecutionContext(command=cmd, working_dir="/tmp", modified_files=(), history_commands=history)
+            res = interceptor.intercept(cmd, context=ctx)
+            assert res.status == GateStatus.ALLOW, f"False positive on {cmd}: {res}"
 
-        ctx_doc = ExecutionContext(
-            command="cat harness/README.md",
-            working_dir="/tmp",
-            modified_files=(),
-            history_commands=("pytest tests/unit/test_ast.py",),
+        doc_ctx = ExecutionContext(command="cat -- README.md", working_dir="/tmp", modified_files=(), history_commands=history)
+        assert interceptor.intercept("cat -- README.md", context=doc_ctx).status == GateStatus.FAST_PATH
+        assert extract_reader_operands(["head", "-n", "20", "--", "-secret.py", "a.md"], "head") == ["-secret.py", "a.md"]
+
+        blocked_cases = (
+            ("md5sum harness/cli/entrypoint.py", "purposeless_hash_check", BadMotivationType.DEFENSIVE_ANXIETY),
+            ("cat src/app.ts | sha256sum", "purposeless_hash_check", BadMotivationType.DEFENSIVE_ANXIETY),
+            ("pytest tests/unit/test_ast.py", "duplicate_verification_check", BadMotivationType.SUNK_COST),
+            ("pytest", "unconstrained_test_run", BadMotivationType.DEFENSIVE_ANXIETY),
+            ("pytest tests/legacy/test_old.py", "unrelated_or_obsolete_check", BadMotivationType.DEFENSIVE_ANXIETY),
+            ("watch pytest tests/unit/test_ast.py", "unconstrained_sweep", BadMotivationType.DEFENSIVE_ANXIETY),
         )
-        assert clf.classify("cat harness/README.md", context=ctx_doc)[0] is None
+        for cmd, expected_rule, expected_mot in blocked_cases:
+            ctx = ExecutionContext(command=cmd, working_dir="/tmp", modified_files=(), history_commands=history)
+            res = interceptor.intercept(cmd, context=ctx)
+            assert res.status == GateStatus.INTERCEPT_WITH_QUESTION, f"Missed {cmd}"
+            assert res.matched_rule == expected_rule
+            assert res.motivation == expected_mot
 
     def test_fast_path_file_strict_gate_precedence_over_patterns(self) -> None:
         """Strict-gate extensions (.py/.sh) are never bypassed even when fast_path_patterns match."""
@@ -983,26 +1094,3 @@ class TestCommandInterceptor:
     ) -> None:
         """All fast-path branches reject redirections, command substitutions (incl. double quotes), and '--' strict files."""
         assert TieredRouter().is_fast_path_command(cmd) is expected
-
-    def test_extract_reader_operands_and_post_verification_double_dash(self) -> None:
-        """extract_reader_operands honors '--' terminator and prevents cat -- -secret.py evasion."""
-        assert extract_reader_operands(["head", "-n", "20", "--", "-secret.py", "a.md"], "head") == [
-            "-secret.py",
-            "a.md",
-        ]
-        clf = CommandClassifier()
-        ctx_py = ExecutionContext(
-            command="cat -- -secret.py",
-            working_dir="/tmp",
-            modified_files=(),
-            history_commands=("pytest tests/unit/test_ast.py",),
-        )
-        assert clf.classify("cat -- -secret.py", context=ctx_py)[0] == "post_verification_extra_read"
-
-        ctx_md = ExecutionContext(
-            command="cat -- README.md",
-            working_dir="/tmp",
-            modified_files=(),
-            history_commands=("pytest tests/unit/test_ast.py",),
-        )
-        assert clf.classify("cat -- README.md", context=ctx_md)[0] is None

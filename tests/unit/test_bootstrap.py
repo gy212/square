@@ -70,12 +70,19 @@ class TestBootstrapInitProject:
         assert expected_claude == "square hook --agent claude"
         assert expected_pre.startswith(expected_python)
 
-        for doc_name in ("AGENTS.md", "CLAUDE.md"):
-            content = (tmp_path / doc_name).read_text(encoding="utf-8")
-            assert SQUARE_MARKER_START in content
-            assert SQUARE_MARKER_END in content
-            assert "square check ." in content
-            assert "Communication Contract" in content
+        agents_doc = (tmp_path / "AGENTS.md").read_text(encoding="utf-8")
+        claude_doc = (tmp_path / "CLAUDE.md").read_text(encoding="utf-8")
+        for doc_text in (agents_doc, claude_doc):
+            assert SQUARE_MARKER_START in doc_text and SQUARE_MARKER_END in doc_text
+        for token in (
+            "square check .", "R-COHESION", "R-SSOT", "R-WORKFLOW", "<= 35",
+            "`feat`", "`fix`", "`refactor`", "`perf`", "`docs`", "`test`", "`chore`",
+        ):
+            assert token in agents_doc
+        assert "Square Constraint Engineering Rules" not in agents_doc
+        assert "## 1. 架构变更与清理" not in agents_doc
+        assert "AGENTS.md" in claude_doc and "SSOT" in claude_doc
+        assert "square check ." not in claude_doc and len(claude_doc) < len(agents_doc)
 
         repo_root = Path(__file__).resolve().parents[2]
         sync_dir = tmp_path / "repo_sync"
@@ -110,19 +117,8 @@ class TestBootstrapInitProject:
             (pkg_dir / "__init__.py").write_text("", encoding="utf-8")
 
         for ignored in (
-            "tests",
-            "docs",
-            ".git",
-            ".venv",
-            "venv",
-            "node_modules",
-            "dist",
-            "build",
-            ".tox",
-            ".nox",
-            ".agents",
-            ".claude",
-            "__pycache__",
+            "tests", "docs", ".git", ".venv", "venv", "node_modules", "dist",
+            "build", ".tox", ".nox", ".agents", ".claude", "__pycache__",
         ):
             ignored_dir = tmp_path / ignored
             ignored_dir.mkdir()
@@ -251,6 +247,14 @@ class TestBootstrapInitProject:
         assert first["files"][".agents/hooks.json"] == "updated"
         assert first["files"][".claude/settings.json"] == "updated"
 
+        updated_agents = (tmp_path / "AGENTS.md").read_text(encoding="utf-8")
+        assert updated_agents.startswith("# Team Agents\n\nKeep this header.\n")
+        assert "R-COHESION" in updated_agents
+        updated_claude = (tmp_path / "CLAUDE.md").read_text(encoding="utf-8")
+        assert "# User Intro" in updated_claude and "# Footer" in updated_claude
+        assert "stale" not in updated_claude and "square check ." not in updated_claude
+        assert "AGENTS.md" in updated_claude
+
         claude_data = json.loads(
             (tmp_path / ".claude" / "settings.json").read_text(encoding="utf-8")
         )
@@ -266,41 +270,37 @@ class TestBootstrapInitProject:
         )
 
         second = init_project(tmp_path, force=False)
-        assert second["files"][".harness.json"] == "skipped"
-        assert second["files"]["AGENTS.md"] == "unchanged"
-        assert second["files"]["CLAUDE.md"] == "unchanged"
-        assert second["files"][".agents/hooks.json"] == "unchanged"
-        assert second["files"][".claude/settings.json"] == "unchanged"
+        assert second["files"] == {
+            ".harness.json": "skipped", "AGENTS.md": "unchanged", "CLAUDE.md": "unchanged",
+            ".agents/hooks.json": "unchanged", ".claude/settings.json": "unchanged",
+        }
 
         for doc_name in ("AGENTS.md", "CLAUDE.md"):
             (tmp_path / doc_name).unlink()
         recreated = init_project(tmp_path, force=False)
-        assert recreated["files"]["AGENTS.md"] == "created"
-        assert recreated["files"]["CLAUDE.md"] == "created"
+        assert recreated["files"]["AGENTS.md"] == recreated["files"]["CLAUDE.md"] == "created"
         reentered = init_project(tmp_path, force=False)
-        assert reentered["files"]["AGENTS.md"] == "unchanged"
-        assert reentered["files"]["CLAUDE.md"] == "unchanged"
+        assert reentered["files"]["AGENTS.md"] == reentered["files"]["CLAUDE.md"] == "unchanged"
 
         forced = init_project(tmp_path, force=True)
         assert forced["files"][".harness.json"] == "updated"
-        assert (
-            json.loads((tmp_path / ".harness.json").read_text(encoding="utf-8"))[
-                "project_name"
-            ]
-            == tmp_path.name
-        )
+        assert json.loads((tmp_path / ".harness.json").read_text(encoding="utf-8"))["project_name"] == tmp_path.name
 
-    def test_init_markdown_marker_boundaries_and_corruption(
-        self, tmp_path: Path
-    ) -> None:
+    def test_init_markdown_marker_boundaries_and_corruption(self, tmp_path: Path) -> None:
         safe_doc = (
-            f"# Guide\n仅在 `{SQUARE_MARKER_START} ... {SQUARE_MARKER_END}` 内托管。\n\n"
+            f"# Guide\n仅在 `{SQUARE_MARKER_START} ... {SQUARE_MARKER_END}` 内托管。\n"
+            f"双反引号含单反引号：`` `{SQUARE_MARKER_START}` `` 与 `` `{SQUARE_MARKER_END}` ``。\n\n"
             f"```markdown\n{SQUARE_MARKER_START}\ndemo\n{SQUARE_MARKER_END}\n```\n"
+            f"~~~markdown\n{SQUARE_MARKER_START}\ntilde\n{SQUARE_MARKER_END}\n~~~\n"
         )
-        (tmp_path / "AGENTS.md").write_text(safe_doc, encoding="utf-8")
-        assert init_project(tmp_path)["files"]["AGENTS.md"] == "updated"
-        assert (tmp_path / "AGENTS.md").read_text(encoding="utf-8").startswith(safe_doc)
-        assert init_project(tmp_path)["files"]["AGENTS.md"] == "unchanged"
+        for doc_name in ("AGENTS.md", "CLAUDE.md"):
+            (tmp_path / doc_name).write_text(safe_doc, encoding="utf-8")
+        first = init_project(tmp_path)
+        for doc_name in ("AGENTS.md", "CLAUDE.md"):
+            assert first["files"][doc_name] == "updated"
+            assert (tmp_path / doc_name).read_text(encoding="utf-8").startswith(safe_doc)
+        second = init_project(tmp_path)
+        assert second["files"]["AGENTS.md"] == second["files"]["CLAUDE.md"] == "unchanged"
 
         bad_payloads = (
             f"# Intro\n{SQUARE_MARKER_END}\n",
@@ -308,15 +308,58 @@ class TestBootstrapInitProject:
             f"{SQUARE_MARKER_END}\nmid\n{SQUARE_MARKER_START}\n",
             f"{SQUARE_MARKER_START}\na\n{SQUARE_MARKER_END}\n{SQUARE_MARKER_START}\nb\n{SQUARE_MARKER_END}\n",
             f"## Header {SQUARE_MARKER_START}\n{SQUARE_MARKER_END}\n",
+            f"``a`b`` {SQUARE_MARKER_START} ``c`d``\n",
+            f"\\` {SQUARE_MARKER_START} \\`\n",
         )
-        for idx, raw in enumerate(bad_payloads):
-            case_dir = tmp_path / f"bad_{idx}"
-            case_dir.mkdir()
-            target = case_dir / "AGENTS.md"
-            target.write_text(raw, encoding="utf-8")
+        for doc_name in ("AGENTS.md", "CLAUDE.md"):
+            for idx, raw in enumerate(bad_payloads):
+                case_dir = tmp_path / f"bad_{doc_name}_{idx}"
+                case_dir.mkdir()
+                target = case_dir / doc_name
+                target.write_text(raw, encoding="utf-8")
+                with pytest.raises(ConfigurationError):
+                    init_project(case_dir)
+                assert target.read_text(encoding="utf-8") == raw
+
+    def test_init_markdown_symlink_ssot_and_boundary_safety(self, tmp_path: Path) -> None:
+        # Valid in-repo SSOT symlink: CLAUDE.md -> AGENTS.md stays unchanged and preserves full AGENTS.md
+        ssot_repo = tmp_path / "ssot_symlink"
+        ssot_repo.mkdir()
+        (ssot_repo / "AGENTS.md").write_text("# Team SSOT\n", encoding="utf-8")
+        (ssot_repo / "CLAUDE.md").symlink_to("AGENTS.md")
+        r1 = init_project(ssot_repo)
+        assert r1["files"]["AGENTS.md"] == "updated"
+        assert r1["files"]["CLAUDE.md"] == "unchanged"
+        assert (ssot_repo / "CLAUDE.md").is_symlink()
+        agents_text = (ssot_repo / "AGENTS.md").read_text(encoding="utf-8")
+        assert "R-COHESION" in agents_text and "square check ." in agents_text
+        r2 = init_project(ssot_repo)
+        assert r2["files"]["AGENTS.md"] == r2["files"]["CLAUDE.md"] == "unchanged"
+
+        # Outside-repo, dangling, and reverse symlinks must fail fast without writing targets
+        outside = tmp_path / "host_secret.md"
+        outside.write_text("DO_NOT_TOUCH\n", encoding="utf-8")
+        for doc_name in ("AGENTS.md", "CLAUDE.md"):
+            esc_dir = tmp_path / f"escape_{doc_name}"
+            esc_dir.mkdir()
+            (esc_dir / doc_name).symlink_to(outside)
             with pytest.raises(ConfigurationError):
-                init_project(case_dir)
-            assert target.read_text(encoding="utf-8") == raw
+                init_project(esc_dir)
+            assert outside.read_text(encoding="utf-8") == "DO_NOT_TOUCH\n"
+
+            dang_dir = tmp_path / f"dangling_{doc_name}"
+            dang_dir.mkdir()
+            (dang_dir / doc_name).symlink_to("missing_target.md")
+            with pytest.raises(ConfigurationError):
+                init_project(dang_dir)
+
+        rev_dir = tmp_path / "reverse_symlink"
+        rev_dir.mkdir()
+        (rev_dir / "CLAUDE.md").write_text("# Original Claude\n", encoding="utf-8")
+        (rev_dir / "AGENTS.md").symlink_to("CLAUDE.md")
+        with pytest.raises(ConfigurationError):
+            init_project(rev_dir)
+        assert (rev_dir / "CLAUDE.md").read_text(encoding="utf-8") == "# Original Claude\n"
 
     def test_init_with_baseline_and_python_bin_options(self, tmp_path: Path) -> None:
         proj = tmp_path / "legacy_proj"
@@ -416,52 +459,24 @@ class TestHookStdinCLI:
     def test_antigravity_hook_allow_and_deny_via_cli(
         self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
     ) -> None:
-        allow_payload = {
-            "toolCall": {
-                "id": "toolu_01",
-                "name": "run_command",
-                "args": {"CommandLine": "cat README.md"},
-            }
-        }
+        allow_payload = {"toolCall": {"id": "toolu_01", "name": "run_command", "args": {"CommandLine": "cat README.md"}}}
         monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(allow_payload)))
         assert main(["hook", "--agent", "antigravity"]) == 0
         assert json.loads(capsys.readouterr().out) == {"decision": "ask"}
 
-        unscoped_payload = {
-            "toolCall": {
-                "id": "toolu_02",
-                "name": "run_command",
-                "args": {"CommandLine": "pytest"},
-            }
-        }
+        unscoped_payload = {"toolCall": {"id": "toolu_02", "name": "run_command", "args": {"CommandLine": "pytest"}}}
         monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(unscoped_payload)))
         assert main(["hook", "--agent", "auto"]) == 0
         out = json.loads(capsys.readouterr().out)
-        assert out["decision"] == "deny"
-        assert "该检查是否能改变当前具体决策" in out["reason"]
+        assert out["decision"] == "deny" and "该检查是否能改变当前具体决策" in out["reason"]
 
-        hash_payload = {
-            "toolCall": {
-                "id": "toolu_03",
-                "name": "run_command",
-                "args": {"CommandLine": "md5sum harness/cli/hooks.py"},
-            }
-        }
+        hash_payload = {"toolCall": {"id": "toolu_03", "name": "run_command", "args": {"CommandLine": "md5sum harness/cli/hooks.py"}}}
         monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(hash_payload)))
         assert main(["hook", "--agent", "antigravity"]) == 0
         hash_out = json.loads(capsys.readouterr().out)
-        assert hash_out["decision"] == "deny"
-        assert "哈希值核对" in hash_out["reason"]
+        assert hash_out["decision"] == "deny" and "哈希值核对" in hash_out["reason"]
 
-        non_shell_payload = {
-            "toolCall": {
-                "id": "toolu_04",
-                "name": "view_file",
-                "args": {
-                    "AbsolutePath": str(Path(__file__).resolve().parents[2] / "README.md")
-                },
-            }
-        }
+        non_shell_payload = {"toolCall": {"id": "toolu_04", "name": "view_file", "args": {"AbsolutePath": str(Path(__file__).resolve().parents[2] / "README.md")}}}
         monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(non_shell_payload)))
         assert main(["hook", "--agent", "antigravity"]) == 0
         assert json.loads(capsys.readouterr().out) == {"decision": "ask"}
@@ -469,20 +484,12 @@ class TestHookStdinCLI:
     def test_claude_hook_defers_allow_and_blocks_via_cli_and_adapter(
         self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
     ) -> None:
-        allow_payload = {
-            "hook_event_name": "PreToolUse",
-            "tool_name": "Bash",
-            "tool_input": {"command": "ruff format harness/"},
-        }
+        allow_payload = {"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": "ruff format harness/"}}
         monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(allow_payload)))
         assert main(["hook", "--agent", "claude"]) == 0
         assert json.loads(capsys.readouterr().out) == {}
 
-        block_payload = {
-            "hook_event_name": "PreToolUse",
-            "tool_name": "Bash",
-            "tool_input": {"command": "pytest ."},
-        }
+        block_payload = {"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": "pytest ."}}
         monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(block_payload)))
         assert main(["hook", "--agent", "auto"]) == 0
         out = json.loads(capsys.readouterr().out)
@@ -492,14 +499,9 @@ class TestHookStdinCLI:
         assert "该检查是否能改变当前具体决策" in out["hookSpecificOutput"]["permissionDecisionReason"]
 
         adapter_decision = ClaudeCodeHookAdapter().on_tool_call(block_payload)
-        assert adapter_decision["allow"] is False
-        assert adapter_decision["action"] == "intercept"
+        assert adapter_decision["allow"] is False and adapter_decision["action"] == "intercept"
 
-        read_tool_payload = {
-            "hook_event_name": "PreToolUse",
-            "tool_name": "Read",
-            "tool_input": {"file_path": "harness/cli/hooks.py"},
-        }
+        read_tool_payload = {"hook_event_name": "PreToolUse", "tool_name": "Read", "tool_input": {"file_path": "harness/cli/hooks.py"}}
         monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(read_tool_payload)))
         assert main(["hook", "--agent", "claude"]) == 0
         assert json.loads(capsys.readouterr().out) == {}

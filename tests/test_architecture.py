@@ -2,6 +2,7 @@
 
 from collections import Counter
 from pathlib import Path
+import re
 import time
 import pytest
 
@@ -190,7 +191,7 @@ def test_fast_path_sla_non_code_files() -> None:
     router = TieredRouter()
     sample_files = [
         "README.md",
-        "specs/cognitive_scaffolding.md",
+        "specs/engineering_contract.md",
         "config.yaml",
         ".gitignore",
         "docs/guidelines.txt",
@@ -201,6 +202,60 @@ def test_fast_path_sla_non_code_files() -> None:
 
     assert result.status.name == "FAST_PATH"
     assert elapsed_ms < 10.0, f"Fast-path SLA breached: {elapsed_ms:.2f}ms >= 10.0ms"
+
+
+def _parse_project_code_layout_modules(root: Path) -> set[str]:
+    """Parse harness/**/*.py paths declared under PROJECT.md's Code Layout tree."""
+    text = (root / "PROJECT.md").read_text(encoding="utf-8")
+    section_match = re.search(
+        r"^##\s+Code Layout\s*$\s*```[^\n]*\n(.*?)^```",
+        text,
+        flags=re.MULTILINE | re.DOTALL,
+    )
+    if section_match is None:
+        return set()
+
+    documented: set[str] = set()
+    stack: list[str] = []
+    tree_line_re = re.compile(r"^((?:[│|] {3}| {4})*)(?:├── |└── |\|-- |`-- )(.+)$")
+    for raw_line in section_match.group(1).splitlines():
+        entry = raw_line.split("#", 1)[0].rstrip()
+        matched = tree_line_re.match(entry)
+        if not matched:
+            continue
+        depth = len(matched.group(1)) // 4
+        name = matched.group(2).strip()
+        del stack[depth:]
+        if name.endswith("/"):
+            stack.append(name.rstrip("/"))
+            continue
+        rel_path = "/".join((*stack, name))
+        if rel_path.startswith("harness/") and rel_path.endswith(".py"):
+            documented.add(rel_path)
+    return documented
+
+
+def test_project_code_layout_matches_disk(project_context: ProjectContext) -> None:
+    """PROJECT.md Code Layout must bidirectionally match all harness/**/*.py files on disk."""
+    root = project_context.root_path
+    documented = _parse_project_code_layout_modules(root)
+    assert documented, "Failed to parse any harness/**/*.py entries from PROJECT.md Code Layout"
+
+    actual_on_disk = {
+        p.relative_to(root).as_posix()
+        for p in (root / "harness").rglob("*.py")
+        if "__pycache__" not in p.parts
+    }
+    scanned_paths = {m.rel_path for m in project_context.modules.values()}
+    assert actual_on_disk == scanned_paths
+
+    missing_from_doc = sorted(actual_on_disk - documented)
+    stale_in_doc = sorted(documented - actual_on_disk)
+    assert not missing_from_doc and not stale_in_doc, (
+        f"PROJECT.md Code Layout drift detected. "
+        f"Missing from PROJECT.md: {missing_from_doc}; "
+        f"Stale in PROJECT.md: {stale_in_doc}"
+    )
 
 
 def test_test_contract_zero_blocking_violations() -> None:

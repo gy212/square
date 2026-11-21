@@ -18,6 +18,7 @@ import tempfile
 import pytest
 
 from harness.adjudication.baseline_modeler import AdjudicationEngine
+from harness.adjudication.contract_validator import validate_review_contract
 from harness.adjudication.surgical_blades import BladeType
 from harness.cli.entrypoint import main
 from harness.cli.hooks import ClaudeCodeHookAdapter
@@ -44,8 +45,16 @@ Fix core bug
 """
     engine = AdjudicationEngine()
     report = engine.adjudicate(task_spec, diff)
-    assert "### [P0-1] 修改超出已对齐的作用域范围" in report.markdown_output
     assert report.verdict == Verdict.REJECT_REFACTOR
+    assert "[P0] 修改超出已对齐的作用域范围" in report.markdown_output
+    assert "- **宏观驳回证据**：" in report.markdown_output
+    assert "- **更简等价方案草图**：" in report.markdown_output
+    assert "- **原方案代价对比**：" in report.markdown_output
+    assert "`harness/outside/evil.py`" in report.markdown_output
+    assert "## 2. 阻断问题清单" not in report.markdown_output
+    assert "## 2. 复审验收标准" in report.markdown_output
+    assert "## 3. 复审验收标准" not in report.markdown_output
+    assert validate_review_contract(report.markdown_output).valid is True
 
 
 def test_match_case_hardcoding_evasion(tmp_path: Path) -> None:

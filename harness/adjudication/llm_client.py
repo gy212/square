@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 import json
 import os
 import re
@@ -196,11 +197,30 @@ def _normalize_llm_blade(item: Any) -> BladeResult:
     )
 
 
-def parse_semantic_review_response(
+@dataclass(frozen=True)
+class SemanticReviewResult:
+    """Parsed LLM semantic review blades and optional non-blocking P2 suggestions."""
+
+    blades: tuple[BladeResult, ...]
+    p2_suggestions: tuple[str, ...] = ()
+
+
+def _parse_p2_suggestions(raw_p2: Any) -> tuple[str, ...]:
+    """Validate optional p2_suggestions list from LLM semantic review payload."""
+    if raw_p2 is None:
+        return ()
+    if not isinstance(raw_p2, list) or not all(isinstance(x, str) for x in raw_p2):
+        raise AdjudicationError(
+            "LLM semantic review field 'p2_suggestions' must be a list of strings"
+        )
+    return tuple(dict.fromkeys(x.strip() for x in raw_p2 if x.strip()))
+
+
+def parse_semantic_review_payload(
     raw_text: str,
     active_blades: Sequence[BladeType] | None = None,
-) -> list[BladeResult]:
-    """Parse and strictly validate LLM semantic review JSON into BladeResult entries."""
+) -> SemanticReviewResult:
+    """Parse and strictly validate LLM semantic review JSON into blades and P2 suggestions."""
     if not isinstance(raw_text, str) or not raw_text.strip():
         raise AdjudicationError("LLM semantic review returned an empty response")
 
@@ -229,7 +249,16 @@ def parse_semantic_review_response(
         missing = ", ".join(sorted(b.value for b in (allowed - seen)))
         raise AdjudicationError(f"LLM semantic review omitted active blades: {missing}")
 
-    return parsed
+    p2_suggestions = _parse_p2_suggestions(payload.get("p2_suggestions"))
+    return SemanticReviewResult(blades=tuple(parsed), p2_suggestions=p2_suggestions)
+
+
+def parse_semantic_review_response(
+    raw_text: str,
+    active_blades: Sequence[BladeType] | None = None,
+) -> list[BladeResult]:
+    """Parse and strictly validate LLM semantic review JSON into BladeResult entries."""
+    return list(parse_semantic_review_payload(raw_text, active_blades=active_blades).blades)
 
 
 def _dedup_observations(*groups: Sequence[str]) -> tuple[str, ...]:
@@ -516,8 +545,8 @@ class LlmReviewClient:
                 f"Unexpected response structure from provider '{provider}': {err}"
             ) from None
 
-    def review(self, bundle: ReviewPromptBundle) -> list[BladeResult]:
-        """Send prompt bundle to configured LLM provider and return validated BladeResults."""
+    def review_payload(self, bundle: ReviewPromptBundle) -> SemanticReviewResult:
+        """Send prompt bundle to configured LLM provider and return blades with P2 suggestions."""
         provider, model, api_key = self._resolve_credentials()
         req = self._build_request(provider, model, api_key, bundle)
         try:
@@ -528,11 +557,7 @@ class LlmReviewClient:
                 body = raw_resp
             elif hasattr(raw_resp, "read"):
                 read_data = raw_resp.read()
-                body = (
-                    read_data.decode("utf-8")
-                    if isinstance(read_data, bytes)
-                    else str(read_data)
-                )
+                body = read_data.decode("utf-8") if isinstance(read_data, bytes) else str(read_data)
             else:
                 raise AdjudicationError(
                     f"Unsupported transport return type: {type(raw_resp).__name__}"
@@ -550,6 +575,8 @@ class LlmReviewClient:
             ) from None
 
         assistant_text = self._extract_provider_text(provider, body)
-        return parse_semantic_review_response(
-            assistant_text, active_blades=bundle.active_blades
-        )
+        return parse_semantic_review_payload(assistant_text, active_blades=bundle.active_blades)
+
+    def review(self, bundle: ReviewPromptBundle) -> list[BladeResult]:
+        """Send prompt bundle to configured LLM provider and return validated BladeResults."""
+        return list(self.review_payload(bundle).blades)

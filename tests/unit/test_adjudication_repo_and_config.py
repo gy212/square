@@ -315,3 +315,104 @@ class TestReviewConfigRuntimeSemantics:
         assert report.verdict == Verdict.MERGE
         payload = json.loads(report.structured_payload_json)
         assert payload["repo_facts"] is None
+
+    def test_prompt_bundle_mounts_tech_stack_packs_dynamically_and_omits_when_absent(
+        self, tmp_path: Path
+    ) -> None:
+        # Repo WITH specs/packs/python_cli.md mounts it dynamically as SSOT appendix
+        repo_with_pack = tmp_path / "with_pack"
+        _write_file(repo_with_pack, "pkg/__init__.py", "")
+        _write_file(repo_with_pack, "pkg/mod.py", '"""Mod."""\n\nX = 1\n')
+        _write_file(
+            repo_with_pack,
+            "specs/packs/python_cli.md",
+            "# Python / CLI 样例包\n\n- UNIQUE_PACK_SENTINEL_CHECK\n",
+        )
+        diff = "diff --git a/pkg/mod.py b/pkg/mod.py\n+X = 1\n"
+        engine = AdjudicationEngine(rule_config=RuleConfig(allowed_layers=()))
+        rep_with = engine.adjudicate("核查样例包挂载", diff, repo_root=repo_with_pack)
+        assert "## 技术栈边界样例附录（SSOT 动态挂载）" in rep_with.prompt_bundle_markdown
+        assert "specs/packs/python_cli.md" in rep_with.prompt_bundle_markdown
+        assert "UNIQUE_PACK_SENTINEL_CHECK" in rep_with.prompt_bundle_markdown
+
+        # External repo WITHOUT specs/packs/ gracefully omits appendix without error
+        repo_without_pack = tmp_path / "without_pack"
+        _write_file(repo_without_pack, "pkg/__init__.py", "")
+        _write_file(repo_without_pack, "pkg/mod.py", '"""Mod."""\n\nX = 1\n')
+        rep_without = engine.adjudicate("外部仓库无样例包", diff, repo_root=repo_without_pack)
+        assert rep_without.verdict == Verdict.MERGE
+        assert "## 技术栈边界样例附录（SSOT 动态挂载）" not in rep_without.prompt_bundle_markdown
+
+    def test_non_blocking_warning_propagates_to_p2_suggestions_on_merge(
+        self, tmp_path: Path
+    ) -> None:
+        _write_file(tmp_path, "pkg/__init__.py", "")
+        body = '"""Large but legal module."""\n\n' + "".join(f"X_{i} = {i}\n" for i in range(620))
+        _write_file(tmp_path, "pkg/big.py", body)
+        diff = "diff --git a/pkg/big.py b/pkg/big.py\n+X_0 = 0\n"
+        engine = AdjudicationEngine(rule_config=RuleConfig(allowed_layers=()))
+        report = engine.adjudicate("新增数据表常量", diff, repo_root=tmp_path)
+        assert report.verdict == Verdict.MERGE
+        assert any("module_budget" in item for item in report.p2_suggestions)
+        assert "## 附：非阻断建议（P2）" in report.markdown_output
+        payload = json.loads(report.structured_payload_json)
+        assert any("module_budget" in item for item in payload["p2_suggestions"])
+
+    def test_engine_blocks_lightweight_pr_escape_and_validates_path_level_test_disclosure(self) -> None:
+        engine = AdjudicationEngine()
+        light_pr = (
+            "## 摘要\n\n调整说明与配置。\n\n- **关联事项**：无\n\n"
+            "## 1. 变更清单\n\n- `harness/rules/engine.py`：更新\n- **已移除旧资产**：无\n\n"
+            "## 2. 验证方式\n\n```bash\nsquare check .\n```\n"
+        )
+        # P0-3: Lightweight PR with production .py or .harness.json diff -> REJECT_REFACTOR; docs-only -> MERGE
+        biz_diff = "diff --git a/harness/rules/engine.py b/harness/rules/engine.py\n+X = 1\n"
+        cfg_diff = "diff --git a/.harness.json b/.harness.json\n+\"warn_module_lines\": 900\n"
+        doc_diff = "diff --git a/README.md b/README.md\n+# updated docs\n"
+        assert engine.adjudicate(light_pr, biz_diff).verdict == Verdict.REJECT_REFACTOR
+        assert engine.adjudicate(light_pr, cfg_diff).verdict == Verdict.REJECT_REFACTOR
+        assert engine.adjudicate(light_pr, doc_diff).verdict == Verdict.MERGE
+
+        # P0-4: Path-level `原 \`tests/...\`` disclosure without hardcoded old keywords passes;
+        # missing second test file or missing rationale is accurately blocked
+        two_file_test_diff = (
+            "diff --git a/tests/unit/test_alpha.py b/tests/unit/test_alpha.py\n"
+            "@@ -1,2 +1,2 @@\n def test_one():\n-    assert run(1) == 1\n+    assert run(1) == 2\n"
+            "diff --git a/tests/unit/test_beta.py b/tests/unit/test_beta.py\n"
+            "@@ -1,2 +1,2 @@\n def test_two():\n-    assert run(2) == 3\n+    assert run(2) == 4\n"
+        )
+        path_level_ok = (
+            "## 3. 测试与验证说明\n\n"
+            "- **变更测试断言说明**：\n"
+            "  - 原 `tests/unit/test_alpha.py` -> 现 `tests/unit/test_alpha.py`：修复旧版章节编号跳号断层，改为连续编号校验。\n"
+            "  - 原 `tests/unit/test_beta.py` -> 现 `tests/unit/test_beta.py`：同步更新接口返回字段预期以匹配新契约。\n"
+        )
+        missing_second_file = (
+            "## 3. 测试与验证说明\n\n"
+            "- **变更测试断言说明**：原 `tests/unit/test_alpha.py` -> 现 `tests/unit/test_alpha.py`：修复旧版章节编号跳号断层，改为连续编号校验。\n"
+        )
+        missing_reason = (
+            "## 3. 测试与验证说明\n\n"
+            "- **变更测试断言说明**：\n"
+            "  - 原 `tests/unit/test_alpha.py` -> 现 `tests/unit/test_alpha.py`\n"
+            "  - 原 `tests/unit/test_beta.py` -> 现 `tests/unit/test_beta.py`\n"
+        )
+        assert engine.adjudicate(path_level_ok, two_file_test_diff).verdict == Verdict.MERGE
+        assert engine.adjudicate(missing_second_file, two_file_test_diff).verdict == Verdict.REJECT_REFACTOR
+        assert engine.adjudicate(missing_reason, two_file_test_diff).verdict == Verdict.REJECT_REFACTOR
+
+        # Module-level assertion change (modified_tests empty, modified_test_files non-empty)
+        mod_level_diff = (
+            "diff --git a/tests/unit/test_mod_a.py b/tests/unit/test_mod_a.py\n"
+            "@@ -1 +1 @@\n-assert VALUE == 1\n+assert VALUE == 2\n"
+            "diff --git a/tests/unit/test_mod_b.py b/tests/unit/test_mod_b.py\n"
+            "@@ -1 +1 @@\n-assert OTHER == 1\n+assert OTHER == 2\n"
+        )
+        mod_partial = "- **变更测试断言说明**：原 `tests/unit/test_mod_a.py` -> 现 `tests/unit/test_mod_a.py`：更新模块常量预期以匹配真实计算。\n"
+        mod_full = (
+            "- **变更测试断言说明**：\n"
+            "  - 原 `tests/unit/test_mod_a.py` -> 现 `tests/unit/test_mod_a.py`：更新模块常量预期以匹配真实计算。\n"
+            "  - 原 `tests/unit/test_mod_b.py` -> 现 `tests/unit/test_mod_b.py`：同步更新模块常量预期以匹配真实计算。\n"
+        )
+        assert engine.adjudicate(mod_partial, mod_level_diff).verdict == Verdict.REJECT_REFACTOR
+        assert engine.adjudicate(mod_full, mod_level_diff).verdict == Verdict.MERGE

@@ -22,6 +22,7 @@ import tempfile
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from harness.adjudication.baseline_modeler import AdjudicationEngine
+from harness.adjudication.contract_validator import validate_review_contract
 from harness.adjudication.surgical_blades import BladeType
 from harness.cli.entrypoint import main
 from harness.cli.hooks import AntigravityHookAdapter, ClaudeCodeHookAdapter, CodexHookAdapter
@@ -54,7 +55,13 @@ diff --git a/harness/rules/engine.py b/harness/rules/engine.py
 """
     report = engine.adjudicate(task_spec_1, diff_mixed)
     assert report.verdict == Verdict.REJECT_REFACTOR, f"Expected REJECT_REFACTOR, got {report.verdict}"
-    assert "### [P0-1] 修改超出已对齐的作用域范围" in report.markdown_output
+    assert "[P0] 修改超出已对齐的作用域范围" in report.markdown_output
+    assert "- **宏观驳回证据**：" in report.markdown_output
+    assert "- **更简等价方案草图**：" in report.markdown_output
+    assert "- **原方案代价对比**：" in report.markdown_output
+    assert "## 2. 阻断问题清单" not in report.markdown_output
+    assert "## 2. 复审验收标准" in report.markdown_output
+    assert validate_review_contract(report.markdown_output).valid is True
     assert any(b.blade == BladeType.ROOT_CAUSE and b.score == 0.0 for b in report.blade_evaluations)
     passed += 1
 
@@ -83,7 +90,8 @@ Task
 """
     report_out = engine.adjudicate(task_spec_1, diff_out_of_scope)
     assert report_out.verdict == Verdict.REJECT_REFACTOR
-    assert "### [P0-1]" in report_out.markdown_output
+    assert "- **宏观驳回证据**：" in report_out.markdown_output
+    assert "[P0]" in report_out.markdown_output
     passed += 1
 
     print(f"  Passed {passed}/3 Blade 1 scope scenarios.")
