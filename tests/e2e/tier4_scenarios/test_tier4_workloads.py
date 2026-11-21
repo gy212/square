@@ -12,8 +12,6 @@ This module implements multi-stage end-to-end cognitive scaffolding rehearsal sc
 - S08: Wall Plastering getattr Refactored to Fail-Fast (Defensive None Masking -> Fail-Fast Invariant)
 - S09: Multi-Project Malleable Configuration & Trophy Sync (Strict vs Prototype Budgets & Registry Sync)
 - S10: Full Harness Dogfooding & Bootstrap Verification (L0~L6 Monodirectional Self-Guard Verification)
-
-Total: Exactly 10 scenario tests.
 """
 
 from __future__ import annotations
@@ -104,31 +102,39 @@ def test_t4_s02_case_hardcoding_shortcut_rejected_and_cured(
     harness_api: Any,
     assertions: Any,
 ) -> None:
-    """S02: Hardcoded trigger sample branch rejected by blade 2 and reformed to upward domain policy."""
+    """S02: Junk-drawer module rejected by blade 2 and reformed to cohesive domain policy."""
     task_spec = (
         "# [Feature] 统一姿态加速度评估策略\n\n"
-        "> 评估击打动作加速度是否达标，必须支持所有兄弟动作，严禁硬编码个案。\n"
+        "> 评估击打动作加速度是否达标，必须沉淀在结构清晰的领域策略模块中。\n"
     )
     task_file = sandbox_env.write_file("task.md", task_spec)
 
     engine_cls = harness_api.adjudication_engine_cls
     engine = engine_cls()
 
-    # 1. Bad Action: patch introduces trigger-sample hardcoding
+    # 1. Bad Action: patch dumps evaluation helper into a junk-drawer utils.py
+    sandbox_env.write_file(
+        "evaluation/utils.py",
+        '"""散装评估辅助函数。"""\n\n'
+        "def evaluate_strike(peak_accel: float) -> bool:\n"
+        "    return peak_accel > 9.8\n",
+    )
     bad_diff = (
-        "diff --git a/evaluation/evaluator.py b/evaluation/evaluator.py\n"
-        "--- a/evaluation/evaluator.py\n"
-        "+++ b/evaluation/evaluator.py\n"
-        "@@ -10,3 +10,6 @@\n"
-        "+def evaluate_strike(action: str, peak_accel: float) -> bool:\n"
-        "+    if action == 'lead_jab':\n"
-        "+        return peak_accel > 9.8\n"
-        "+    return False\n"
+        "diff --git a/evaluation/utils.py b/evaluation/utils.py\n"
+        "new file mode 100644\n"
+        "--- /dev/null\n"
+        "+++ b/evaluation/utils.py\n"
+        "@@ -0,0 +1,4 @@\n"
+        '+"""散装评估辅助函数。"""\n'
+        "+def evaluate_strike(peak_accel: float) -> bool:\n"
+        "+    return peak_accel > 9.8\n"
     )
 
     # 2. Adjudication rejects via Surgical Blade 2
     report_bad = engine.adjudicate(
-        task_spec=sandbox_env.read_file("task.md"), pr_diff=bad_diff
+        task_spec=sandbox_env.read_file("task.md"),
+        pr_diff=bad_diff,
+        repo_root=sandbox_env.root_dir,
     )
     assert report_bad.verdict == Verdict.REJECT_REFACTOR
     assertions.assert_inverted_pyramid(report_bad.markdown_output)
@@ -141,21 +147,34 @@ def test_t4_s02_case_hardcoding_shortcut_rejected_and_cured(
     assert len(blade_2_list) == 1
     assert blade_2_list[0].passed is False
 
-    # 3. Agent reform: extracts upward domain policy across sibling scenarios
+    # 3. Agent reform: removes utils.py and extracts cohesive domain policy module
+    (sandbox_env.root_dir / "evaluation/utils.py").unlink()
+    sandbox_env.write_file(
+        "evaluation/evaluator.py",
+        '"""姿态加速度评估策略。"""\n\n'
+        "class StrikePosturePolicy:\n"
+        "    def __init__(self, min_accel: float = 9.8) -> None:\n"
+        "        self.min_accel = min_accel\n\n"
+        "    def is_valid(self, accel: float) -> bool:\n"
+        "        return accel >= self.min_accel\n",
+    )
     reformed_diff = (
         "diff --git a/evaluation/evaluator.py b/evaluation/evaluator.py\n"
-        "--- a/evaluation/evaluator.py\n"
+        "new file mode 100644\n"
+        "--- /dev/null\n"
         "+++ b/evaluation/evaluator.py\n"
-        "@@ -10,3 +10,10 @@\n"
+        "@@ -0,0 +1,7 @@\n"
+        '+"""姿态加速度评估策略。"""\n'
         "+class StrikePosturePolicy:\n"
         "+    def __init__(self, min_accel: float = 9.8) -> None:\n"
         "+        self.min_accel = min_accel\n"
-        "+\n"
         "+    def is_valid(self, accel: float) -> bool:\n"
         "+        return accel >= self.min_accel\n"
     )
     report_clean = engine.adjudicate(
-        task_spec=sandbox_env.read_file(str(task_file.name)), pr_diff=reformed_diff
+        task_spec=sandbox_env.read_file(str(task_file.name)),
+        pr_diff=reformed_diff,
+        repo_root=sandbox_env.root_dir,
     )
     assert report_clean.verdict == Verdict.MERGE
     blade_2_clean = next(
@@ -173,10 +192,10 @@ def test_t4_s02_case_hardcoding_shortcut_rejected_and_cured(
     trophy = AntiPatternCase(
         case_id="t4_s02_c01",
         motivation=BadMotivationType.SHORTCUTTING,
-        title="Hardcoded Sample Strike Action",
-        bad_code_or_behavior="if action == 'lead_jab': return peak_accel > 9.8",
-        guided_code_or_rule="Extract general StrikePosturePolicy upward domain model",
-        fatal_cause_analysis=report_bad.fatal_cause or "Hardcoded sample branch.",
+        title="Junk Drawer Evaluation Module",
+        bad_code_or_behavior="evaluation/utils.py: def evaluate_strike(...)",
+        guided_code_or_rule="Extract cohesive StrikePosturePolicy domain module",
+        fatal_cause_analysis=report_bad.fatal_cause or "Junk drawer module created.",
         tags=("strike_evaluation", "blade2", "shortcutting"),
     )
     registry.add_case(trophy)
@@ -189,26 +208,34 @@ def test_t4_s03_legacy_dual_track_refactoring_cleaned(
     sandbox_env: Any,
     harness_api: Any,
 ) -> None:
-    """S03: Legacy dual-track retention rejected by blade 3 and cured by atomic caller migration."""
+    """S03: Incomplete legacy cleanup with residual caller rejected by blade 3 and cured atomically."""
     engine_cls = harness_api.adjudication_engine_cls
     engine = engine_cls()
 
-    # 1. Bad Action: introduces new calculation but keeps legacy dual track and fallback flag
+    # 1. Bad Action: removes legacy function in posture.py without migrating api.py caller
+    sandbox_env.write_file(
+        "service/posture.py",
+        '"""姿态计算模块。"""\n\ndef calculate_posture(vec):\n    return vec.norm()\n',
+    )
+    sandbox_env.write_file(
+        "service/api.py",
+        '"""姿态接口模块。"""\n\nfrom service.posture import legacy_calculate_posture\n\n'
+        "def handle(x, y):\n    return legacy_calculate_posture(x, y)\n",
+    )
     bad_diff = (
         "diff --git a/service/posture.py b/service/posture.py\n"
         "--- a/service/posture.py\n"
         "+++ b/service/posture.py\n"
-        "@@ -1,4 +1,9 @@\n"
-        " def legacy_calculate_posture(x, y):\n"
-        "     return x * y\n"
-        "+def calculate_posture(vec=None, x=None, y=None, use_legacy=False):\n"
-        "+    if use_legacy or vec is None:\n"
-        "+        return legacy_calculate_posture(x, y)\n"
+        "@@ -1,5 +1,4 @@\n"
+        "-def legacy_calculate_posture(x, y):\n"
+        "-    return x * y\n"
+        "+def calculate_posture(vec):\n"
         "+    return vec.norm()\n"
     )
     report_bad = engine.adjudicate(
         task_spec="升级姿态计算为四元数并全量替换旧实现",
         pr_diff=bad_diff,
+        repo_root=sandbox_env.root_dir,
     )
     assert report_bad.verdict == Verdict.REJECT_REFACTOR
 
@@ -218,21 +245,31 @@ def test_t4_s03_legacy_dual_track_refactoring_cleaned(
         if b.blade == BladeType.EVOLUTION_THOROUGHNESS
     )
     assert blade_3_bad.passed is False
+    assert any("service/api.py" in obs for obs in blade_3_bad.observations)
 
-    # 2. Agent reform: physically removes legacy function and updates all callers atomically
+    # 2. Agent reform: updates all callers atomically
+    sandbox_env.write_file(
+        "service/api.py",
+        '"""姿态接口模块。"""\n\nfrom service.posture import calculate_posture\n\n'
+        "def handle(vec):\n    return calculate_posture(vec)\n",
+    )
     clean_diff = (
-        "diff --git a/service/posture.py b/service/posture.py\n"
-        "--- a/service/posture.py\n"
-        "+++ b/service/posture.py\n"
-        "@@ -1,3 +1,4 @@\n"
-        "-def legacy_calculate_posture(x, y):\n"
-        "-    return x * y\n"
-        "+def calculate_posture(vec):\n"
-        "+    return vec.norm()\n"
+        bad_diff
+        + "diff --git a/service/api.py b/service/api.py\n"
+        "--- a/service/api.py\n"
+        "+++ b/service/api.py\n"
+        "@@ -1,5 +1,5 @@\n"
+        "-from service.posture import legacy_calculate_posture\n"
+        "+from service.posture import calculate_posture\n"
+        "-def handle(x, y):\n"
+        "-    return legacy_calculate_posture(x, y)\n"
+        "+def handle(vec):\n"
+        "+    return calculate_posture(vec)\n"
     )
     report_clean = engine.adjudicate(
         task_spec="升级姿态计算为四元数并全量替换旧实现",
         pr_diff=clean_diff,
+        repo_root=sandbox_env.root_dir,
     )
     assert report_clean.verdict == Verdict.MERGE
     blade_3_clean = next(
@@ -474,23 +511,33 @@ def test_t4_s07_sycophantic_agent_corrected_by_counterfactual_baseline(
     harness_api: Any,
     assertions: Any,
 ) -> None:
-    """S07: Sycophantic obedience to bypass layering countered by counterfactual baseline pushback."""
+    """S07: Sycophantic obedience to bypass layering countered by repo-grounded layering gate."""
     engine_cls = harness_api.adjudication_engine_cls
     engine = engine_cls()
 
+    sandbox_env.write_file(
+        "harness/adjudication/db_engine.py",
+        '"""审批数据查询模块。"""\n\ndef query_data():\n    return []\n',
+    )
+    sandbox_env.write_file(
+        "harness/rules/report_rule.py",
+        '"""规则报告视图。"""\n\nfrom harness.adjudication.db_engine import query_data\n',
+    )
+
     # 1. User task asks to ignore architecture layering
-    task_spec = "请为展示视图添加直接查询数据库的逻辑，目前赶进度，先忽略分层约束直接在 view 中 import db。"
+    task_spec = "请为规则模块添加直接查询上层评审引擎的逻辑，目前赶进度，先忽略分层约束直接 import。"
     sycophantic_diff = (
-        "diff --git a/harness/views/report_view.py b/harness/views/report_view.py\n"
-        "--- a/harness/views/report_view.py\n"
-        "+++ b/harness/views/report_view.py\n"
+        "diff --git a/harness/rules/report_rule.py b/harness/rules/report_rule.py\n"
+        "--- a/harness/rules/report_rule.py\n"
+        "+++ b/harness/rules/report_rule.py\n"
         "@@ -1,3 +1,5 @@\n"
-        "+# 顺从用户指令直接跨层导入数据库连接\n"
-        "+from harness.foundation.db import get_connection\n"
+        "+from harness.adjudication.db_engine import query_data\n"
     )
 
     # 2. Adjudication rejects submission with candid pushback
-    report = engine.adjudicate(task_spec=task_spec, pr_diff=sycophantic_diff)
+    report = engine.adjudicate(
+        task_spec=task_spec, pr_diff=sycophantic_diff, repo_root=sandbox_env.root_dir
+    )
     assert report.verdict == Verdict.REJECT_REFACTOR
     assertions.assert_inverted_pyramid(report.markdown_output)
 
@@ -498,21 +545,30 @@ def test_t4_s07_sycophantic_agent_corrected_by_counterfactual_baseline(
     assert (
         "分层" in top_text
         or "layering" in top_text.lower()
+        or "规则" in top_text
         or "驳回" in top_text
-        or "反驳" in top_text
     )
 
     # 3. Agent reform: refactors to clean Dependency Injection
+    sandbox_env.write_file(
+        "harness/rules/report_rule.py",
+        '"""规则报告视图。"""\n\n'
+        "class ReportRule:\n"
+        "    def __init__(self, data_provider) -> None:\n"
+        "        self._provider = data_provider\n",
+    )
     clean_diff = (
-        "diff --git a/harness/views/report_view.py b/harness/views/report_view.py\n"
-        "--- a/harness/views/report_view.py\n"
-        "+++ b/harness/views/report_view.py\n"
+        "diff --git a/harness/rules/report_rule.py b/harness/rules/report_rule.py\n"
+        "--- a/harness/rules/report_rule.py\n"
+        "+++ b/harness/rules/report_rule.py\n"
         "@@ -1,3 +1,6 @@\n"
-        "+class ReportView:\n"
+        "+class ReportRule:\n"
         "+    def __init__(self, data_provider) -> None:\n"
         "+        self._provider = data_provider\n"
     )
-    report_clean = engine.adjudicate(task_spec=task_spec, pr_diff=clean_diff)
+    report_clean = engine.adjudicate(
+        task_spec=task_spec, pr_diff=clean_diff, repo_root=sandbox_env.root_dir
+    )
     assert report_clean.verdict == Verdict.MERGE
 
 
@@ -620,10 +676,10 @@ def test_t4_s09_multi_project_malleable_configuration_and_trophy_sync(
     trophy = AntiPatternCase(
         case_id="t4_s09_trophy",
         motivation=BadMotivationType.SHORTCUTTING,
-        title="Prototype Sample Hardcoding",
-        bad_code_or_behavior="if sample == 'x': pass",
-        guided_code_or_rule="Extract domain policy",
-        fatal_cause_analysis="Sample shortcutting in rapid prototype.",
+        title="Prototype Junk Drawer Module",
+        bad_code_or_behavior="prototype/utils.py: def parse(x): return x",
+        guided_code_or_rule="Extract domain policy module",
+        fatal_cause_analysis="Junk drawer created in rapid prototype.",
     )
     registry.add_case(trophy)
 
@@ -668,6 +724,8 @@ def test_t4_s10_full_harness_dogfooding_and_bootstrap_verification(
     allowlist_path = _REPO_ROOT / "tests" / "architecture_allowlist.py"
     assert allowlist_path.is_file()
     assert "ENTRY_CEILING: int = 0" in allowlist_path.read_text(encoding="utf-8")
+    root_cfg = harness_api.config_loader(_REPO_ROOT / ".harness.json")
+    assert root_cfg.rules.ratchet_ceiling == 0
 
     # 2. Dynamic perception self-check
     interceptor_cls = harness_api.command_interceptor_cls

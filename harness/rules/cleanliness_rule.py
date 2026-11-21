@@ -8,6 +8,7 @@ from harness.foundation.types import Severity, Violation
 from harness.rules.engine import ArchitectureRule, ProjectContext
 
 _JUNK_NAME = re.compile(r"(^|_)(utils?|helpers?|common|misc)(_|$)", re.IGNORECASE)
+_BLURRED_CONJUNCTIONS: tuple[str, ...] = ("以及", "兼顾", "同时负责", "并负责")
 
 
 class CleanlinessRule(ArchitectureRule):
@@ -18,13 +19,14 @@ class CleanlinessRule(ArchitectureRule):
         return "junk_drawer"
 
     def check(self, context: ProjectContext) -> list[Violation]:
+        if not context.config.ban_utils:
+            return []
         violations: list[Violation] = []
 
-        for mod_name, mod_ctx in context.modules.items():
-            if "tests/" in mod_ctx.rel_path:
+        for mod_ctx in context.modules.values():
+            if mod_ctx.is_test:
                 continue
 
-            # Check module name segments and path parts
             path_segments = mod_ctx.rel_path.replace(".py", "").split("/")
             for seg in path_segments:
                 if _JUNK_NAME.search(seg):
@@ -38,6 +40,7 @@ class CleanlinessRule(ArchitectureRule):
                                 "Sink domain logic into specialized domain modules instead."
                             ),
                             severity=Severity.ERROR,
+                            symbol=f"seg:{seg}",
                         )
                     )
                     break
@@ -53,23 +56,22 @@ class PureInitRule(ArchitectureRule):
         return "pure_init"
 
     def check(self, context: ProjectContext) -> list[Violation]:
+        if not context.config.pure_init_only:
+            return []
         violations: list[Violation] = []
 
-        for mod_name, mod_ctx in context.modules.items():
-            if not mod_ctx.is_pkg:
+        for mod_ctx in context.modules.values():
+            if not mod_ctx.is_pkg or mod_ctx.is_test:
                 continue
 
             for stmt in mod_ctx.tree.body:
-                # 1. Module docstring is allowed
                 if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant):
                     if isinstance(stmt.value.value, str):
                         continue
 
-                # 2. Imports are allowed
                 if isinstance(stmt, (ast.Import, ast.ImportFrom)):
                     continue
 
-                # 3. __all__ and __version__ assignments are allowed
                 if isinstance(stmt, ast.Assign):
                     target_names = [
                         t.id for t in stmt.targets if isinstance(t, ast.Name)
@@ -83,7 +85,6 @@ class PureInitRule(ArchitectureRule):
                     if stmt.target.id in ("__all__", "__version__"):
                         continue
 
-                # 4. if TYPE_CHECKING: is allowed
                 if isinstance(stmt, ast.If):
                     test = stmt.test
                     test_id = (
@@ -94,7 +95,6 @@ class PureInitRule(ArchitectureRule):
                     if test_id == "TYPE_CHECKING":
                         continue
 
-                # Any other statement is forbidden in __init__.py
                 violations.append(
                     Violation(
                         rule_name=self.rule_name,
@@ -105,6 +105,7 @@ class PureInitRule(ArchitectureRule):
                             f"{type(stmt).__name__} on line {stmt.lineno}."
                         ),
                         severity=Severity.ERROR,
+                        symbol=f"stmt:{type(stmt).__name__}",
                     )
                 )
 
@@ -119,10 +120,14 @@ class DocstringRule(ArchitectureRule):
         return "mandatory_docstring"
 
     def check(self, context: ProjectContext) -> list[Violation]:
+        if not context.config.require_docstring_responsibility:
+            return []
         violations: list[Violation] = []
 
-        for mod_name, mod_ctx in context.modules.items():
-            if "tests/" in mod_ctx.rel_path:
+        for mod_ctx in context.modules.values():
+            if mod_ctx.is_test:
+                continue
+            if mod_ctx.is_pkg and not mod_ctx.tree.body:
                 continue
 
             docstring = ast.get_docstring(mod_ctx.tree)
@@ -137,6 +142,7 @@ class DocstringRule(ArchitectureRule):
                             "first sentence must clearly declare its single core responsibility."
                         ),
                         severity=Severity.ERROR,
+                        symbol="missing",
                     )
                 )
                 continue
@@ -153,27 +159,14 @@ class DocstringRule(ArchitectureRule):
                             "first sentence must declare single core responsibility."
                         ),
                         severity=Severity.ERROR,
+                        symbol="empty",
                     )
                 )
                 continue
 
             first_sentence = first_line.split(".")[0].split("。")[0]
-            cleaned_sentence = first_sentence
-            for safe_term in (
-                "求和",
-                "总和",
-                "饱和",
-                "中和",
-                "温和",
-                "调和",
-                "和解",
-                "平和",
-                "协和",
-            ):
-                cleaned_sentence = cleaned_sentence.replace(safe_term, "")
-
-            for conj in ("和", "以及", "兼顾"):
-                if conj in cleaned_sentence:
+            for conj in _BLURRED_CONJUNCTIONS:
+                if conj in first_sentence:
                     violations.append(
                         Violation(
                             rule_name=self.rule_name,
@@ -184,6 +177,7 @@ class DocstringRule(ArchitectureRule):
                                 f"conjunction '{conj}': single responsibility rule violated."
                             ),
                             severity=Severity.ERROR,
+                            symbol=f"conj:{conj}",
                         )
                     )
                     break
@@ -204,10 +198,12 @@ class MechanicalSlicingRule(ArchitectureRule):
         return "mechanical_slicing"
 
     def check(self, context: ProjectContext) -> list[Violation]:
+        if not context.config.ban_mechanical_slicing:
+            return []
         violations: list[Violation] = []
 
-        for mod_name, mod_ctx in context.modules.items():
-            if "tests/" in mod_ctx.rel_path:
+        for mod_ctx in context.modules.values():
+            if mod_ctx.is_test:
                 continue
 
             stem = Path(mod_ctx.rel_path).stem
@@ -224,6 +220,7 @@ class MechanicalSlicingRule(ArchitectureRule):
                                 "Split modules by domain responsibility instead of arbitrary parts or steps."
                             ),
                             severity=Severity.ERROR,
+                            symbol=f"seg:{seg}",
                         )
                     )
                     break

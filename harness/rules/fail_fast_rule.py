@@ -5,6 +5,8 @@ import ast
 from harness.foundation.types import Severity, Violation
 from harness.rules.engine import ArchitectureRule, ProjectContext
 
+_TRY_TYPES = (ast.Try, getattr(ast, "TryStar", ast.Try))
+
 
 def _is_private_attr_node(node: ast.AST) -> tuple[bool, str]:
     """Check if AST node resolves to a private attribute name starting with underscore."""
@@ -38,6 +40,87 @@ def _is_swallow_stmt(stmt: ast.AST) -> bool:
     return False
 
 
+def _detect_defensive_getattr(node: ast.Call, rel_path: str) -> Violation | None:
+    """Return Violation when node is getattr(x, '_priv') or __dict__.get('_priv')."""
+    attr_arg = None
+    target = None
+
+    if isinstance(node.func, ast.Name) and node.func.id == "getattr":
+        if len(node.args) >= 2:
+            target, attr_arg = node.args[0], node.args[1]
+    elif (
+        isinstance(node.func, ast.Attribute)
+        and node.func.attr == "getattr"
+        and isinstance(node.func.value, ast.Name)
+        and node.func.value.id == "builtins"
+    ):
+        if len(node.args) >= 2:
+            target, attr_arg = node.args[0], node.args[1]
+    elif (
+        isinstance(node.func, ast.Attribute)
+        and node.func.attr == "get"
+        and isinstance(node.func.value, ast.Attribute)
+        and node.func.value.attr == "__dict__"
+    ):
+        if len(node.args) >= 1:
+            target, attr_arg = node.func.value.value, node.args[0]
+
+    if attr_arg is None:
+        return None
+    is_priv, attr_name = _is_private_attr_node(attr_arg)
+    if not is_priv:
+        return None
+    target_repr = target.id if isinstance(target, ast.Name) else "target"
+    return Violation(
+        rule_name="fail_fast_defensive_getattr",
+        path=rel_path,
+        lineno=node.lineno,
+        message=(
+            f"Defensive getattr walling on private attribute '{attr_name}' "
+            f"detected on {target_repr}. Use explicit state management."
+        ),
+        severity=Severity.ERROR,
+        symbol=f"getattr:{attr_name}",
+    )
+
+
+def _detect_silent_swallowing(node: ast.AST, rel_path: str) -> list[Violation]:
+    """Return Violations for blanket except handlers that silently swallow errors."""
+    violations: list[Violation] = []
+    for handler in getattr(node, "handlers", []):
+        is_blanket = False
+        if handler.type is None:
+            is_blanket = True
+        elif isinstance(handler.type, ast.Name) and handler.type.id in (
+            "Exception",
+            "BaseException",
+        ):
+            is_blanket = True
+        elif isinstance(handler.type, ast.Tuple) and any(
+            isinstance(elt, ast.Name) and elt.id in ("Exception", "BaseException")
+            for elt in handler.type.elts
+        ):
+            is_blanket = True
+
+        if is_blanket and handler.body and all(
+            _is_swallow_stmt(stmt) for stmt in handler.body
+        ):
+            violations.append(
+                Violation(
+                    rule_name="fail_fast_silent_swallowing",
+                    path=rel_path,
+                    lineno=handler.lineno,
+                    message=(
+                        "Silent exception swallowing detected in blanket exception handler. "
+                        "Preserve crash context, log error, or re-raise."
+                    ),
+                    severity=Severity.ERROR,
+                    symbol="silent_except",
+                )
+            )
+    return violations
+
+
 class FailFastRule(ArchitectureRule):
     """Enforces Fail-Fast principles: bans defensive getattr walling and silent exception swallowing."""
 
@@ -46,99 +129,24 @@ class FailFastRule(ArchitectureRule):
         return "fail_fast"
 
     def check(self, context: ProjectContext) -> list[Violation]:
-        violations: list[Violation] = []
-        try_types = (ast.Try, getattr(ast, "TryStar", ast.Try))
+        ban_getattr = context.config.ban_defensive_getattr
+        ban_swallow = context.config.ban_silent_swallowing
+        if not ban_getattr and not ban_swallow:
+            return []
 
-        for mod_name, mod_ctx in context.modules.items():
-            if "tests/" in mod_ctx.rel_path:
+        violations: list[Violation] = []
+        for mod_ctx in context.modules.values():
+            if mod_ctx.is_test:
                 continue
 
             for node in ast.walk(mod_ctx.tree):
-                # 1. Defensive getattr(self, "_...") and __dict__.get("_...") detection
-                if isinstance(node, ast.Call):
-                    is_getattr = False
-                    attr_arg = None
-                    target = None
-
-                    if isinstance(node.func, ast.Name) and node.func.id == "getattr":
-                        is_getattr = True
-                        if len(node.args) >= 2:
-                            target = node.args[0]
-                            attr_arg = node.args[1]
-                    elif (
-                        isinstance(node.func, ast.Attribute)
-                        and node.func.attr == "getattr"
-                        and isinstance(node.func.value, ast.Name)
-                        and node.func.value.id == "builtins"
-                    ):
-                        is_getattr = True
-                        if len(node.args) >= 2:
-                            target = node.args[0]
-                            attr_arg = node.args[1]
-                    elif (
-                        isinstance(node.func, ast.Attribute)
-                        and node.func.attr == "get"
-                        and isinstance(node.func.value, ast.Attribute)
-                        and node.func.value.attr == "__dict__"
-                    ):
-                        is_getattr = True
-                        if len(node.args) >= 1:
-                            target = node.func.value.value
-                            attr_arg = node.args[0]
-
-                    if is_getattr and attr_arg is not None:
-                        is_priv, attr_name = _is_private_attr_node(attr_arg)
-                        if is_priv:
-                            target_repr = (
-                                target.id
-                                if isinstance(target, ast.Name)
-                                else "target"
-                            )
-                            violations.append(
-                                Violation(
-                                    rule_name="fail_fast_defensive_getattr",
-                                    path=mod_ctx.rel_path,
-                                    lineno=node.lineno,
-                                    message=(
-                                        f"Defensive getattr walling on private attribute '{attr_name}' "
-                                        f"detected on {target_repr}. Use explicit state management."
-                                    ),
-                                    severity=Severity.ERROR,
-                                )
-                            )
-
-                # 2. Blanket exception swallowing detection
-                if isinstance(node, try_types):
-                    for handler in getattr(node, "handlers", []):
-                        is_blanket = False
-                        if handler.type is None:
-                            is_blanket = True
-                        elif isinstance(handler.type, ast.Name) and handler.type.id in (
-                            "Exception",
-                            "BaseException",
-                        ):
-                            is_blanket = True
-                        elif isinstance(handler.type, ast.Tuple):
-                            if any(
-                                isinstance(elt, ast.Name)
-                                and elt.id in ("Exception", "BaseException")
-                                for elt in handler.type.elts
-                            ):
-                                is_blanket = True
-
-                        if is_blanket and handler.body:
-                            if all(_is_swallow_stmt(stmt) for stmt in handler.body):
-                                violations.append(
-                                    Violation(
-                                        rule_name="fail_fast_silent_swallowing",
-                                        path=mod_ctx.rel_path,
-                                        lineno=handler.lineno,
-                                        message=(
-                                            "Silent exception swallowing detected in blanket exception handler. "
-                                            "Preserve crash context, log error, or re-raise."
-                                        ),
-                                        severity=Severity.ERROR,
-                                    )
-                                )
+                if ban_getattr and isinstance(node, ast.Call):
+                    found = _detect_defensive_getattr(node, mod_ctx.rel_path)
+                    if found is not None:
+                        violations.append(found)
+                if ban_swallow and isinstance(node, _TRY_TYPES):
+                    violations.extend(
+                        _detect_silent_swallowing(node, mod_ctx.rel_path)
+                    )
 
         return violations

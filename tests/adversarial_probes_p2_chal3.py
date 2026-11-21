@@ -19,6 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from harness.ast.standard_parser import StandardAstParser
 from harness.ast.tree_sitter_adapter import TreeSitterParser
+from harness.config.schema import RuleConfig
 from harness.foundation.types import ExecutionContext, GateStatus, Severity
 from harness.perception.classifier import CommandClassifier, CommandInterceptor
 from harness.perception.router import TieredRouter
@@ -26,7 +27,8 @@ from harness.rules.anti_cheat_rule import AntiCheatRule
 from harness.rules.cleanliness_rule import DocstringRule, MechanicalSlicingRule
 from harness.rules.engine import build_project_context
 from harness.rules.fail_fast_rule import FailFastRule
-from harness.rules.layering_rule import PrimitivesRule, PrivateSymbolRule
+from harness.rules.layering_rule import PrivateSymbolRule
+from harness.rules.primitives_rule import PrimitivesRule
 
 
 # ==============================================================================
@@ -142,7 +144,11 @@ def probe_v2_fail_fast_resilience() -> dict[str, Any]:
         for name, code in legitimate_cases.items():
             (pkg / f"legit_{name}.py").write_text(code)
 
-        ctx = build_project_context(root, scan_dirs=("harness",))
+        rule_cfg = RuleConfig(
+            atomic_io_allowed_paths=("harness/foundation/atomic_io.py",),
+            subprocess_allowed_paths=("harness/cli/",),
+        )
+        ctx = build_project_context(root, scan_dirs=("harness",), rule_config=rule_cfg)
         violations = rule.check(ctx)
 
     caught_files = {Path(v.path).stem for v in violations}
@@ -200,7 +206,11 @@ def probe_v3_cleanliness_precision() -> dict[str, Any]:
         for stem in good_stems:
             (pkg / f"{stem}.py").write_text('"""Valid docstring describing responsibility."""\n')
 
-        ctx = build_project_context(root, scan_dirs=("harness",))
+        rule_cfg = RuleConfig(
+            atomic_io_allowed_paths=("harness/foundation/atomic_io.py",),
+            subprocess_allowed_paths=("harness/cli/",),
+        )
+        ctx = build_project_context(root, scan_dirs=("harness",), rule_config=rule_cfg)
         violations = slicing_rule.check(ctx)
         flagged_stems = {Path(v.path).stem for v in violations}
 
@@ -219,10 +229,11 @@ def probe_v3_cleanliness_precision() -> dict[str, Any]:
         "neutralization": '"""本模块实现酸碱中和逻辑处理."""\n',
         "harmony_flow": '"""本模块提供协和式解析流程."""\n',
         "compromise_res": '"""本模块负责冲突和解仲裁."""\n',
+        "single_he": '"""本模块负责用户认证和授权."""\n',
     }
 
     violation_docstrings = {
-        "and_conj": '"""本模块负责用户认证和订单结算."""\n',
+        "also_responsible": '"""本模块负责用户认证同时负责订单结算."""\n',
         "as_well_as": '"""本模块处理数据清洗以及模型推断."""\n',
         "take_care_of": '"""本模块兼顾缓存管理与日志收集."""\n',
     }
@@ -240,7 +251,11 @@ def probe_v3_cleanliness_precision() -> dict[str, Any]:
         for name, doc in violation_docstrings.items():
             (pkg / f"bad_{name}.py").write_text(doc)
 
-        ctx = build_project_context(root, scan_dirs=("harness",))
+        rule_cfg = RuleConfig(
+            atomic_io_allowed_paths=("harness/foundation/atomic_io.py",),
+            subprocess_allowed_paths=("harness/cli/",),
+        )
+        ctx = build_project_context(root, scan_dirs=("harness",), rule_config=rule_cfg)
         violations = docstring_rule.check(ctx)
         flagged_names = {Path(v.path).stem for v in violations}
 
@@ -417,7 +432,11 @@ def probe_v5_layering_primitives_and_private_symbols() -> dict[str, Any]:
         for name, code in legit_cases.items():
             (pkg / f"legit_{name}.py").write_text(code)
 
-        ctx = build_project_context(root, scan_dirs=("harness",))
+        rule_cfg = RuleConfig(
+            atomic_io_allowed_paths=("harness/foundation/atomic_io.py",),
+            subprocess_allowed_paths=("harness/cli/",),
+        )
+        ctx = build_project_context(root, scan_dirs=("harness",), rule_config=rule_cfg)
 
         # Check PrimitivesRule
         prim_violations = primitives_rule.check(ctx)

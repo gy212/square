@@ -661,9 +661,15 @@ class CommandClassifier:
             return False
         if not any(_is_test_command(h) for h in context.history_commands):
             return False
+        source_exts = (
+            ".py", ".pyw", ".pyi", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs",
+            ".go", ".rs", ".java", ".kt", ".c", ".cc", ".cpp", ".h", ".hpp",
+            ".cs", ".rb", ".php", ".swift", ".scala", ".sh", ".sql",
+        )
         return any(
-            t.endswith((".py", ".pyw", ".c", ".cpp", ".rs", ".go")) or "harness/" in t
+            t.lower().endswith(source_exts)
             for t in tokens[1:]
+            if not t.startswith("-")
         )
 
     def _check_obsolete_test(self, cmd_str: str) -> bool:

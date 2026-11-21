@@ -1,18 +1,29 @@
-"""Inverted pyramid report generator aligned with specs/review_contract.md."""
+"""Inverted pyramid and structured JSON report generator aligned with specs/review_contract.md."""
 
 from __future__ import annotations
 
+import json
 import re
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from harness.adjudication.diff_inspector import split_diff_blocks
 from harness.foundation.types import BladeResult, BladeType, Verdict
+
+if TYPE_CHECKING:
+    from harness.adjudication.repo_audit import RepoAuditFacts
 
 
 _LOCATION_PATH_RE = re.compile(
     r"`([\w.\-/]+(?:/[\w.\-/]*|\.[A-Za-z][A-Za-z0-9]{0,7}))`"
     r"|(?<![\w./\-])([\w.\-]+(?:/[\w.\-]+)+\.[A-Za-z][A-Za-z0-9]{0,7})(?![\w./\-])"
 )
+_BLADE_NAMES: dict[BladeType, str] = {
+    BladeType.ROOT_CAUSE: "维度一：根因定位",
+    BladeType.ABSTRACTION_GRANULARITY: "维度二：抽象粒度",
+    BladeType.EVOLUTION_THOROUGHNESS: "维度三：演进彻底性",
+    BladeType.COMPLEXITY_ROI: "维度四：复杂度控制",
+    BladeType.INDEPENDENT_VERIFICATION: "维度五：验证独立性",
+}
 
 
 def _is_path_boundary_char(ch: str, adjacent_path_ch: str) -> bool:
@@ -48,7 +59,7 @@ def _text_mentions_diff_path(text: str, diff_path: str) -> bool:
 
 
 class InvertedPyramidFormatter:
-    """Formats adjudication results into formal inverted pyramid review reports."""
+    """Formats adjudication results into inverted pyramid, linear, or JSON review reports."""
 
     def format(
         self,
@@ -58,10 +69,22 @@ class InvertedPyramidFormatter:
         blade_evaluations: list[BladeResult],
         verdict: Verdict,
         fatal_cause: str,
+        *,
+        enforce_inverted_pyramid: bool = True,
     ) -> str:
-        """Render markdown report with verdict and summary in the opening lines."""
+        """Render markdown report in inverted pyramid or linear diagnostic layout."""
         verdict_label = self._get_verdict_label(verdict)
         failing_blades = [b for b in blade_evaluations if not b.passed]
+
+        if not enforce_inverted_pyramid:
+            return self._format_linear(
+                pr_diff=pr_diff,
+                blade_evaluations=blade_evaluations,
+                failing_blades=failing_blades,
+                verdict=verdict,
+                verdict_label=verdict_label,
+                fatal_cause=fatal_cause,
+            )
 
         lines: list[str] = [
             "# PR 审查报告",
@@ -76,7 +99,7 @@ class InvertedPyramidFormatter:
             lines.extend(self._render_approach_table(failing_blades))
         else:
             lines.append(
-                "当前提交方案切中源头本质，五个评审维度（根因定位、抽象粒度、演进彻底性、复杂度控制、验证独立性）全面通过，已完整闭环。"
+                "当前提交方案切中源头本质，启用的审查维度全面通过，已完整闭环。"
             )
             lines.append("")
 
@@ -86,9 +109,7 @@ class InvertedPyramidFormatter:
             if failing_blades:
                 lines.extend(self._render_blocking_items(failing_blades, pr_diff))
             else:
-                lines.append(
-                    f"### [P1-1] {fatal_cause}"
-                )
+                lines.append(f"### [P1-1] {fatal_cause}")
                 lines.append("")
                 lines.append("- **代码位置**：待整改模块核心变更点")
                 lines.append(f"- **问题本质**：{fatal_cause}")
@@ -107,6 +128,137 @@ class InvertedPyramidFormatter:
 
         return "\n".join(lines).strip() + "\n"
 
+    def _format_linear(
+        self,
+        *,
+        pr_diff: str,
+        blade_evaluations: list[BladeResult],
+        failing_blades: list[BladeResult],
+        verdict: Verdict,
+        verdict_label: str,
+        fatal_cause: str,
+    ) -> str:
+        """Render linear blade-by-blade diagnostic report with verdict placed at the bottom."""
+        lines: list[str] = ["# PR 诊断报告（线性展开模式）", "", "## 1. 分维度审查明细", ""]
+        for b in blade_evaluations:
+            dim = _BLADE_NAMES.get(b.blade, b.blade.value)
+            status = "通过" if b.passed else "未通过"
+            lines.append(f"### {dim}（{status}，score={b.score:.1f}）")
+            if b.observations:
+                for obs in b.observations:
+                    lines.append(f"- {obs}")
+            if not b.passed and b.fatal_cause:
+                lines.append(f"- **阻断原因**：{b.fatal_cause}")
+            if not b.passed and b.remediation:
+                lines.append(f"- **修复建议**：{b.remediation}")
+            lines.append("")
+
+        if failing_blades:
+            lines.append("## 2. 阻断问题清单")
+            lines.append("")
+            lines.extend(self._render_blocking_items(failing_blades, pr_diff))
+
+        lines.extend(
+            [
+                "## 最终裁决",
+                f"- **评审结论**：{verdict_label}",
+                f"- **核心结论**：{fatal_cause}",
+            ]
+        )
+        return "\n".join(lines).strip() + "\n"
+
+    def format_json(
+        self,
+        *,
+        task_spec: str,
+        pr_diff: str,
+        baseline: Any,
+        blade_evaluations: list[BladeResult],
+        verdict: Verdict,
+        fatal_cause: str,
+        repo_facts: RepoAuditFacts | None = None,
+        semantic_review_used: bool = False,
+        llm_provider: str | None = None,
+        llm_model: str | None = None,
+        created_at: str = "",
+    ) -> str:
+        """Serialize adjudication verdict, blades, baseline, and repo facts as JSON."""
+        baseline_data = None
+        if baseline is not None:
+            baseline_data = {
+                "task_goal": baseline.task_goal,
+                "problem_type": baseline.problem_type,
+                "expected_layer": baseline.expected_layer,
+                "allowed_scopes": list(baseline.allowed_scopes),
+                "sibling_scenarios": list(baseline.sibling_scenarios),
+                "expected_removals": list(baseline.expected_removals),
+                "contract_defects": list(baseline.contract_defects),
+            }
+
+        repo_data = None
+        if repo_facts is not None:
+            repo_data = {
+                "repo_root": repo_facts.repo_root,
+                "diff_paths": list(repo_facts.diff_paths),
+                "deleted_files": list(repo_facts.deleted_files),
+                "deleted_symbols": [
+                    {"path": p, "symbol": s} for p, s in repo_facts.deleted_symbols
+                ],
+                "residual_references": [
+                    {
+                        "rel_path": r.rel_path,
+                        "lineno": r.lineno,
+                        "kind": r.kind,
+                        "symbol": r.symbol,
+                    }
+                    for r in repo_facts.residual_references
+                ],
+                "sibling_modules": list(repo_facts.sibling_modules),
+                "module_callers": [
+                    {
+                        "rel_path": c.rel_path,
+                        "lineno": c.lineno,
+                        "kind": c.kind,
+                        "symbol": c.symbol,
+                    }
+                    for c in repo_facts.module_callers
+                ],
+                "incremental_violations": [
+                    {
+                        "rule_name": v.rule_name,
+                        "path": v.path,
+                        "lineno": v.lineno,
+                        "severity": v.severity.value,
+                        "message": v.message,
+                    }
+                    for v in repo_facts.incremental_violations
+                ],
+            }
+
+        payload = {
+            "verdict": verdict.value,
+            "verdict_label": self._get_verdict_label(verdict).strip("`"),
+            "fatal_cause": fatal_cause,
+            "semantic_review_used": semantic_review_used,
+            "llm_provider": llm_provider,
+            "llm_model": llm_model,
+            "created_at": created_at,
+            "baseline": baseline_data,
+            "blades": [
+                {
+                    "blade": b.blade.value,
+                    "passed": b.passed,
+                    "score": b.score,
+                    "observations": list(b.observations),
+                    "fatal_cause": b.fatal_cause,
+                    "remediation": b.remediation,
+                }
+                for b in blade_evaluations
+            ],
+            "repo_facts": repo_data,
+        }
+        return json.dumps(payload, ensure_ascii=False, indent=2)
+
     @staticmethod
     def _get_verdict_label(verdict: Verdict) -> str:
         """Return backticked verdict label per specs/review_contract.md."""
@@ -119,12 +271,10 @@ class InvertedPyramidFormatter:
     @staticmethod
     def _is_p0_blade(blade_res: BladeResult) -> bool:
         """Determine whether a failing blade represents a P0 blocker."""
-        return bool(
-            blade_res.blade
-            in (BladeType.ROOT_CAUSE, BladeType.ABSTRACTION_GRANULARITY)
-            or (blade_res.fatal_cause and "P0" in blade_res.fatal_cause)
-            or blade_res.score == 0.0
-        )
+        cause = blade_res.fatal_cause or ""
+        if "[P1]" in cause and "P0" not in cause:
+            return False
+        return bool("P0" in cause or blade_res.score == 0.0)
 
     def _render_approach_table(self, failing_blades: list[BladeResult]) -> list[str]:
         """Render 3-column architecture route table per specs/review_contract.md §5."""
@@ -132,15 +282,8 @@ class InvertedPyramidFormatter:
             "| 评审维度 | 当前方案缺陷 | 建议重构方案 |",
             "| :--- | :--- | :--- |",
         ]
-        blade_names = {
-            BladeType.ROOT_CAUSE: "维度一：根因定位",
-            BladeType.ABSTRACTION_GRANULARITY: "维度二：抽象粒度",
-            BladeType.EVOLUTION_THOROUGHNESS: "维度三：演进彻底性",
-            BladeType.COMPLEXITY_ROI: "维度四：复杂度控制",
-            BladeType.INDEPENDENT_VERIFICATION: "维度五：验证独立性",
-        }
         for b in failing_blades:
-            dimension = blade_names.get(b.blade, b.blade.value)
+            dimension = _BLADE_NAMES.get(b.blade, b.blade.value)
             flaw = b.fatal_cause or "违反架构设计准则"
             remediation = b.remediation or "退回第一性原理从源头重构"
             rows.append(f"| **{dimension}** | {flaw} | {remediation} |")
@@ -201,11 +344,8 @@ class InvertedPyramidFormatter:
                 tag = f"[P1-{p1_count}]"
 
             location = self._extract_blade_location(b, pr_diff)
-
             raw_title = b.fatal_cause or f"{b.blade.value} 违规"
-            title = (
-                raw_title[4:].strip() if raw_title.startswith("[P0]") else raw_title
-            )
+            title = re.sub(r"^\[P[01]\]\s*", "", raw_title).strip()
             observed = (
                 "；".join(b.observations)
                 if b.observations

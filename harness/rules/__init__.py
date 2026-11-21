@@ -2,22 +2,35 @@
 
 from harness.rules.anti_cheat_rule import AntiCheatRule
 from harness.rules.budget_rule import FunctionBudgetRule, ModuleBudgetRule
-from harness.rules.cleanliness_rule import CleanlinessRule, DocstringRule, PureInitRule
-from harness.rules.engine import (
-    ArchitectureRule,
+from harness.rules.cleanliness_rule import (
+    CleanlinessRule,
+    DocstringRule,
+    MechanicalSlicingRule,
+    PureInitRule,
+)
+from harness.rules.context_builder import (
     ModuleContext,
     ProjectContext,
-    RuleEngine,
     build_project_context,
 )
+from harness.rules.engine import ArchitectureRule, RuleEngine
 from harness.rules.fail_fast_rule import FailFastRule
 from harness.rules.layering_rule import (
     CycleDetectionRule,
     LayeringRule,
-    PrimitivesRule,
     PrivateSymbolRule,
 )
-from harness.rules.ratchet import RatchetEngine, ratchet
+from harness.rules.primitives_rule import PrimitivesRule
+from harness.rules.ratchet import (
+    RatchetBaseline,
+    RatchetEngine,
+    aggregate_violations,
+    build_baseline,
+    load_baseline,
+    ratchet,
+    save_baseline,
+    violation_fingerprint,
+)
 from harness.rules.test_contract_rule import TestContractRule
 
 __all__ = [
@@ -29,15 +42,22 @@ __all__ = [
     "FailFastRule",
     "FunctionBudgetRule",
     "LayeringRule",
+    "MechanicalSlicingRule",
     "ModuleBudgetRule",
     "ModuleContext",
     "PrimitivesRule",
     "PrivateSymbolRule",
     "ProjectContext",
     "PureInitRule",
+    "RatchetBaseline",
     "RatchetEngine",
     "RuleEngine",
     "TestContractRule",
+    "aggregate_violations",
+    "build_baseline",
     "build_project_context",
+    "load_baseline",
     "ratchet",
+    "save_baseline",
+    "violation_fingerprint",
 ]

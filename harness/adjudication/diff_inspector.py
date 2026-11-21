@@ -24,6 +24,7 @@ _HUNK_CLASS_RE = re.compile(r"^@@[^@]*@@\s*class\s+(\w+)\b")
 _CLASS_DEF_RE = re.compile(r"^([ \t]*)class\s+(\w+)\b")
 _DEF_TEST_RE = re.compile(r"^([ \t]*)(?:async\s+)?def\s+(test_\w+)\b")
 _DEF_OR_CLASS_RE = re.compile(r"^([ \t]*)(?:(?:async\s+)?def|class)\s+\w+\b")
+_DEF_OR_CLASS_NAME_RE = re.compile(r"^(?:(?:async\s+)?def|class)\s+([A-Za-z_][A-Za-z0-9_]*)\b")
 _METHOD_SELF_RE = re.compile(r"^[ \t]*(?:async\s+)?def\s+\w+\s*\(\s*(?:self|cls)\b")
 _VERIFY_STMT_RE = re.compile(
     r"^[ \t]*(?:assert(?:\s|\(|$)"
@@ -322,3 +323,70 @@ def analyze_test_diff(diff_blocks: list[tuple[str, str]]) -> TestDiffSummary:
         if novel := ac - dc:
             deltas.append((tuple(d for d in d_list if unpres[d] > 0), tuple(a for a in a_list if novel[a] > 0)))
     return TestDiffSummary(frozenset(mod_tests), frozenset(del_funcs), frozenset(mod_files), has_unpres, tuple(deltas), "\n".join(add_skel), "\n".join(add_id))
+
+
+def extract_deleted_files(diff_blocks: list[tuple[str, str]]) -> tuple[str, ...]:
+    """Extract relative paths of files physically deleted in the diff."""
+    deleted: list[str] = []
+    for b_path, blk in diff_blocks:
+        lines = blk.splitlines()
+        is_deleted = any(
+            ln == "+++ /dev/null" or ln.startswith("deleted file mode ")
+            for ln in lines
+        )
+        if not is_deleted:
+            continue
+        target = b_path
+        for ln in lines:
+            if ln.startswith("diff --git "):
+                parsed = parse_diff_header_paths(ln)
+                if parsed and parsed[0]:
+                    target = parsed[0]
+                    break
+            elif ln.startswith("--- a/"):
+                target = ln[6:].strip()
+                break
+        if target and target not in deleted:
+            deleted.append(target)
+    return tuple(deleted)
+
+
+def extract_renamed_source_files(diff_blocks: list[tuple[str, str]]) -> tuple[str, ...]:
+    """Extract original relative paths of Python files moved/renamed in the diff."""
+    renamed: list[str] = []
+    for b_path, blk in diff_blocks:
+        for ln in blk.splitlines():
+            if ln.startswith("rename from "):
+                old_path = ln[12:].strip()
+                if old_path and old_path != b_path and old_path not in renamed:
+                    renamed.append(old_path)
+    return tuple(renamed)
+
+
+def extract_deleted_python_symbols(
+    diff_blocks: list[tuple[str, str]],
+) -> tuple[tuple[str, str], ...]:
+    """Extract (file_path, symbol) pairs for def/class symbols removed and not redefined."""
+    results: list[tuple[str, str]] = []
+    seen_pairs: set[tuple[str, str]] = set()
+    for path, blk in diff_blocks:
+        if not path or not path.endswith(".py"):
+            continue
+        deleted_order: list[str] = []
+        added_names: set[str] = set()
+        for _, hlines in split_block_hunks(blk):
+            pre_s = scan_python_image([(t, ln) for t, ln in hlines if t in (" ", "-")], False)
+            post_s = scan_python_image([(t, ln) for t, ln in hlines if t in (" ", "+")], False)
+            for tag, stripped, _ in pre_s:
+                if tag == "-" and (m := _DEF_OR_CLASS_NAME_RE.match(stripped)):
+                    name = m.group(1)
+                    if not (name.startswith("__") and name.endswith("__")):
+                        deleted_order.append(name)
+            for tag, stripped, _ in post_s:
+                if tag == "+" and (m := _DEF_OR_CLASS_NAME_RE.match(stripped)):
+                    added_names.add(m.group(1))
+        for name in deleted_order:
+            if name not in added_names and (path, name) not in seen_pairs:
+                seen_pairs.add((path, name))
+                results.append((path, name))
+    return tuple(results)

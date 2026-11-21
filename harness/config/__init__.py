@@ -1,6 +1,11 @@
 """L1 Config: Configuration subsystem for project customization."""
 
-from harness.config.loader import discover_config_file, load_config, load_config_from_str
+from harness.config.loader import (
+    discover_config_file,
+    load_config,
+    load_config_from_str,
+    resolve_config_relative_path,
+)
 from harness.config.schema import (
     CaseConfig,
     GateConfig,
@@ -20,4 +25,5 @@ __all__ = [
     "discover_config_file",
     "load_config",
     "load_config_from_str",
+    "resolve_config_relative_path",
 ]

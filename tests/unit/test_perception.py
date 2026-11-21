@@ -899,3 +899,55 @@ class TestCommandInterceptor:
         res = interceptor.intercept("(pytest tests/unit/test_ast.py && echo done)")
         assert res.status == GateStatus.ALLOW
         assert res.matched_rule in (None, "allowed")
+
+    def test_router_honors_gate_config_extensions_and_patterns_in_commands(self) -> None:
+        """cat/head/tail commands honor fast_path_extensions and fast_path_patterns from GateConfig."""
+        cfg = GateConfig(
+            fast_path_extensions=(".custom",),
+            fast_path_patterns=("notes/*",),
+        )
+        router = TieredRouter(config=cfg)
+        assert router.is_fast_path_command("cat guide.custom") is True
+        assert router.is_fast_path_command("head -n 20 notes/todo.txt") is True
+        assert router.is_fast_path_command("tail notes/log") is True
+        assert router.is_fast_path_command("cat docs/app.py") is False
+        assert router.is_fast_path_command("cat") is False
+
+    @pytest.mark.parametrize(
+        "cmd,expected",
+        [
+            ("cat >README.md", False),
+            ("cat a.md >docs/b.md", False),
+            ("cat a.md >>docs/b.md", False),
+            ("cat a.md > app.py", False),
+            ("cat < docs/a.md", False),
+            ("head -n 5 docs/a.md > out.txt", False),
+            ("cat README.md", True),
+            ("head -n 20 docs/guide.md", True),
+            ('cat "docs/a>b.md"', True),
+        ],
+    )
+    def test_router_rejects_redirections_on_fast_path_readers(
+        self, cmd: str, expected: bool
+    ) -> None:
+        """cat/head/tail commands with unquoted redirections are never granted fast-path."""
+        assert TieredRouter().is_fast_path_command(cmd) is expected
+
+    def test_post_verification_read_uses_language_extensions_without_harness_hardcode(self) -> None:
+        """Post-test reads of .ts/.go source files are intercepted; non-source files under harness/ pass."""
+        clf = CommandClassifier()
+        ctx_ts = ExecutionContext(
+            command="cat src/app.ts",
+            working_dir="/tmp",
+            modified_files=(),
+            history_commands=("pytest tests/unit/test_ast.py",),
+        )
+        assert clf.classify("cat src/app.ts", context=ctx_ts)[0] == "post_verification_extra_read"
+
+        ctx_doc = ExecutionContext(
+            command="cat harness/README.md",
+            working_dir="/tmp",
+            modified_files=(),
+            history_commands=("pytest tests/unit/test_ast.py",),
+        )
+        assert clf.classify("cat harness/README.md", context=ctx_doc)[0] is None

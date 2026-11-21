@@ -10,81 +10,100 @@ from pathlib import Path
 import sys
 from typing import Any
 
-from harness.adjudication.baseline_modeler import AdjudicationEngine
-from harness.cases.models import case_to_dict
-from harness.cases.registry import CaseRegistry
 from harness.cli.bootstrap import init_project
+from harness.cli.check_runner import run_baseline, run_check
 from harness.cli.hooks import evaluate_hook_stdin, parse_hook_stdin
+from harness.cli.review_runner import (
+    run_case_add,
+    run_case_export,
+    run_case_list,
+    run_review,
+)
 from harness.config.loader import load_config
-from harness.config.schema import GateConfig
+from harness.config.schema import HarnessConfig
 from harness.foundation.exceptions import (
     CaseRegistryError,
     ConfigurationError,
     HarnessError,
 )
-from harness.foundation.types import (
-    AntiPatternCase,
-    BadMotivationType,
-    GateStatus,
-    Severity,
-    Verdict,
-)
+from harness.foundation.types import BadMotivationType, GateStatus
 from harness.perception.classifier import CommandInterceptor
 from harness.perception.router import TieredRouter
-from harness.rules.engine import RuleEngine, build_project_context
 
 
-def _setup_check_and_intercept(subparsers: Any) -> None:
-    """Register check and intercept subcommands."""
+def _setup_check_and_baseline(subparsers: Any) -> None:
+    """Register check, baseline, and intercept subcommands."""
     check_parser = subparsers.add_parser(
         "check", help="Run static AST architecture rules and ratchet"
     )
+    check_parser.add_argument("path", nargs="?", default=".", help="Target file or directory to inspect")
+    check_parser.add_argument("--config", dest="config", default=None, help="Path to harness configuration file")
+    check_parser.add_argument("--baseline", dest="baseline", default=None, help="Path to ratchet baseline JSON file")
     check_parser.add_argument(
-        "path", nargs="?", default=".", help="Target directory to inspect"
+        "--no-baseline",
+        dest="no_baseline",
+        action="store_true",
+        default=False,
+        help="Ignore any discovered baseline and enforce zero violations",
     )
     check_parser.add_argument(
-        "--config",
-        dest="config",
-        default=None,
-        help="Path to harness configuration file",
+        "--update-baseline",
+        dest="update_baseline",
+        action="store_true",
+        default=False,
+        help="Rewrite baseline snapshot with current violations",
+    )
+
+    baseline_parser = subparsers.add_parser(
+        "baseline", help="Generate or verify a ratchet baseline snapshot"
+    )
+    baseline_parser.add_argument("path", nargs="?", default=".", help="Target directory or file to scan")
+    baseline_parser.add_argument("--config", dest="config", default=None, help="Path to harness configuration file")
+    baseline_parser.add_argument("--output", "-o", dest="output", default=None, help="Output baseline JSON file path")
+    baseline_parser.add_argument(
+        "--check",
+        dest="check_only",
+        action="store_true",
+        default=False,
+        help="Verify existing baseline without writing",
     )
 
     intercept_parser = subparsers.add_parser(
         "intercept", help="Dynamic command perception and interception"
     )
     intercept_parser.add_argument("command", help="Command string to inspect")
-    intercept_parser.add_argument(
-        "--config",
-        dest="config",
-        default=None,
-        help="Path to harness configuration file",
-    )
+    intercept_parser.add_argument("--config", dest="config", default=None, help="Path to harness configuration file")
 
 
 def _setup_review(subparsers: Any) -> None:
     """Register review subcommand."""
-    review_parser = subparsers.add_parser(
-        "review", help="Unanchored independent adjudication"
+    review_parser = subparsers.add_parser("review", help="Unanchored independent adjudication")
+    review_parser.add_argument("--task-spec", "--task", dest="task_spec", required=True, help="Task specification text or file")
+    review_parser.add_argument("--diff", dest="diff", required=True, help="Git diff text or file")
+    review_parser.add_argument("--repo", dest="repo", default=None, help="Repository root for AST repo audit")
+    review_parser.add_argument("--no-repo", dest="no_repo", action="store_true", default=False, help="Disable repository AST scanning")
+    review_parser.add_argument("--format", dest="output_format", choices=["markdown", "json"], default="markdown", help="Report output format")
+    review_parser.add_argument(
+        "--emit-prompt",
+        dest="emit_prompt",
+        action="store_true",
+        default=False,
+        help="Emit unified review prompt bundle without calling LLM",
     )
     review_parser.add_argument(
-        "--task-spec",
-        "--task",
-        dest="task_spec",
-        required=True,
-        help="Task specification text or file",
-    )
-    review_parser.add_argument(
-        "--diff", dest="diff", required=True, help="Git diff text or file"
-    )
-    review_parser.add_argument(
-        "--output", "-o", dest="output", default=None, help="Output report file path"
-    )
-    review_parser.add_argument(
-        "--config",
-        dest="config",
+        "--llm-provider",
+        dest="llm_provider",
+        choices=["openai", "anthropic", "gemini"],
         default=None,
-        help="Path to harness configuration file",
+        help="Override LLM provider for semantic review",
     )
+    review_parser.add_argument("--llm-model", dest="llm_model", default=None, help="Override LLM model name")
+    review_parser.add_argument("--llm-base-url", dest="llm_base_url", default=None, help="Override LLM API base URL")
+    review_parser.add_argument("--llm-api-key-env", dest="llm_api_key_env", default=None, help="Environment variable name holding LLM API key")
+    review_parser.add_argument("--no-llm", dest="no_llm", action="store_true", default=False, help="Force offline deterministic review even if LLM is configured")
+    review_parser.add_argument("--cases-db", dest="cases_db", default=None, help="Override anti-pattern case registry JSONL path")
+    review_parser.add_argument("--output", "-o", dest="output", default=None, help="Output report file path")
+    review_parser.add_argument("--config", dest="config", default=None, help="Path to harness configuration file")
 
 
 def _setup_case(subparsers: Any) -> None:
@@ -93,9 +112,7 @@ def _setup_case(subparsers: Any) -> None:
     case_subparsers = case_parser.add_subparsers(dest="case_action", required=True)
 
     add_parser = case_subparsers.add_parser("add", help="Register an anti-pattern case")
-    add_parser.add_argument(
-        "--id", dest="case_id", required=True, help="Unique case ID"
-    )
+    add_parser.add_argument("--id", dest="case_id", required=True, help="Unique case ID")
     add_parser.add_argument(
         "--motivation",
         "--type",
@@ -129,34 +146,19 @@ def _setup_case(subparsers: Any) -> None:
         default=None,
         help="Fatal cause analysis",
     )
+    add_parser.add_argument("--tags", dest="tags", default="", help="Comma-separated tags")
     add_parser.add_argument(
-        "--tags", dest="tags", default="", help="Comma-separated tags"
+        "--db", "--db-path", "--storage", dest="db_path", default=None, help="JSONL database path"
     )
     add_parser.add_argument(
-        "--db",
-        "--db-path",
-        "--storage",
-        dest="db_path",
-        default=None,
-        help="JSONL database path",
-    )
-    add_parser.add_argument(
-        "--config",
-        dest="config",
-        default=None,
-        help="Path to harness configuration file",
+        "--config", dest="config", default=None, help="Path to harness configuration file"
     )
 
     list_parser = case_subparsers.add_parser(
         "list", help="List registered anti-pattern cases"
     )
     list_parser.add_argument(
-        "--db",
-        "--db-path",
-        "--storage",
-        dest="db_path",
-        default=None,
-        help="JSONL database path",
+        "--db", "--db-path", "--storage", dest="db_path", default=None, help="JSONL database path"
     )
     list_parser.add_argument(
         "--format",
@@ -166,20 +168,32 @@ def _setup_case(subparsers: Any) -> None:
         help="Output format",
     )
     list_parser.add_argument(
+        "--motivation", "--type", dest="motivation", default=None, help="Filter by motivation"
+    )
+    list_parser.add_argument("--filter", dest="filter", default=None, help="Search filter")
+    list_parser.add_argument(
+        "--config", dest="config", default=None, help="Path to harness configuration file"
+    )
+
+    export_parser = case_subparsers.add_parser(
+        "export", help="Export registered cases as a few-shot prompt"
+    )
+    export_parser.add_argument(
+        "--db", "--db-path", "--storage", dest="db_path", default=None, help="JSONL database path"
+    )
+    export_parser.add_argument(
         "--motivation",
         "--type",
         dest="motivation",
+        choices=[m.value for m in BadMotivationType],
         default=None,
-        help="Filter by motivation",
+        help="Filter exported cases by motivation",
     )
-    list_parser.add_argument(
-        "--filter", dest="filter", default=None, help="Search filter"
+    export_parser.add_argument(
+        "--limit", dest="limit", type=int, default=None, help="Maximum number of cases to export"
     )
-    list_parser.add_argument(
-        "--config",
-        dest="config",
-        default=None,
-        help="Path to harness configuration file",
+    export_parser.add_argument(
+        "--config", dest="config", default=None, help="Path to harness configuration file"
     )
 
 
@@ -202,6 +216,19 @@ def _setup_init_and_hook(subparsers: Any) -> None:
         dest="layers",
         default=None,
         help="Comma-separated ordered architectural layers (low to high)",
+    )
+    init_parser.add_argument(
+        "--baseline",
+        dest="create_baseline",
+        action="store_true",
+        default=False,
+        help="Generate initial ratchet baseline snapshot during initialization",
+    )
+    init_parser.add_argument(
+        "--python-bin",
+        dest="python_bin",
+        default=None,
+        help="Explicit Python executable path for generated hook commands",
     )
     init_parser.add_argument(
         "--json",
@@ -236,58 +263,11 @@ def _build_parser() -> argparse.ArgumentParser:
         description="Constraint Engineering Harness Framework CLI",
     )
     subparsers = parser.add_subparsers(dest="subcommand", required=True)
-    _setup_check_and_intercept(subparsers)
+    _setup_check_and_baseline(subparsers)
     _setup_review(subparsers)
     _setup_case(subparsers)
     _setup_init_and_hook(subparsers)
     return parser
-
-
-def _handle_check(args: argparse.Namespace) -> int:
-    """Execute architecture rule check on target directory."""
-    if args.config and not Path(args.config).is_file():
-        sys.stderr.write(f"Error: Configuration file not found: {args.config}\n")
-        return 2
-
-    target_path = Path(args.path).resolve()
-    config = load_config(args.config, search_dirs=[target_path, Path.cwd()])
-
-    ctx = build_project_context(
-        root_path=target_path, scan_dirs=(".",), rule_config=config.rules
-    )
-    engine = RuleEngine(config=config.rules)
-    engine.register_rules(engine.default_rules())
-    violations = engine.run(ctx)
-    blocking = [
-        v for v in violations if v.severity in (Severity.ERROR, Severity.FATAL)
-    ]
-    warnings = [
-        v for v in violations if v.severity not in (Severity.ERROR, Severity.FATAL)
-    ]
-
-    if blocking:
-        sys.stdout.write(
-            f"Architecture check failed: {len(blocking)} blocking violation(s) detected.\n"
-        )
-        for v in violations:
-            sys.stdout.write(
-                f"  - [{v.severity.value.upper()}][{v.rule_name}] {v.path}:{v.lineno} {v.message}\n"
-            )
-        return 1
-
-    if warnings:
-        sys.stdout.write(f"Architecture check warnings ({len(warnings)}):\n")
-        for w in warnings:
-            sys.stdout.write(
-                f"  - [{w.severity.value.upper()}][{w.rule_name}] {w.path}:{w.lineno} {w.message}\n"
-            )
-        sys.stdout.write(
-            f"[PASS] 0 blocking architecture violations found in {target_path}.\n"
-        )
-        return 0
-
-    sys.stdout.write(f"[PASS] 0 architecture violations found in {target_path}.\n")
-    return 0
 
 
 def _handle_intercept(args: argparse.Namespace) -> int:
@@ -317,110 +297,35 @@ def _handle_intercept(args: argparse.Namespace) -> int:
     return 0
 
 
-def _handle_review(args: argparse.Namespace) -> int:
-    """Execute unanchored independent adjudication."""
-    if args.config and not Path(args.config).is_file():
-        sys.stderr.write(f"Error: Configuration file not found: {args.config}\n")
-        return 2
-
-    task_path = Path(args.task_spec)
-    task_content = (
-        task_path.read_text(encoding="utf-8") if task_path.is_file() else args.task_spec
-    )
-
-    if not task_content or not task_content.strip():
-        sys.stderr.write("Error: Task specification cannot be empty.\n")
-        return 2
-
-    diff_raw = args.diff.strip()
-    diff_path = Path(args.diff)
-    if ("\n" not in diff_raw) and (
-        "/" in diff_raw
-        or "\\" in diff_raw
-        or diff_raw.endswith((".diff", ".patch", ".txt"))
-    ):
-        if not diff_path.is_file():
-            sys.stderr.write(f"Error: Diff file '{args.diff}' does not exist.\n")
-            return 2
-        diff_content = diff_path.read_text(encoding="utf-8")
-    else:
-        diff_content = (
-            diff_path.read_text(encoding="utf-8")
-            if diff_path.is_file()
-            else args.diff
-        )
-
-    if not diff_content or not diff_content.strip():
-        sys.stderr.write("Error: Diff content cannot be empty (0 lines).\n")
-        return 2
-
-    config = load_config(args.config)
-    engine = AdjudicationEngine(config.review)
-    report = engine.adjudicate(task_spec=task_content, pr_diff=diff_content)
-
-    sys.stdout.write(report.markdown_output + "\n")
-    if args.output:
-        out_path = Path(args.output).resolve()
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(report.markdown_output, encoding="utf-8")
-
-    return 0 if report.verdict == Verdict.MERGE else 1
-
-
 def _handle_case(args: argparse.Namespace) -> int:
-    """Execute anti-pattern case registry actions."""
-    if args.config and not Path(args.config).is_file():
-        sys.stderr.write(f"Error: Configuration file not found: {args.config}\n")
-        return 2
-
-    config = load_config(args.config)
-    db_path = args.db_path or config.cases.registry_path
-    registry = CaseRegistry(db_path)
-
+    """Dispatch anti-pattern case registry subcommands."""
     if args.case_action == "add":
-        cause = args.cause or f"Anti-pattern violation under {args.motivation}"
-        tags = tuple(t.strip() for t in args.tags.split(",") if t.strip())
-        valid_mot_vals = {m.value for m in BadMotivationType}
-        if args.motivation not in valid_mot_vals:
-            valid_list = ", ".join(sorted(valid_mot_vals))
-            sys.stderr.write(
-                f"Error: Invalid motivation '{args.motivation}'. Must be one of: {valid_list}\n"
-            )
-            return 2
-        mot_val = BadMotivationType(args.motivation)
-        case = AntiPatternCase(
+        return run_case_add(
             case_id=args.case_id,
-            motivation=mot_val,
+            motivation=args.motivation,
             title=args.title,
-            bad_code_or_behavior=args.snippet,
-            guided_code_or_rule=args.guidance,
-            fatal_cause_analysis=cause,
-            tags=tags,
+            snippet=args.snippet,
+            guidance=args.guidance,
+            cause=args.cause,
+            tags=args.tags,
+            db_path=args.db_path,
+            config_path=args.config,
         )
-        try:
-            registry.add_case(case)
-            sys.stdout.write(
-                f"Successfully added case '{case.case_id}' to {registry.storage_path}.\n"
-            )
-            return 0
-        except HarnessError as err:
-            sys.stderr.write(f"Failed to add case: {err}\n")
-            return 1
-
     if args.case_action == "list":
-        cases = registry.list_cases(motivation=args.motivation, filter_by=args.filter)
-        if args.format == "json":
-            sys.stdout.write(
-                json.dumps(
-                    [case_to_dict(c) for c in cases], indent=2, ensure_ascii=False
-                )
-                + "\n"
-            )
-        else:
-            for c in cases:
-                sys.stdout.write(f"[{c.case_id}] {c.title} ({c.motivation.value})\n")
-        return 0
-
+        return run_case_list(
+            db_path=args.db_path,
+            output_format=args.format,
+            motivation=args.motivation,
+            filter_by=args.filter,
+            config_path=args.config,
+        )
+    if args.case_action == "export":
+        return run_case_export(
+            db_path=args.db_path,
+            motivation=args.motivation,
+            limit=args.limit,
+            config_path=args.config,
+        )
     return 2
 
 
@@ -432,7 +337,11 @@ def _handle_init(args: argparse.Namespace) -> int:
         else None
     )
     summary = init_project(
-        Path(args.path), force=args.force, layers=parsed_layers
+        Path(args.path),
+        force=args.force,
+        layers=parsed_layers,
+        create_baseline=args.create_baseline,
+        python_bin=args.python_bin,
     )
     if args.json_output:
         sys.stdout.write(json.dumps(summary, indent=2, ensure_ascii=False) + "\n")
@@ -444,18 +353,20 @@ def _handle_init(args: argparse.Namespace) -> int:
     )
     layers_text = ", ".join(summary["allowed_layers"])
     sys.stdout.write(f"  allowed_layers: {layers_text}\n")
+    if summary.get("baseline_entries") is not None:
+        sys.stdout.write(f"  baseline_entries: {summary['baseline_entries']}\n")
     for rel_path, status in summary["files"].items():
         sys.stdout.write(f"  - {rel_path}: {status}\n")
     return 0
 
 
-def _load_hook_gate_config(
+def _load_hook_config(
     config_path: str | None,
     payload: Mapping[str, Any],
-) -> GateConfig:
-    """Load GateConfig from explicit path or upward ancestor discovery."""
+) -> HarnessConfig:
+    """Load HarnessConfig from explicit path or upward ancestor discovery."""
     if config_path:
-        return load_config(config_path).gates
+        return load_config(config_path)
 
     search_dirs: list[Path] = []
     payload_cwd = payload.get("cwd")
@@ -469,7 +380,7 @@ def _load_hook_gate_config(
                 search_dirs.append(Path(wp))
 
     search_dirs.append(Path.cwd())
-    return load_config(None, search_dirs=search_dirs).gates
+    return load_config(None, search_dirs=search_dirs)
 
 
 def _handle_hook(args: argparse.Namespace) -> int:
@@ -480,10 +391,61 @@ def _handle_hook(args: argparse.Namespace) -> int:
 
     raw_stdin = sys.stdin.read()
     payload = parse_hook_stdin(raw_stdin)
-    gate_config = _load_hook_gate_config(args.config, payload)
-    decision = evaluate_hook_stdin(payload, agent=args.agent, config=gate_config)
+    hook_cfg = _load_hook_config(args.config, payload)
+    decision = evaluate_hook_stdin(
+        payload,
+        agent=args.agent,
+        config=hook_cfg.gates,
+        case_config=hook_cfg.cases,
+    )
     sys.stdout.write(json.dumps(decision, ensure_ascii=False) + "\n")
     return 0
+
+
+def _dispatch_subcommand(args: argparse.Namespace) -> int:
+    """Route parsed CLI arguments to the corresponding command runner."""
+    if args.subcommand == "check":
+        return run_check(
+            args.path,
+            config_path=args.config,
+            baseline_path=args.baseline,
+            no_baseline=args.no_baseline,
+            update_baseline=args.update_baseline,
+        )
+    if args.subcommand == "baseline":
+        return run_baseline(
+            args.path,
+            config_path=args.config,
+            output_path=args.output,
+            check_only=args.check_only,
+        )
+    if args.subcommand == "intercept":
+        return _handle_intercept(args)
+    if args.subcommand == "review":
+        return run_review(
+            task_spec=args.task_spec,
+            diff=args.diff,
+            repo=args.repo,
+            no_repo=args.no_repo,
+            output_format=args.output_format,
+            emit_prompt=args.emit_prompt,
+            llm_provider=args.llm_provider,
+            llm_model=args.llm_model,
+            llm_base_url=args.llm_base_url,
+            llm_api_key_env=args.llm_api_key_env,
+            no_llm=args.no_llm,
+            cases_db=args.cases_db,
+            output=args.output,
+            config_path=args.config,
+        )
+    if args.subcommand == "case":
+        return _handle_case(args)
+    if args.subcommand == "init":
+        return _handle_init(args)
+    if args.subcommand == "hook":
+        return _handle_hook(args)
+    sys.stderr.write(f"Unknown subcommand: {args.subcommand}\n")
+    return 2
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -495,22 +457,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return int(exc.code) if isinstance(exc.code, int) else 2
 
     try:
-        if args.subcommand == "check":
-            code = _handle_check(args)
-        elif args.subcommand == "intercept":
-            code = _handle_intercept(args)
-        elif args.subcommand == "review":
-            code = _handle_review(args)
-        elif args.subcommand == "case":
-            code = _handle_case(args)
-        elif args.subcommand == "init":
-            code = _handle_init(args)
-        elif args.subcommand == "hook":
-            code = _handle_hook(args)
-        else:
-            sys.stderr.write(f"Unknown subcommand: {args.subcommand}\n")
-            code = 2
-
+        code = _dispatch_subcommand(args)
         sys.stdout.flush()
         return code
     except ConfigurationError as err:

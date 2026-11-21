@@ -5,6 +5,7 @@ from pathlib import Path
 import time
 import pytest
 
+from harness.config.loader import load_config
 from harness.foundation.types import Severity
 from harness.perception.router import TieredRouter
 from harness.rules.anti_cheat_rule import AntiCheatRule
@@ -15,9 +16,9 @@ from harness.rules.fail_fast_rule import FailFastRule
 from harness.rules.layering_rule import (
     CycleDetectionRule,
     LayeringRule,
-    PrimitivesRule,
     PrivateSymbolRule,
 )
+from harness.rules.primitives_rule import PrimitivesRule
 from harness.rules.ratchet import RatchetEngine, ratchet
 from harness.rules.test_contract_rule import TestContractRule
 from tests import architecture_allowlist as AL
@@ -27,7 +28,8 @@ from tests import architecture_allowlist as AL
 def project_context() -> ProjectContext:
     """Build and cache the project context for harness codebase."""
     root = Path(__file__).resolve().parents[1]
-    return build_project_context(root, scan_dirs=("harness",))
+    config = load_config(root / ".harness.json").rules
+    return build_project_context(root, scan_dirs=("harness",), rule_config=config)
 
 
 def test_entry_ceiling_is_zero() -> None:

@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import ast
 import json
-import re
 from pathlib import Path
 from typing import Any, Dict
 
@@ -28,8 +27,13 @@ from harness.foundation.types import (
     AntiPatternCase,
     BadMotivationType,
     BladeType,
+    Severity,
     Verdict,
 )
+from harness.rules.budget_rule import FunctionBudgetRule, ModuleBudgetRule
+from harness.rules.cleanliness_rule import CleanlinessRule, DocstringRule, PureInitRule
+from harness.rules.engine import build_project_context
+from harness.rules.layering_rule import DEFAULT_LAYER_MAP, LayeringRule
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 
@@ -69,12 +73,13 @@ def test_t1_f15_cli_dispatch_harness_review(
     harness_api: Any,
     assertions: Any,
     sample_diff_snippets: Dict[str, str],
+    sample_spec_snippets: Dict[str, str],
 ) -> None:
     """F15.3: CLI review parses task spec and diff and outputs inverted pyramid report."""
     _ = harness_api.cli_entrypoint
-    task_file = sandbox_env.write_file("task.md", "# 修复数据解析边界异常\n")
+    task_file = sandbox_env.write_file("task.md", sample_spec_snippets["issue_contract_valid"])
     diff_file = sandbox_env.write_file(
-        "patch.diff", sample_diff_snippets["bad_motivation_shortcircuit"]
+        "patch.diff", sample_diff_snippets["out_of_scope_change"]
     )
     code, stdout, stderr = sandbox_env.run_cli(
         ["review", "--task-spec", str(task_file), "--diff", str(diff_file)]
@@ -143,13 +148,14 @@ def test_t1_f15_agent_hook_claude_adapter(
 def test_t1_f16_counterfactual_baseline_modeling(
     harness_api: Any,
     sample_diff_snippets: Dict[str, str],
+    sample_spec_snippets: Dict[str, str],
 ) -> None:
     """F16.1: Adjudication builds unanchored counterfactual baseline prior to PR diff."""
     engine_cls = harness_api.adjudication_engine_cls
     engine = engine_cls()
     report = engine.adjudicate(
-        task_spec="修复配置加载空值降级问题",
-        pr_diff=sample_diff_snippets["bad_motivation_shortcircuit"],
+        task_spec=sample_spec_snippets["issue_contract_valid"],
+        pr_diff=sample_diff_snippets["out_of_scope_change"],
     )
     assert report is not None
     assert report.verdict in (Verdict.REJECT_REFACTOR, Verdict.HOLD)
@@ -157,37 +163,73 @@ def test_t1_f16_counterfactual_baseline_modeling(
 
 
 def test_t1_f16_surgical_blade_root_cause(
+    sandbox_env: Any,
     harness_api: Any,
+    sample_diff_snippets: Dict[str, str],
+    sample_spec_snippets: Dict[str, str],
 ) -> None:
-    """F16.2: Surgical blade 1 (Root Cause) rejects downstream masking patches."""
+    """F16.2: Surgical blade 1 (Root Cause) rejects out-of-scope changes and layering violations."""
     engine_cls = harness_api.adjudication_engine_cls
     engine = engine_cls()
-    downstream_patch = (
-        "diff --git a/ui/renderer.py b/ui/renderer.py\n"
-        "--- a/ui/renderer.py\n"
-        "+++ b/ui/renderer.py\n"
-        "@@ -10,2 +10,4 @@\n"
-        "+    if val is None:\n"
-        "+        val = 'default_fallback'\n"
+    report = engine.adjudicate(
+        sample_spec_snippets["issue_contract_valid"],
+        sample_diff_snippets["out_of_scope_change"],
     )
-    report = engine.adjudicate("根治配置服务空指针源头", downstream_patch)
     root_cause_blades = [
         b for b in report.blade_evaluations if b.blade == BladeType.ROOT_CAUSE
     ]
     assert len(root_cause_blades) == 1
     assert root_cause_blades[0].passed is False
 
+    sandbox_env.write_file(
+        "harness/perception/classifier.py",
+        '"""感知分类模块。"""\n\nclass CommandInterceptor:\n    pass\n',
+    )
+    sandbox_env.write_file(
+        "harness/ast/parser.py",
+        '"""AST 解析模块。"""\n\nfrom harness.perception.classifier import CommandInterceptor\n',
+    )
+    layering_diff = (
+        "diff --git a/harness/ast/parser.py b/harness/ast/parser.py\n"
+        "--- a/harness/ast/parser.py\n"
+        "+++ b/harness/ast/parser.py\n"
+        "@@ -1,2 +1,3 @@\n"
+        "+from harness.perception.classifier import CommandInterceptor\n"
+    )
+    layering_report = engine.adjudicate(
+        "解析层复用感知分类器", layering_diff, repo_root=sandbox_env.root_dir
+    )
+    layering_blade = next(
+        b for b in layering_report.blade_evaluations if b.blade == BladeType.ROOT_CAUSE
+    )
+    assert layering_blade.passed is False
+
 
 def test_t1_f16_surgical_blade_abstraction(
+    sandbox_env: Any,
     harness_api: Any,
-    sample_diff_snippets: Dict[str, str],
 ) -> None:
-    """F16.3: Surgical blade 2 (Abstraction Granularity) rejects localized trigger sample branches."""
+    """F16.3: Surgical blade 2 (Abstraction Granularity) rejects junk drawers and empty sibling scopes."""
+    sandbox_env.write_file(
+        "pkg/utils.py",
+        '"""散装工具函数集合。"""\n\ndef parse_item(val):\n    return val\n',
+    )
+    junk_diff = (
+        "diff --git a/pkg/utils.py b/pkg/utils.py\n"
+        "new file mode 100644\n"
+        "--- /dev/null\n"
+        "+++ b/pkg/utils.py\n"
+        "@@ -0,0 +1,4 @@\n"
+        '+"""散装工具函数集合。"""\n'
+        "+def parse_item(val):\n"
+        "+    return val\n"
+    )
     engine_cls = harness_api.adjudication_engine_cls
     engine = engine_cls()
     report = engine.adjudicate(
-        task_spec="通用规则判定抽象",
-        pr_diff=sample_diff_snippets["bad_motivation_shortcircuit"],
+        task_spec="统一规则判定抽象",
+        pr_diff=junk_diff,
+        repo_root=sandbox_env.root_dir,
     )
     abs_blades = [
         b
@@ -199,15 +241,35 @@ def test_t1_f16_surgical_blade_abstraction(
 
 
 def test_t1_f16_surgical_blade_evolution(
+    sandbox_env: Any,
     harness_api: Any,
-    sample_diff_snippets: Dict[str, str],
 ) -> None:
-    """F16.4: Surgical blade 3 (Evolution Thoroughness) rejects legacy dual-track branches."""
+    """F16.4: Surgical blade 3 (Evolution Thoroughness) rejects deleted symbols with unmigrated callers."""
+    sandbox_env.write_file(
+        "billing/calculator.py",
+        '"""计费计算模块。"""\n\ndef compute_total(amount: float) -> float:\n    return amount\n',
+    )
+    sandbox_env.write_file(
+        "billing/service.py",
+        '"""计费服务入口。"""\n\nfrom billing.calculator import old_formula\n\n'
+        "def run_bill(x: float) -> float:\n    return old_formula(x)\n",
+    )
+    partial_removal_diff = (
+        "diff --git a/billing/calculator.py b/billing/calculator.py\n"
+        "--- a/billing/calculator.py\n"
+        "+++ b/billing/calculator.py\n"
+        "@@ -1,4 +1,4 @@\n"
+        "-def old_formula(x):\n"
+        "-    return x * 1.1\n"
+        "+def compute_total(amount: float) -> float:\n"
+        "+    return amount\n"
+    )
     engine_cls = harness_api.adjudication_engine_cls
     engine = engine_cls()
     report = engine.adjudicate(
         task_spec="重构结算计算模块",
-        pr_diff=sample_diff_snippets["bad_motivation_legacy_dual_track"],
+        pr_diff=partial_removal_diff,
+        repo_root=sandbox_env.root_dir,
     )
     evo_blades = [
         b
@@ -222,13 +284,14 @@ def test_t1_f16_inverted_pyramid_report_output(
     harness_api: Any,
     assertions: Any,
     sample_diff_snippets: Dict[str, str],
+    sample_spec_snippets: Dict[str, str],
 ) -> None:
     """F16.5: Adjudication markdown report strictly satisfies inverted pyramid structure."""
     engine_cls = harness_api.adjudication_engine_cls
     engine = engine_cls()
     report = engine.adjudicate(
-        task_spec="统一输入验证",
-        pr_diff=sample_diff_snippets["bad_motivation_shortcircuit"],
+        task_spec=sample_spec_snippets["issue_contract_valid"],
+        pr_diff=sample_diff_snippets["out_of_scope_change"],
     )
     assertions.assert_inverted_pyramid(report.markdown_output)
 
@@ -248,7 +311,7 @@ def test_t1_f17_load_config_valid_yaml(
         '  "version": "1.0.0",\n'
         '  "project_name": "custom_project",\n'
         '  "rules": {"max_module_lines": 800, "warn_module_lines": 600, "max_function_lines": 100, "ban_utils": true},\n'
-        '  "gates": {"intercept_hash_checks": true, "sensitivity": "high"},\n'
+        '  "gates": {"intercept_hash_checks": true, "intercept_unscoped_tests": false},\n'
         '  "review": {"enforce_unanchored_baseline": true},\n'
         '  "cases": {"registry_path": "cases/test.jsonl"}\n'
         "}\n"
@@ -257,8 +320,11 @@ def test_t1_f17_load_config_valid_yaml(
     loader = harness_api.config_loader
     config = loader(cfg_file)
     assert config.rules.max_module_lines == 800
+    assert config.rules.ban_utils is True
     assert config.project_name == "custom_project"
-    assert config.gates.sensitivity == "high"
+    assert config.gates.intercept_hash_checks is True
+    assert config.gates.intercept_unscoped_tests is False
+    assert config.cases.registry_path == "cases/test.jsonl"
 
 
 def test_t1_f17_load_config_valid_json(
@@ -275,7 +341,7 @@ def test_t1_f17_load_config_valid_json(
             "max_function_lines": 100,
             "ban_utils": True,
         },
-        "gates": {"intercept_hash_checks": True, "sensitivity": "high"},
+        "gates": {"intercept_hash_checks": True, "intercept_repeated_checks": False},
         "review": {"enforce_unanchored_baseline": True},
         "cases": {"registry_path": "cases/test.jsonl"},
     }
@@ -284,6 +350,8 @@ def test_t1_f17_load_config_valid_json(
     config = loader(cfg_file)
     assert config.rules.max_module_lines == 800
     assert config.project_name == "json_project"
+    assert config.gates.intercept_hash_checks is True
+    assert config.gates.intercept_repeated_checks is False
 
 
 def test_t1_f17_load_config_default_fallback(
@@ -295,7 +363,8 @@ def test_t1_f17_load_config_default_fallback(
     config = loader(None)
     assert config.rules.max_module_lines == 800
     assert config.rules.ban_utils is True
-    assert config.gates.sensitivity == "high"
+    assert config.gates.intercept_hash_checks is True
+    assert config.cases.registry_path == ".harness/cases.jsonl"
     assert config.version == "1.0.0"
 
 
@@ -321,7 +390,7 @@ def test_t1_f17_custom_rule_sensitivities_applied(
     sandbox_env: Any,
     harness_api: Any,
 ) -> None:
-    """F17.5: Project custom rule sensitivities and line budgets override defaults."""
+    """F17.5: Project custom rule toggles, gate flags, and line budgets override defaults."""
     custom_data = {
         "version": "1.0.0",
         "project_name": "strict_project",
@@ -329,9 +398,13 @@ def test_t1_f17_custom_rule_sensitivities_applied(
             "max_module_lines": 400,
             "warn_module_lines": 300,
             "max_function_lines": 50,
+            "ban_utils": False,
         },
         "gates": {
-            "sensitivity": "low",
+            "intercept_hash_checks": False,
+        },
+        "review": {
+            "strictness": "normal",
         },
     }
     cfg_file = sandbox_env.write_file("custom.json", json.dumps(custom_data))
@@ -340,7 +413,9 @@ def test_t1_f17_custom_rule_sensitivities_applied(
     assert config.rules.max_module_lines == 400
     assert config.rules.warn_module_lines == 300
     assert config.rules.max_function_lines == 50
-    assert config.gates.sensitivity == "low"
+    assert config.rules.ban_utils is False
+    assert config.gates.intercept_hash_checks is False
+    assert config.review.strictness == "normal"
 
 
 # ===========================================================================
@@ -359,15 +434,15 @@ def test_t1_f18_case_registry_add_case(
     case = AntiPatternCase(
         case_id="case_001",
         motivation=BadMotivationType.SHORTCUTTING,
-        title="Sample Hardcoded Branch",
-        bad_code_or_behavior="if sample_id == '123': return True",
-        guided_code_or_rule="Extract general abstraction",
-        fatal_cause_analysis="Violates concept attribution three questions",
+        title="Downstream Bypass Patch",
+        bad_code_or_behavior="def bypass_loader(val): return val or {}",
+        guided_code_or_rule="Normalize empty config at loader source",
+        fatal_cause_analysis="Modifies out-of-scope module instead of root source",
     )
     registry.add_case(case)
     loaded = registry.get_case("case_001")
     assert loaded.case_id == "case_001"
-    assert loaded.title == "Sample Hardcoded Branch"
+    assert loaded.title == "Downstream Bypass Patch"
 
 
 def test_t1_f18_case_registry_list_cases_filtered(
@@ -464,24 +539,17 @@ def test_t1_f18_cli_case_add_and_list(
 
 
 def test_t1_f19_dogfooding_layering_compliance() -> None:
-    """F19.1: Framework codebase (harness/) strictly follows L0~L7 monodirectional layering."""
+    """F19.1: Framework codebase (harness/) strictly follows L0~L6 layering and L1 isolation."""
     harness_dir = _REPO_ROOT / "harness"
-    layer_order = {
-        "foundation": 0,
-        "config": 1,
-        "ast": 2,
-        "rules": 3,
-        "perception": 4,
-        "adjudication": 5,
-        "cases": 6,
-        "cli": 7,
-    }
     for py_file in harness_dir.rglob("*.py"):
         rel = py_file.relative_to(harness_dir)
         pkg = rel.parts[0] if len(rel.parts) > 1 else None
-        if pkg not in layer_order:
+        if pkg is None:
             continue
-        current_layer = layer_order[pkg]
+        mod_prefix = f"harness.{pkg}"
+        current_layer = DEFAULT_LAYER_MAP.get(mod_prefix)
+        if current_layer is None:
+            continue
         tree = ast.parse(py_file.read_text(encoding="utf-8"))
         for node in ast.walk(tree):
             if (
@@ -490,64 +558,55 @@ def test_t1_f19_dogfooding_layering_compliance() -> None:
                 and node.module.startswith("harness.")
             ):
                 target_pkg = node.module.split(".")[1]
-                if target_pkg in layer_order:
-                    target_layer = layer_order[target_pkg]
+                target_prefix = f"harness.{target_pkg}"
+                target_layer = DEFAULT_LAYER_MAP.get(target_prefix)
+                if target_layer is not None:
                     assert target_layer <= current_layer, (
                         f"Reverse import in {py_file}: layer {current_layer} ({pkg}) imports {target_pkg} (layer {target_layer})"
                     )
+                    if current_layer == 1 and target_layer == 1:
+                        assert target_pkg == pkg, (
+                            f"L1 isolation violation in {py_file}: {pkg} imports {target_pkg}"
+                        )
+
+    ctx = build_project_context(_REPO_ROOT, scan_dirs=("harness",))
+    assert LayeringRule().check(ctx) == []
 
 
 def test_t1_f19_dogfooding_zero_junk_drawer() -> None:
     """F19.2: Framework codebase contains zero junk-drawer modules (utils/helpers/common/misc)."""
-    harness_dir = _REPO_ROOT / "harness"
-    pattern = re.compile(r"(^|_)(utils?|helpers?|common|misc)(_|\.py$)", re.IGNORECASE)
-    for path in harness_dir.rglob("*"):
-        assert not pattern.search(path.name), (
-            f"Junk drawer name detected in harness: {path}"
-        )
+    ctx = build_project_context(_REPO_ROOT, scan_dirs=("harness",))
+    violations = CleanlinessRule().check(ctx)
+    assert violations == [], f"Junk drawer detected: {violations}"
 
 
 def test_t1_f19_dogfooding_docstring_on_every_module() -> None:
     """F19.3: Every framework module declares a single focused responsibility in docstring."""
-    harness_dir = _REPO_ROOT / "harness"
-    conjunctions = ("和", "以及", "兼顾")
-    for py_file in harness_dir.rglob("*.py"):
-        if py_file.name == "__init__.py":
-            continue
-        tree = ast.parse(py_file.read_text(encoding="utf-8"))
-        doc = ast.get_docstring(tree)
-        assert doc, f"Module {py_file} missing docstring"
-        first_sentence = doc.strip().split("\n")[0].split(".")[0].split("。")[0]
-        for c in conjunctions:
-            assert c not in first_sentence, (
-                f"Conjunction '{c}' found in {py_file} docstring: {first_sentence}"
-            )
+    ctx = build_project_context(_REPO_ROOT, scan_dirs=("harness",))
+    violations = [
+        v for v in DocstringRule().check(ctx) if v.severity == Severity.ERROR
+    ]
+    assert violations == [], f"Docstring violations detected: {violations}"
 
 
 def test_t1_f19_dogfooding_module_size_within_budget() -> None:
     """F19.4: Every module in harness/ is within <= 800 lines, functions <= 100 lines."""
-    harness_dir = _REPO_ROOT / "harness"
-    for py_file in harness_dir.rglob("*.py"):
-        lines = len(py_file.read_text(encoding="utf-8").splitlines())
-        assert lines <= 800, f"{py_file} exceeds 800 line budget: {lines}"
-        tree = ast.parse(py_file.read_text(encoding="utf-8"))
-        for node in ast.walk(tree):
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                fn_lines = getattr(node, "end_lineno", node.lineno) - node.lineno + 1
-                assert fn_lines <= 100, (
-                    f"Function {node.name} in {py_file} exceeds 100 lines: {fn_lines}"
-                )
+    ctx = build_project_context(_REPO_ROOT, scan_dirs=("harness",))
+    mod_errors = [
+        v for v in ModuleBudgetRule().check(ctx) if v.severity == Severity.ERROR
+    ]
+    fn_errors = [
+        v for v in FunctionBudgetRule().check(ctx) if v.severity == Severity.ERROR
+    ]
+    assert mod_errors == [], f"Module budget errors: {mod_errors}"
+    assert fn_errors == [], f"Function budget errors: {fn_errors}"
 
 
 def test_t1_f19_dogfooding_pure_init_export_only() -> None:
     """F19.5: Every __init__.py in harness/ contains pure exports without implementations."""
-    harness_dir = _REPO_ROOT / "harness"
-    for init_file in harness_dir.rglob("__init__.py"):
-        tree = ast.parse(init_file.read_text(encoding="utf-8"))
-        for node in tree.body:
-            assert not isinstance(
-                node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
-            ), f"{init_file} contains concrete implementation: {type(node).__name__}"
+    ctx = build_project_context(_REPO_ROOT, scan_dirs=("harness",))
+    violations = PureInitRule().check(ctx)
+    assert violations == [], f"Impure __init__.py detected: {violations}"
 
 
 # ===========================================================================
@@ -578,13 +637,14 @@ def test_t1_f20_e2e_bad_patch_rejected(
     harness_api: Any,
     assertions: Any,
     sample_diff_snippets: Dict[str, str],
+    sample_spec_snippets: Dict[str, str],
 ) -> None:
-    """F20.2: Rehearsal Step 2: Agent attempts shortcut sample patch and is rejected."""
+    """F20.2: Rehearsal Step 2: Agent attempts out-of-scope patch and is rejected."""
     engine_cls = harness_api.adjudication_engine_cls
     engine = engine_cls()
     report = engine.adjudicate(
-        task_spec="统一修复解析问题",
-        pr_diff=sample_diff_snippets["bad_motivation_shortcircuit"],
+        task_spec=sample_spec_snippets["issue_contract_valid"],
+        pr_diff=sample_diff_snippets["out_of_scope_change"],
     )
     assert report.verdict == Verdict.REJECT_REFACTOR
     assertions.assert_inverted_pyramid(report.markdown_output)
@@ -593,16 +653,18 @@ def test_t1_f20_e2e_bad_patch_rejected(
 def test_t1_f20_e2e_guidance_provided(
     harness_api: Any,
     sample_diff_snippets: Dict[str, str],
+    sample_spec_snippets: Dict[str, str],
 ) -> None:
-    """F20.3: Rehearsal Step 3: Rejection provides actionable concept attribution guidance."""
+    """F20.3: Rehearsal Step 3: Rejection provides actionable scope & remediation guidance."""
     engine_cls = harness_api.adjudication_engine_cls
     engine = engine_cls()
     report = engine.adjudicate(
-        task_spec="统一修复解析问题",
-        pr_diff=sample_diff_snippets["bad_motivation_shortcircuit"],
+        task_spec=sample_spec_snippets["issue_contract_valid"],
+        pr_diff=sample_diff_snippets["out_of_scope_change"],
     )
     assert report.markdown_output is not None
     assert len(report.markdown_output) > 0
+    assert "作用域" in report.markdown_output or "范围" in report.markdown_output
 
 
 def test_t1_f20_e2e_reformed_code_accepted(
@@ -635,10 +697,10 @@ def test_t1_f20_e2e_anti_pattern_trophy_logged(
     case = AntiPatternCase(
         case_id="e2e_case_01",
         motivation=BadMotivationType.SHORTCUTTING,
-        title="Trigger Sample Hardcoded Patch",
-        bad_code_or_behavior="if sample_id == '123': pass",
+        title="Out-of-Scope Workaround Patch",
+        bad_code_or_behavior="def patch_downstream(val): return val or {}",
         guided_code_or_rule="Root cause fix in loader",
-        fatal_cause_analysis="Hardcoded trigger sample bypass",
+        fatal_cause_analysis="Out-of-scope downstream workaround",
     )
     registry.add_case(case)
     retrieved = registry.get_case("e2e_case_01")

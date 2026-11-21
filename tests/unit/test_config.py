@@ -7,6 +7,7 @@ from typing import Any
 
 import pytest
 
+from harness.config import resolve_config_relative_path
 from harness.config.loader import load_config, load_config_from_str
 from harness.config.schema import (
     CaseConfig,
@@ -31,38 +32,61 @@ class TestConfigDefaults:
             r.max_module_lines,
             r.warn_module_lines,
             r.max_function_lines,
+            r.warn_test_module_lines,
             r.ratchet_ceiling,
+            r.baseline_path,
         ) == (
             800,
             600,
             100,
-            0,
+            800,
+            None,
+            ".harness-baseline.json",
         )
-        assert (r.ban_utils, r.ban_defensive_getattr, r.ban_compression_cheating) == (
-            True,
-            True,
-            True,
-        )
-        assert "foundation" in r.allowed_layers and r.pure_init_only is True
+        assert (
+            r.ban_utils,
+            r.ban_defensive_getattr,
+            r.ban_silent_swallowing,
+            r.ban_compression_cheating,
+            r.ban_mechanical_slicing,
+            r.pure_init_only,
+            r.require_docstring_responsibility,
+            r.enforce_private_symbols,
+            r.enforce_test_contract,
+        ) == (True, True, True, True, True, True, True, True, True)
+        assert "foundation" in r.allowed_layers
+        assert (
+            r.atomic_io_allowed_paths,
+            r.subprocess_allowed_paths,
+            r.exclude_paths,
+        ) == ((), (), ())
 
     def test_default_gates_review_cases(self) -> None:
         cfg = HarnessConfig()
         g, rev, c = cfg.gates, cfg.review, cfg.cases
         assert (
-            g.sensitivity,
             g.intercept_hash_checks,
+            g.intercept_unscoped_tests,
+            g.intercept_repeated_checks,
             ".md" in g.fast_path_extensions,
-        ) == (
-            "high",
-            True,
-            True,
-        )
+        ) == (True, True, True, True)
         assert len(rev.active_blades) == 5 and BladeType.ROOT_CAUSE in rev.active_blades
+        assert (
+            rev.enforce_unanchored_baseline,
+            rev.enforce_inverted_pyramid,
+            rev.strictness,
+            rev.enable_repo_analysis,
+            rev.llm_provider,
+            rev.llm_model,
+            rev.llm_base_url,
+            rev.llm_api_key_env,
+            rev.llm_timeout_seconds,
+            rev.llm_max_tokens,
+        ) == (True, True, "strict", True, None, None, None, None, 60, 4096)
         assert (c.registry_path, c.max_few_shot_examples) == (
-            "cases/case_registry.jsonl",
+            ".harness/cases.jsonl",
             5,
         )
-        assert cfg.custom_anti_patterns == ()
 
 
 class TestConfigValidationInvariants:
@@ -84,8 +108,106 @@ class TestConfigValidationInvariants:
                 "rules.warn_module_lines",
             ),
             ({"rules": RuleConfig(ratchet_ceiling=-1)}, "rules.ratchet_ceiling"),
-            ({"gates": GateConfig(sensitivity="EXTREME")}, "gates.sensitivity"),
+            (
+                {"rules": RuleConfig(ratchet_ceiling=True)},  # type: ignore[arg-type]
+                "rules.ratchet_ceiling",
+            ),
+            ({"rules": RuleConfig(baseline_path="   ")}, "rules.baseline_path"),
+            (
+                {"rules": RuleConfig(ban_silent_swallowing="yes")},  # type: ignore[arg-type]
+                "rules.ban_silent_swallowing",
+            ),
+            (
+                {"rules": RuleConfig(ban_mechanical_slicing=1)},  # type: ignore[arg-type]
+                "rules.ban_mechanical_slicing",
+            ),
+            (
+                {"rules": RuleConfig(enforce_private_symbols=0)},  # type: ignore[arg-type]
+                "rules.enforce_private_symbols",
+            ),
+            (
+                {"rules": RuleConfig(atomic_io_allowed_paths=("",))},
+                "rules.atomic_io_allowed_paths",
+            ),
+            (
+                {"rules": RuleConfig(subprocess_allowed_paths=("  ",))},
+                "rules.subprocess_allowed_paths",
+            ),
+            ({"rules": RuleConfig(exclude_paths=("",))}, "rules.exclude_paths"),
             ({"review": ReviewConfig(strictness="relaxed")}, "review.strictness"),
+            (
+                {"review": ReviewConfig(enable_repo_analysis="true")},  # type: ignore[arg-type]
+                "review.enable_repo_analysis",
+            ),
+            (
+                {"review": ReviewConfig(llm_provider="azure", llm_model="gpt-4")},
+                "review.llm_provider",
+            ),
+            (
+                {"review": ReviewConfig(llm_provider="openai", llm_model=None)},
+                "review.llm_model",
+            ),
+            (
+                {"review": ReviewConfig(llm_provider="openai", llm_model="   ")},
+                "review.llm_model",
+            ),
+            (
+                {"review": ReviewConfig(llm_model="gpt-4o")},
+                "review.llm_provider",
+            ),
+            (
+                {"review": ReviewConfig(llm_base_url="https://api.example.com/v1")},
+                "review.llm_provider",
+            ),
+            (
+                {"review": ReviewConfig(llm_api_key_env="OPENAI_API_KEY")},
+                "review.llm_provider",
+            ),
+            (
+                {"review": ReviewConfig(llm_model="")},
+                "review.llm_model",
+            ),
+            (
+                {"review": ReviewConfig(llm_base_url="ftp://example.com")},
+                "review.llm_base_url",
+            ),
+            (
+                {"review": ReviewConfig(llm_base_url="https://")},
+                "review.llm_base_url",
+            ),
+            (
+                {"review": ReviewConfig(llm_base_url="https://bad host/v1")},
+                "review.llm_base_url",
+            ),
+            (
+                {"review": ReviewConfig(llm_api_key_env="1INVALID")},
+                "review.llm_api_key_env",
+            ),
+            (
+                {"review": ReviewConfig(llm_api_key_env="BAD-NAME")},
+                "review.llm_api_key_env",
+            ),
+            (
+                {"review": ReviewConfig(llm_api_key_env="OPENAI_API_KEY\n")},
+                "review.llm_api_key_env",
+            ),
+            (
+                {"review": ReviewConfig(llm_timeout_seconds=0)},
+                "review.llm_timeout_seconds",
+            ),
+            (
+                {"review": ReviewConfig(llm_timeout_seconds=True)},  # type: ignore[arg-type]
+                "review.llm_timeout_seconds",
+            ),
+            (
+                {"review": ReviewConfig(llm_max_tokens=0)},
+                "review.llm_max_tokens",
+            ),
+            (
+                {"review": ReviewConfig(llm_max_tokens=False)},  # type: ignore[arg-type]
+                "review.llm_max_tokens",
+            ),
+            ({"cases": CaseConfig(registry_path="  ")}, "cases.registry_path"),
             (
                 {"cases": CaseConfig(max_few_shot_examples=-1)},
                 "cases.max_few_shot_examples",
@@ -105,8 +227,27 @@ class TestConfigValidationInvariants:
             is None
         )
 
-    def test_ratchet_ceiling_zero_allowed(self) -> None:
-        assert validate_config(HarnessConfig(rules=RuleConfig(ratchet_ceiling=0))) is None
+    @pytest.mark.parametrize("ceiling", [None, 0, 5])
+    def test_ratchet_ceiling_valid_values(self, ceiling: int | None) -> None:
+        assert (
+            validate_config(HarnessConfig(rules=RuleConfig(ratchet_ceiling=ceiling)))
+            is None
+        )
+
+    @pytest.mark.parametrize("provider", ["openai", "anthropic", "gemini"])
+    def test_valid_llm_review_configurations(self, provider: str) -> None:
+        cfg = HarnessConfig(
+            review=ReviewConfig(
+                enable_repo_analysis=False,
+                llm_provider=provider,
+                llm_model="test-model",
+                llm_base_url="https://api.example.com/v1",
+                llm_api_key_env="_CUSTOM_API_KEY_1",
+                llm_timeout_seconds=1,
+                llm_max_tokens=1,
+            )
+        )
+        assert validate_config(cfg) is None
 
 
 class TestConfigLoaderSyntaxAdversarial:
@@ -140,8 +281,7 @@ class TestConfigLoaderSyntaxAdversarial:
             '{"rules": 12345}',
             '{"gates": "fast"}',
             '{"review": 42}',
-            '{"custom_anti_patterns": ["not_a_dict"]}',
-            '{"custom_anti_patterns": [123]}',
+            '{"cases": ["bad"]}',
         ],
     )
     def test_non_dict_subsections_raise_configuration_error(self, payload: str) -> None:
@@ -162,20 +302,39 @@ class TestConfigLoaderSyntaxAdversarial:
 
 
 class TestConfigLoaderBoundaryAdversarial:
-    """Verify loader handling of type mutations, null values, and enum conversions."""
+    """Verify loader handling of type mutations, null values, removed keys, and enum conversions."""
 
     @pytest.mark.parametrize(
         "payload",
         [
             '{"rules": {"max_module_lines": "800"}}',
             '{"rules": {"ratchet_ceiling": "not_int"}}',
-            '{"gates": {"sensitivity": 1}}',
+            '{"rules": {"ratchet_ceiling": false}}',
+            '{"rules": {"atomic_io_allowed_paths": "not_a_list"}}',
+            '{"rules": {"subprocess_allowed_paths": [""]}}',
+            '{"rules": {"exclude_paths": [123]}}',
             '{"review": {"active_blades": 123}}',
+            '{"review": {"llm_provider": "openai"}}',
+            '{"review": {"llm_model": "gpt-4o"}}',
+            '{"review": {"llm_base_url": "https://api.example.com/v1"}}',
+            '{"review": {"llm_api_key_env": "OPENAI_API_KEY"}}',
+            '{"review": {"llm_timeout_seconds": "60"}}',
             '{"version": null}',
             '{"project_name": null}',
         ],
     )
     def test_invalid_types_raise_configuration_error(self, payload: str) -> None:
+        with pytest.raises(ConfigurationError):
+            load_config_from_str(payload, format_hint="json")
+
+    @pytest.mark.parametrize(
+        "payload",
+        [
+            '{"gates": {"sensitivity": "high"}}',
+            '{"cases": {"auto_sync": true}}',
+        ],
+    )
+    def test_removed_legacy_fields_raise_configuration_error(self, payload: str) -> None:
         with pytest.raises(ConfigurationError):
             load_config_from_str(payload, format_hint="json")
 
@@ -192,19 +351,57 @@ class TestConfigLoaderBoundaryAdversarial:
         )
         assert cfg.review.active_blades == ()
 
-    def test_load_from_json_string(self) -> None:
-        raw = '{"project_name": "custom", "rules": {"max_module_lines": 500, "warn_module_lines": 400}}'
+    def test_load_from_json_string_with_new_fields(self) -> None:
+        raw = (
+            '{"project_name": "custom", '
+            '"rules": {"max_module_lines": 500, "warn_module_lines": 400, '
+            '"atomic_io_allowed_paths": ["pkg/io.py"], "exclude_paths": ["build/"], '
+            '"ratchet_ceiling": 3}, '
+            '"review": {"llm_provider": "openai", "llm_model": "gpt-4o", '
+            '"llm_base_url": "http://localhost:8080/v1", "llm_api_key_env": "MY_KEY"}}'
+        )
         cfg = load_config_from_str(raw, format_hint="json")
-        assert cfg.project_name == "custom" and cfg.rules.max_module_lines == 500
+        assert cfg.project_name == "custom"
+        assert cfg.rules.max_module_lines == 500
+        assert cfg.rules.atomic_io_allowed_paths == ("pkg/io.py",)
+        assert cfg.rules.exclude_paths == ("build/",)
+        assert cfg.rules.ratchet_ceiling == 3
+        assert (
+            cfg.review.llm_provider,
+            cfg.review.llm_model,
+            cfg.review.llm_base_url,
+            cfg.review.llm_api_key_env,
+        ) == ("openai", "gpt-4o", "http://localhost:8080/v1", "MY_KEY")
 
     def test_load_from_yaml_string(self) -> None:
-        raw = "project_name: pipeline\nrules:\n  max_module_lines: 600\ncustom_anti_patterns:\n  - name: p1\n"
+        raw = (
+            "project_name: pipeline\n"
+            "rules:\n"
+            "  max_module_lines: 600\n"
+            "  ban_silent_swallowing: false\n"
+            "  subprocess_allowed_paths:\n"
+            "    - cli/\n"
+        )
         cfg = load_config_from_str(raw, format_hint="yaml")
-        assert cfg.project_name == "pipeline" and len(cfg.custom_anti_patterns) == 1
+        assert cfg.project_name == "pipeline"
+        assert cfg.rules.ban_silent_swallowing is False
+        assert cfg.rules.subprocess_allowed_paths == ("cli/",)
 
 
 class TestConfigLoaderFilesystem:
     """Verify file resolution, path traversal, permissions, and symlink cycle safety."""
+
+    def test_load_repo_harness_json(self) -> None:
+        repo_cfg = load_config(Path(".harness.json"))
+        assert repo_cfg.project_name == "square"
+        assert repo_cfg.rules.ratchet_ceiling == 0
+        assert repo_cfg.rules.atomic_io_allowed_paths == (
+            "harness/foundation/atomic_io.py",
+        )
+        assert repo_cfg.rules.subprocess_allowed_paths == ("harness/cli/", "tests/")
+        assert repo_cfg.cases.registry_path == ".harness/cases.jsonl"
+        assert repo_cfg.review.enable_repo_analysis is True
+        assert repo_cfg.review.llm_provider is None
 
     def test_load_from_json_and_yaml_files(self, tmp_path: Path) -> None:
         j = tmp_path / "custom.json"
@@ -276,14 +473,76 @@ class TestConfigDiscoveryAndImmutability:
             cfg.version = "2.0.0"  # type: ignore[misc]
         with pytest.raises(FrozenInstanceError):
             cfg.rules.max_module_lines = 1000  # type: ignore[misc]
-        assert isinstance(cfg.rules.allowed_layers, tuple)
+        for seq in (
+            cfg.rules.allowed_layers,
+            cfg.rules.atomic_io_allowed_paths,
+            cfg.rules.subprocess_allowed_paths,
+            cfg.rules.exclude_paths,
+        ):
+            assert isinstance(seq, tuple)
         with pytest.raises(AttributeError):
             cfg.rules.allowed_layers.append("bad")  # type: ignore[attr-defined]
 
-    def test_custom_anti_patterns_deep_immutability(self) -> None:
-        cfg = load_config_from_str(
-            '{"custom_anti_patterns": [{"name": "anti1", "pattern": "def foo"}]}',
-            format_hint="json",
+
+class TestResolveConfigRelativePath:
+    """Verify SSOT config-relative path resolution across subdirectories and fallbacks."""
+
+    def test_absolute_path_returned_directly(self, tmp_path: Path) -> None:
+        abs_target = tmp_path / "abs" / "cases.jsonl"
+        cfg_file = tmp_path / "sub" / ".harness.json"
+        resolved = resolve_config_relative_path(
+            str(abs_target), start_dir=tmp_path, config_path=cfg_file
         )
-        with pytest.raises((TypeError, AttributeError)):
-            cfg.custom_anti_patterns[0]["name"] = "mutated"  # type: ignore[index]
+        assert resolved == abs_target
+
+    def test_explicit_config_path_takes_precedence_over_start_dir(
+        self, tmp_path: Path
+    ) -> None:
+        repo = tmp_path / "repo"
+        sub = repo / "pkg" / "nested"
+        sub.mkdir(parents=True)
+        (repo / ".harness.json").write_text('{"project_name": "root"}', encoding="utf-8")
+        custom_dir = tmp_path / "custom"
+        custom_dir.mkdir()
+        custom_cfg = custom_dir / "custom.json"
+        custom_cfg.write_text('{"project_name": "custom"}', encoding="utf-8")
+
+        resolved = resolve_config_relative_path(
+            ".harness/cases.jsonl", start_dir=sub, config_path=custom_cfg
+        )
+        assert resolved == custom_dir / ".harness/cases.jsonl"
+
+    def test_subdirectory_discovers_repo_root_config_file(self, tmp_path: Path) -> None:
+        repo = tmp_path / "repo"
+        sub = repo / "pkg" / "deep"
+        sub.mkdir(parents=True)
+        (repo / ".harness.json").write_text('{"project_name": "demo"}', encoding="utf-8")
+
+        resolved = resolve_config_relative_path(".harness/cases.jsonl", start_dir=sub)
+        assert resolved == repo / ".harness/cases.jsonl"
+
+    def test_subdirectory_falls_back_to_git_root_when_no_config(
+        self, tmp_path: Path
+    ) -> None:
+        repo = tmp_path / "git_repo"
+        sub = repo / "src" / "app"
+        sub.mkdir(parents=True)
+        (repo / ".git").mkdir()
+
+        resolved = resolve_config_relative_path(".harness/cases.jsonl", start_dir=sub)
+        assert resolved == repo / ".harness/cases.jsonl"
+
+    def test_falls_back_to_start_dir_or_cwd_without_config_or_git(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        plain = tmp_path / "plain_dir"
+        plain.mkdir()
+        assert (
+            resolve_config_relative_path(".harness/cases.jsonl", start_dir=plain)
+            == plain / ".harness/cases.jsonl"
+        )
+        monkeypatch.chdir(plain)
+        assert (
+            resolve_config_relative_path(".harness/cases.jsonl")
+            == plain / ".harness/cases.jsonl"
+        )

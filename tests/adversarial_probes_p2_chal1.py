@@ -18,6 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from harness.ast.standard_parser import StandardAstParser
 from harness.ast.tree_sitter_adapter import TreeSitterParser
+from harness.config.schema import RuleConfig
 from harness.foundation.atomic_io import atomic_write_text
 from harness.foundation.types import ExecutionContext, GateStatus
 from harness.perception.classifier import CommandClassifier
@@ -26,7 +27,8 @@ from harness.rules.anti_cheat_rule import AntiCheatRule
 from harness.rules.cleanliness_rule import DocstringRule, MechanicalSlicingRule, PureInitRule
 from harness.rules.engine import build_project_context
 from harness.rules.fail_fast_rule import FailFastRule
-from harness.rules.layering_rule import PrimitivesRule, PrivateSymbolRule
+from harness.rules.layering_rule import PrivateSymbolRule
+from harness.rules.primitives_rule import PrimitivesRule
 from harness.rules.ratchet import ratchet
 
 
@@ -85,7 +87,11 @@ def probe_l3_fail_fast_exception_swallowing_evasion() -> dict[str, Any]:
         for name, code in cases.items():
             (pkg / f"{name}.py").write_text(code)
 
-        ctx = build_project_context(root, scan_dirs=("harness",))
+        rule_cfg = RuleConfig(
+            atomic_io_allowed_paths=("harness/foundation/atomic_io.py",),
+            subprocess_allowed_paths=("harness/cli/",),
+        )
+        ctx = build_project_context(root, scan_dirs=("harness",), rule_config=rule_cfg)
         violations = rule.check(ctx)
         caught = {Path(v.path).stem for v in violations}
         for name in cases:
@@ -118,7 +124,11 @@ def probe_l3_fail_fast_defensive_getattr_evasion() -> dict[str, Any]:
         for name, code in cases.items():
             (pkg / f"{name}.py").write_text(code)
 
-        ctx = build_project_context(root, scan_dirs=("harness",))
+        rule_cfg = RuleConfig(
+            atomic_io_allowed_paths=("harness/foundation/atomic_io.py",),
+            subprocess_allowed_paths=("harness/cli/",),
+        )
+        ctx = build_project_context(root, scan_dirs=("harness",), rule_config=rule_cfg)
         violations = rule.check(ctx)
         caught = {Path(v.path).stem for v in violations}
         for name in cases:
@@ -146,7 +156,11 @@ def probe_l3_mechanical_slicing_underscore_evasion() -> dict[str, Any]:
         for name in cases:
             (pkg / name).write_text('"""Doc."""\ndef f(): pass\n')
 
-        ctx = build_project_context(root, scan_dirs=("harness",))
+        rule_cfg = RuleConfig(
+            atomic_io_allowed_paths=("harness/foundation/atomic_io.py",),
+            subprocess_allowed_paths=("harness/cli/",),
+        )
+        ctx = build_project_context(root, scan_dirs=("harness",), rule_config=rule_cfg)
         violations = rule.check(ctx)
         caught = {Path(v.path).name for v in violations}
         for name in cases:
@@ -178,7 +192,11 @@ def probe_l3_docstring_conjunction_false_positives() -> dict[str, Any]:
         for name, code in cases.items():
             (pkg / f"{name}.py").write_text(code)
 
-        ctx = build_project_context(root, scan_dirs=("harness",))
+        rule_cfg = RuleConfig(
+            atomic_io_allowed_paths=("harness/foundation/atomic_io.py",),
+            subprocess_allowed_paths=("harness/cli/",),
+        )
+        ctx = build_project_context(root, scan_dirs=("harness",), rule_config=rule_cfg)
         violations = rule.check(ctx)
         for v in violations:
             false_positives.append((v.path, v.message))
@@ -209,7 +227,11 @@ def probe_l3_primitives_single_entry_bypasses() -> dict[str, Any]:
         for name, code in cases.items():
             (pkg / f"{name}.py").write_text(code)
 
-        ctx = build_project_context(root, scan_dirs=("harness",))
+        rule_cfg = RuleConfig(
+            atomic_io_allowed_paths=("harness/foundation/atomic_io.py",),
+            subprocess_allowed_paths=("harness/cli/",),
+        )
+        ctx = build_project_context(root, scan_dirs=("harness",), rule_config=rule_cfg)
         violations = rule.check(ctx)
         caught = {Path(v.path).stem for v in violations}
         for name in cases:
@@ -238,7 +260,11 @@ def run():
         pkg = root / "harness"
         pkg.mkdir()
         (pkg / "test_access.py").write_text(code)
-        ctx = build_project_context(root, scan_dirs=("harness",))
+        rule_cfg = RuleConfig(
+            atomic_io_allowed_paths=("harness/foundation/atomic_io.py",),
+            subprocess_allowed_paths=("harness/cli/",),
+        )
+        ctx = build_project_context(root, scan_dirs=("harness",), rule_config=rule_cfg)
         violations = PrivateSymbolRule().check(ctx)
 
     return {

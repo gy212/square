@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import asdict
 import os
 from pathlib import Path
 import re
@@ -10,93 +11,98 @@ import shlex
 import sys
 from typing import Any
 
+from harness.config.loader import load_config
 from harness.config.schema import CaseConfig, GateConfig, ReviewConfig, RuleConfig
 from harness.foundation.atomic_io import (
-    atomic_read_json,
-    atomic_read_text,
-    atomic_write_json,
-    atomic_write_text,
+    atomic_read_json, atomic_read_text, atomic_write_json, atomic_write_text,
 )
-from harness.foundation.exceptions import ConfigurationError
+from harness.foundation.exceptions import ArchitectureViolationError, ConfigurationError
+from harness.rules.engine import RuleEngine, build_project_context
+from harness.rules.ratchet import build_baseline, load_baseline, save_baseline
 
-EXCLUDED_PACKAGE_DIRS: frozenset[str] = frozenset(
-    {"tests", "docs", ".git", ".venv", ".agents", ".claude", "__pycache__"}
-)
+EXCLUDED_PACKAGE_DIRS: frozenset[str] = frozenset({
+    "tests", "test", "testing", "docs", ".git", ".venv", "venv", "env", ".env",
+    ".agents", ".claude", "__pycache__", "node_modules", "dist", "build",
+    ".tox", ".nox", ".eggs", "site-packages", ".pytest_cache", ".mypy_cache", ".ruff_cache",
+})
 
 SQUARE_MARKER_START = "<!-- square:start -->"
 SQUARE_MARKER_END = "<!-- square:end -->"
-
-
-def build_hook_command(subcommand_args: str, *, portable: bool = False) -> str:
-    """Build a hook command string bound to the active Python interpreter or portable python3."""
-    if portable:
-        return f"python3 -m harness.cli.entrypoint {subcommand_args}"
-    python_bin = shlex.quote(os.path.abspath(sys.executable))
-    return f"{python_bin} -m harness.cli.entrypoint {subcommand_args}"
-
-
 PRE_COMMIT_TAG = "# square-managed"
 
 
-def detect_top_level_packages(target_dir: Path) -> list[str]:
-    """Detect top-level Python packages containing __init__.py in target_dir."""
-    packages: list[str] = []
-    for entry in sorted(target_dir.iterdir(), key=lambda p: p.name):
+def build_hook_command(
+    subcommand_args: str, *, portable: bool = True, python_bin: str | None = None
+) -> str:
+    """Build a hook command string using portable square CLI or explicit python interpreter."""
+    if python_bin is not None:
+        stripped = python_bin.strip()
+        if not stripped:
+            raise ConfigurationError("python_bin cannot be empty", key="python_bin")
+        has_sep = os.sep in stripped or "/" in stripped or (os.altsep is not None and os.altsep in stripped)
+        resolved_bin = os.path.abspath(stripped) if has_sep else stripped
+        return f"{shlex.quote(resolved_bin)} -m harness.cli.entrypoint {subcommand_args}"
+
+    if portable:
+        return f"square {subcommand_args}"
+    return f"{shlex.quote(os.path.abspath(sys.executable))} -m harness.cli.entrypoint {subcommand_args}"
+
+
+def _scan_packages_in_dir(scan_root: Path) -> list[str]:
+    """Return sorted direct child directory names containing __init__.py."""
+    found: list[str] = []
+    for entry in sorted(scan_root.iterdir(), key=lambda p: p.name):
         if not entry.is_dir():
             continue
-        if entry.name.startswith(".") or entry.name in EXCLUDED_PACKAGE_DIRS:
+        if (
+            entry.name.startswith(".")
+            or entry.name in EXCLUDED_PACKAGE_DIRS
+            or entry.name.endswith(".egg-info")
+        ):
             continue
         if (entry / "__init__.py").is_file():
-            packages.append(entry.name)
-    return packages
+            found.append(entry.name)
+    return found
+
+
+def detect_top_level_packages(target_dir: Path) -> list[str]:
+    """Detect top-level Python packages in target_dir and src/ layouts."""
+    packages = set(_scan_packages_in_dir(target_dir))
+    src_dir = target_dir / "src"
+    if src_dir.is_dir() and not (src_dir / "__init__.py").is_file():
+        packages.update(_scan_packages_in_dir(src_dir))
+    return sorted(packages)
+
+
+def _dataclass_to_json_dict(obj: Any) -> dict[str, Any]:
+    """Convert a config dataclass into a JSON-serializable dict with lists for tuples."""
+    out: dict[str, Any] = {}
+    for key, val in asdict(obj).items():
+        if isinstance(val, tuple):
+            out[key] = [item.value if hasattr(item, "value") else item for item in val]
+        else:
+            out[key] = val
+    return out
 
 
 def _build_default_harness_payload(
-    project_name: str,
-    allowed_layers: list[str],
+    project_name: str, allowed_layers: list[str], *, is_square_repo: bool = False
 ) -> dict[str, Any]:
     """Construct validated default .harness.json structure for a project."""
-    rules = RuleConfig()
-    gates = GateConfig()
-    review = ReviewConfig()
-    cases = CaseConfig()
+    rules_dict = _dataclass_to_json_dict(RuleConfig())
+    rules_dict["allowed_layers"] = list(allowed_layers)
+    rules_dict["atomic_io_allowed_paths"] = ["harness/foundation/atomic_io.py"] if is_square_repo else []
+    rules_dict["subprocess_allowed_paths"] = ["harness/cli/", "tests/"] if is_square_repo else []
+    if is_square_repo:
+        rules_dict["ratchet_ceiling"] = 0
+
     return {
         "version": "1.0.0",
         "project_name": project_name,
-        "rules": {
-            "max_module_lines": rules.max_module_lines,
-            "warn_module_lines": rules.warn_module_lines,
-            "max_function_lines": rules.max_function_lines,
-            "ban_utils": rules.ban_utils,
-            "ban_defensive_getattr": rules.ban_defensive_getattr,
-            "ban_compression_cheating": rules.ban_compression_cheating,
-            "pure_init_only": rules.pure_init_only,
-            "require_docstring_responsibility": rules.require_docstring_responsibility,
-            "enforce_test_contract": rules.enforce_test_contract,
-            "warn_test_module_lines": rules.warn_test_module_lines,
-            "ratchet_ceiling": rules.ratchet_ceiling,
-            "allowed_layers": list(allowed_layers),
-        },
-        "gates": {
-            "fast_path_extensions": list(gates.fast_path_extensions),
-            "fast_path_patterns": list(gates.fast_path_patterns),
-            "strict_gate_extensions": list(gates.strict_gate_extensions),
-            "intercept_hash_checks": gates.intercept_hash_checks,
-            "intercept_unscoped_tests": gates.intercept_unscoped_tests,
-            "intercept_repeated_checks": gates.intercept_repeated_checks,
-            "sensitivity": gates.sensitivity,
-        },
-        "review": {
-            "enforce_unanchored_baseline": review.enforce_unanchored_baseline,
-            "enforce_inverted_pyramid": review.enforce_inverted_pyramid,
-            "active_blades": [blade.value for blade in review.active_blades],
-            "strictness": review.strictness,
-        },
-        "cases": {
-            "registry_path": cases.registry_path,
-            "auto_sync": cases.auto_sync,
-            "max_few_shot_examples": cases.max_few_shot_examples,
-        },
+        "rules": rules_dict,
+        "gates": _dataclass_to_json_dict(GateConfig()),
+        "review": _dataclass_to_json_dict(ReviewConfig()),
+        "cases": _dataclass_to_json_dict(CaseConfig()),
     }
 
 
@@ -105,6 +111,8 @@ def _write_harness_config(
     project_name: str,
     allowed_layers: list[str],
     force: bool,
+    *,
+    is_square_repo: bool,
 ) -> str:
     """Create or overwrite .harness.json according to force flag."""
     config_path = target_dir / ".harness.json"
@@ -112,11 +120,11 @@ def _write_harness_config(
     if existed and not force:
         return "skipped"
 
-    payload = _build_default_harness_payload(project_name, allowed_layers)
+    payload = _build_default_harness_payload(
+        project_name, allowed_layers, is_square_repo=is_square_repo
+    )
     atomic_write_json(config_path, payload)
-    if existed:
-        return "updated"
-    return "created"
+    return "updated" if existed else "created"
 
 
 def _render_square_markdown_block() -> str:
@@ -234,21 +242,20 @@ def _is_square_repo(root: Path) -> bool:
     return (root / "harness" / "foundation").is_dir()
 
 
-def _merge_antigravity_hooks(target_dir: Path, *, portable: bool = False) -> str:
+def _merge_antigravity_hooks(
+    target_dir: Path,
+    *,
+    portable: bool = True,
+    python_bin: str | None = None,
+) -> str:
     """Create or merge Square PreToolUse hook into .agents/hooks.json."""
     hooks_path = target_dir / ".agents" / "hooks.json"
-    hook_cmd = build_hook_command("hook --agent antigravity", portable=portable)
+    hook_cmd = build_hook_command(
+        "hook --agent antigravity", portable=portable, python_bin=python_bin
+    )
     square_entry: dict[str, Any] = {
         "PreToolUse": [
-            {
-                "matcher": "run_command",
-                "hooks": [
-                    {
-                        "type": "command",
-                        "command": hook_cmd,
-                    }
-                ],
-            }
+            {"matcher": "run_command", "hooks": [{"type": "command", "command": hook_cmd}]}
         ]
     }
 
@@ -258,11 +265,7 @@ def _merge_antigravity_hooks(target_dir: Path, *, portable: bool = False) -> str
 
     existing = atomic_read_json(hooks_path)
     if not isinstance(existing, dict):
-        raise ConfigurationError(
-            f"Expected JSON object in {hooks_path}",
-            path=str(hooks_path),
-        )
-
+        raise ConfigurationError(f"Expected JSON object in {hooks_path}", path=str(hooks_path))
     if existing.get("square") == square_entry:
         return "unchanged"
 
@@ -301,10 +304,7 @@ def _is_square_claude_command(command: Any) -> bool:
     args = rest[1:]
     if "--agent=claude" in args:
         return True
-    for idx, tok in enumerate(args[:-1]):
-        if tok == "--agent" and args[idx + 1] == "claude":
-            return True
-    return False
+    return any(tok == "--agent" and args[idx + 1] == "claude" for idx, tok in enumerate(args[:-1]))
 
 
 def _upsert_claude_bash_hook(
@@ -325,9 +325,7 @@ def _upsert_claude_bash_hook(
             new_hooks: list[Any] = []
             entry_matched = False
             for item in entry["hooks"]:
-                if isinstance(item, dict) and _is_square_claude_command(
-                    item.get("command")
-                ):
+                if isinstance(item, dict) and _is_square_claude_command(item.get("command")):
                     entry_matched = True
                     found_square = True
                     if item.get("command") != target_cmd:
@@ -348,20 +346,23 @@ def _upsert_claude_bash_hook(
 
     if not found_square:
         updated_list.append(
-            {
-                "matcher": "Bash",
-                "hooks": [{"type": "command", "command": target_cmd}],
-            }
+            {"matcher": "Bash", "hooks": [{"type": "command", "command": target_cmd}]}
         )
         changed = True
-
     return updated_list, changed
 
 
-def _merge_claude_settings(target_dir: Path, *, portable: bool = False) -> str:
+def _merge_claude_settings(
+    target_dir: Path,
+    *,
+    portable: bool = True,
+    python_bin: str | None = None,
+) -> str:
     """Create or merge Square PreToolUse Bash hook into .claude/settings.json."""
     settings_path = target_dir / ".claude" / "settings.json"
-    hook_cmd = build_hook_command("hook --agent claude", portable=portable)
+    hook_cmd = build_hook_command(
+        "hook --agent claude", portable=portable, python_bin=python_bin
+    )
     bash_entry: dict[str, Any] = {
         "matcher": "Bash",
         "hooks": [{"type": "command", "command": hook_cmd}],
@@ -373,10 +374,7 @@ def _merge_claude_settings(target_dir: Path, *, portable: bool = False) -> str:
 
     existing = atomic_read_json(settings_path)
     if not isinstance(existing, dict):
-        raise ConfigurationError(
-            f"Expected JSON object in {settings_path}",
-            path=str(settings_path),
-        )
+        raise ConfigurationError(f"Expected JSON object in {settings_path}", path=str(settings_path))
 
     merged = dict(existing)
     raw_hooks = merged.get("hooks")
@@ -413,32 +411,114 @@ def _merge_claude_settings(target_dir: Path, *, portable: bool = False) -> str:
     return "updated"
 
 
-def _install_git_pre_commit(target_dir: Path, force: bool) -> str | None:
-    """Install executable .git/hooks/pre-commit running square check when .git exists."""
-    git_dir = target_dir / ".git"
-    if not git_dir.is_dir():
+def _resolve_commondir(git_dir: Path) -> Path:
+    """Follow git worktree commondir pointer when present."""
+    commondir_file = git_dir / "commondir"
+    if not commondir_file.is_file():
+        return git_dir
+    raw_common = atomic_read_text(commondir_file).strip()
+    if not raw_common:
+        return git_dir
+    common_path = Path(raw_common)
+    if common_path.is_absolute():
+        return common_path
+    return (git_dir / common_path).resolve()
+
+
+def _resolve_git_hooks_dir(target_dir: Path) -> Path | None:
+    """Resolve the git hooks directory for standard repos, worktrees, and submodules."""
+    git_entry = target_dir / ".git"
+    if git_entry.is_dir():
+        return _resolve_commondir(git_entry) / "hooks"
+    if not git_entry.is_file():
         return None
 
-    hook_path = git_dir / "hooks" / "pre-commit"
-    check_cmd = build_hook_command("check .")
+    gitdir_value = ""
+    for line in atomic_read_text(git_entry).splitlines():
+        stripped = line.strip()
+        if stripped.lower().startswith("gitdir:"):
+            gitdir_value = stripped.split(":", 1)[1].strip()
+            break
+    if not gitdir_value:
+        return None
+
+    raw_path = Path(gitdir_value)
+    git_dir = raw_path if raw_path.is_absolute() else (target_dir / raw_path).resolve()
+    if not git_dir.is_dir():
+        return None
+    effective_dir = _resolve_commondir(git_dir)
+    if not effective_dir.is_dir():
+        return None
+    return effective_dir / "hooks"
+
+
+def _install_git_pre_commit(
+    target_dir: Path,
+    force: bool,
+    *,
+    python_bin: str | None = None,
+) -> tuple[str, str] | None:
+    """Install executable pre-commit hook running square check when .git exists."""
+    hooks_dir = _resolve_git_hooks_dir(target_dir)
+    if hooks_dir is None:
+        return None
+
+    hook_path = hooks_dir / "pre-commit"
+    rel_key = (
+        hook_path.relative_to(target_dir).as_posix()
+        if hook_path.is_relative_to(target_dir)
+        else str(hook_path)
+    )
+    check_cmd = build_hook_command("check .", portable=False, python_bin=python_bin)
     script = f"#!/usr/bin/env sh\n{PRE_COMMIT_TAG}\nset -e\n{check_cmd}\n"
 
     if not hook_path.exists():
         atomic_write_text(hook_path, script)
         os.chmod(hook_path, 0o755)
-        return "created"
+        return rel_key, "created"
 
     existing = atomic_read_text(hook_path)
     if not force and PRE_COMMIT_TAG not in existing:
-        return "skipped"
-
+        return rel_key, "skipped"
     if existing == script:
         os.chmod(hook_path, 0o755)
-        return "unchanged"
+        return rel_key, "unchanged"
 
     atomic_write_text(hook_path, script)
     os.chmod(hook_path, 0o755)
-    return "updated"
+    return rel_key, "updated"
+
+
+def _create_initial_baseline(root: Path, force: bool) -> tuple[str, str, int]:
+    """Generate and persist initial ratchet baseline snapshot according to config."""
+    config = load_config(root / ".harness.json")
+    baseline_rel = config.rules.baseline_path
+    baseline_path = (root / baseline_rel).resolve()
+
+    if baseline_path.exists() and not force:
+        existing = load_baseline(baseline_path)
+        return baseline_rel, "skipped", existing.entry_ceiling
+
+    existed = baseline_path.exists()
+    ctx = build_project_context(root_path=root, scan_dirs=(".",), rule_config=config.rules)
+    engine = RuleEngine(config=config.rules)
+    engine.register_rules(engine.default_rules())
+    violations = engine.run(ctx)
+    baseline = build_baseline(violations)
+
+    ceiling = config.rules.ratchet_ceiling
+    if ceiling is not None and baseline.entry_ceiling > ceiling:
+        raise ArchitectureViolationError(
+            message=(
+                f"Initial baseline entries ({baseline.entry_ceiling}) exceed "
+                f"rules.ratchet_ceiling ({ceiling})."
+            ),
+            rule_name="ratchet",
+            violations=tuple(violations),
+        )
+
+    save_baseline(baseline_path, baseline)
+    return baseline_rel, ("updated" if existed else "created"), baseline.entry_ceiling
 
 
 def _resolve_initial_layers(
@@ -457,41 +537,46 @@ def init_project(
     target_dir: Path | str,
     force: bool = False,
     layers: Sequence[str] | None = None,
+    *,
+    create_baseline: bool = False,
+    python_bin: str | None = None,
 ) -> dict[str, Any]:
     """Initialize Square config, agent instructions, and lifecycle hooks idempotently."""
     root = Path(target_dir).resolve()
     if not root.exists():
-        raise ConfigurationError(
-            f"Target directory does not exist: {root}",
-            path=str(root),
-        )
+        raise ConfigurationError(f"Target directory does not exist: {root}", path=str(root))
     if not root.is_dir():
-        raise ConfigurationError(
-            f"Target path is not a directory: {root}",
-            path=str(root),
-        )
+        raise ConfigurationError(f"Target path is not a directory: {root}", path=str(root))
 
     project_name = root.name or "default"
+    is_square = _is_square_repo(root)
     detected_packages = detect_top_level_packages(root)
     allowed_layers = _resolve_initial_layers(root, layers)
-    portable_hooks = _is_square_repo(root)
 
     files_status: dict[str, str] = {
-        ".harness.json": _write_harness_config(root, project_name, allowed_layers, force),
+        ".harness.json": _write_harness_config(
+            root, project_name, allowed_layers, force, is_square_repo=is_square
+        ),
         "AGENTS.md": _inject_markdown_guidance(root / "AGENTS.md"),
         "CLAUDE.md": _inject_markdown_guidance(root / "CLAUDE.md"),
-        ".agents/hooks.json": _merge_antigravity_hooks(root, portable=portable_hooks),
-        ".claude/settings.json": _merge_claude_settings(root, portable=portable_hooks),
+        ".agents/hooks.json": _merge_antigravity_hooks(root, portable=True, python_bin=python_bin),
+        ".claude/settings.json": _merge_claude_settings(root, portable=True, python_bin=python_bin),
     }
 
-    git_status = _install_git_pre_commit(root, force)
-    if git_status is not None:
-        files_status[".git/hooks/pre-commit"] = git_status
+    git_result = _install_git_pre_commit(root, force, python_bin=python_bin)
+    if git_result is not None:
+        files_status[git_result[0]] = git_result[1]
+
+    baseline_entries: int | None = None
+    if create_baseline:
+        base_rel, base_status, baseline_entries = _create_initial_baseline(root, force)
+        files_status[base_rel] = base_status
 
     return {
         "target_dir": str(root),
         "project_name": project_name,
         "detected_packages": detected_packages,
         "allowed_layers": allowed_layers,
+        "baseline_entries": baseline_entries,
         "files": files_status,
     }

@@ -298,11 +298,24 @@ value = 42
         assert "FunctionDef" in compound_v[0].message
 
     def test_single_line_class_caught(self):
-        code = "class Empty: pass\n"
+        code = "class Compact: x = 1\n"
         violations = self.rule.check_source(code)
         compound_v = [v for v in violations if "single_line_compound" in v.rule_name]
         assert len(compound_v) == 1
         assert "ClassDef" in compound_v[0].message
+
+    def test_single_line_empty_stubs_allowed(self):
+        code = (
+            "from typing import Protocol, overload\n"
+            "class CustomError(Exception): pass\n"
+            "class Proto(Protocol):\n"
+            "    def run(self, x: int) -> str: ...\n"
+            "@overload\n"
+            "def f(x: int) -> int: ...\n"
+        )
+        violations = self.rule.check_source(code)
+        compound_v = [v for v in violations if "single_line_compound" in v.rule_name]
+        assert len(compound_v) == 0
 
     def test_single_line_except_caught(self):
         code = "try:\n    risky()\nexcept ValueError: recover()\n"

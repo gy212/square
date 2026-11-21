@@ -32,9 +32,9 @@ _FN_TYPES = (ast.FunctionDef, ast.AsyncFunctionDef)
 _SENTINEL = object()
 _CMP_OPS: dict[type[ast.cmpop], Any] = {ast.Eq: operator.eq, ast.NotEq: operator.ne, ast.Lt: operator.lt, ast.LtE: operator.le, ast.Gt: operator.gt, ast.GtE: operator.ge, ast.Is: operator.is_, ast.IsNot: operator.is_not, ast.In: lambda a, b: a in b, ast.NotIn: lambda a, b: a not in b}
 
-def _v(sev: Severity, rule: str, path: str, lineno: int, msg: str) -> Violation:
+def _v(sev: Severity, rule: str, path: str, lineno: int, msg: str, symbol: str = "") -> Violation:
     """Construct a Violation instance."""
-    return Violation(rule_name=rule, path=path, lineno=lineno, message=msg, severity=sev)
+    return Violation(rule_name=rule, path=path, lineno=lineno, message=msg, severity=sev, symbol=symbol)
 
 def _is_single_private(name: str) -> bool:
     """Return True when name starts with single underscore and is not a dunder symbol."""
@@ -70,28 +70,28 @@ def _check_blocking_hygiene(mod_ctx: ModuleContext) -> list[Violation]:
     violations: list[Violation] = []
     doc = ast.get_docstring(mod_ctx.tree)
     if doc and _QUOTA_RE.search(doc):
-        violations.append(_v(Severity.ERROR, "test_quota_padding", mod_ctx.rel_path, mod_ctx.tree.body[0].lineno if mod_ctx.tree.body else 1, "Hardcoded test quota declaration in module docstring is forbidden."))
+        violations.append(_v(Severity.ERROR, "test_quota_padding", mod_ctx.rel_path, mod_ctx.tree.body[0].lineno if mod_ctx.tree.body else 1, "Hardcoded test quota declaration in module docstring is forbidden.", "quota_docstring"))
     for tok in mod_ctx.tokens or (tuple(StandardAstParser().get_tokens_from_source(mod_ctx.raw_code)) if mod_ctx.raw_code else ()):
         if tok.type == tokenize.COMMENT and tok.string.lstrip().startswith("#") and _QUOTA_RE.search(tok.string):
-            violations.append(_v(Severity.ERROR, "test_quota_padding", mod_ctx.rel_path, tok.start[0], "Hardcoded test quota declaration in comment line is forbidden."))
+            violations.append(_v(Severity.ERROR, "test_quota_padding", mod_ctx.rel_path, tok.start[0], "Hardcoded test quota declaration in comment line is forbidden.", "quota_comment"))
     for stmt in mod_ctx.tree.body:
         if any(isinstance(t, ast.Name) and t.id == "TIER_QUOTAS" for t in _assign_rhs_targets(stmt)[1]):
-            violations.append(_v(Severity.ERROR, "test_quota_padding", mod_ctx.rel_path, stmt.lineno, "Top-level TIER_QUOTAS assignment is forbidden."))
+            violations.append(_v(Severity.ERROR, "test_quota_padding", mod_ctx.rel_path, stmt.lineno, "Top-level TIER_QUOTAS assignment is forbidden.", "quota_const"))
     for node in ast.walk(mod_ctx.tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
                 if alias.name.split(".")[0] not in _ALLOW_PRIV_IMPORT_TOP and any(_is_single_private(p) for p in alias.name.split(".")):
-                    violations.append(_v(Severity.ERROR, "test_private_import", mod_ctx.rel_path, node.lineno, f"Cross-module private import '{alias.name}' is forbidden in tests."))
+                    violations.append(_v(Severity.ERROR, "test_private_import", mod_ctx.rel_path, node.lineno, f"Cross-module private import '{alias.name}' is forbidden in tests.", f"priv_import:{alias.name}"))
         elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module and node.module.split(".")[0] not in _ALLOW_PRIV_IMPORT_TOP:
             if any(_is_single_private(p) for p in node.module.split(".")):
-                violations.append(_v(Severity.ERROR, "test_private_import", mod_ctx.rel_path, node.lineno, f"Cross-module private import from '{node.module}' is forbidden in tests."))
+                violations.append(_v(Severity.ERROR, "test_private_import", mod_ctx.rel_path, node.lineno, f"Cross-module private import from '{node.module}' is forbidden in tests.", f"priv_import:{node.module}"))
             for alias in node.names:
                 if _is_single_private(alias.name):
-                    violations.append(_v(Severity.ERROR, "test_private_import", mod_ctx.rel_path, node.lineno, f"Cross-module private import '{alias.name}' from '{node.module}' is forbidden in tests."))
+                    violations.append(_v(Severity.ERROR, "test_private_import", mod_ctx.rel_path, node.lineno, f"Cross-module private import '{alias.name}' from '{node.module}' is forbidden in tests.", f"priv_import:{node.module}.{alias.name}"))
         elif isinstance(node, ast.Call):
             is_getattr = (isinstance(node.func, ast.Name) and node.func.id == "getattr") or (isinstance(node.func, ast.Attribute) and node.func.attr == "getattr" and isinstance(node.func.value, ast.Name) and node.func.value.id == "builtins")
             if is_getattr and len(node.args) >= 3 and isinstance(node.args[1], ast.Constant) and isinstance(node.args[1].value, str) and _is_single_private(node.args[1].value):
-                violations.append(_v(Severity.ERROR, "test_private_import", mod_ctx.rel_path, node.lineno, f"Defensive getattr fallback for private attribute '{node.args[1].value}' is forbidden in tests."))
+                violations.append(_v(Severity.ERROR, "test_private_import", mod_ctx.rel_path, node.lineno, f"Defensive getattr fallback for private attribute '{node.args[1].value}' is forbidden in tests.", f"priv_getattr:{node.args[1].value}"))
     return violations
 
 def _const_truth(node: ast.expr) -> bool | None:
@@ -269,7 +269,7 @@ def _has_effective_check(
 
 def _check_vacuous_assertions(mod_ctx: ModuleContext) -> list[Violation]:
     """Detect tautological assert statements and assertion-free test functions."""
-    violations = [_v(Severity.ERROR, "test_vacuous_assertion", mod_ctx.rel_path, n.lineno, "Tautological assertion always evaluates to True.") for n in ast.walk(mod_ctx.tree) if isinstance(n, ast.Assert) and _const_truth(n.test) is True]
+    violations = [_v(Severity.ERROR, "test_vacuous_assertion", mod_ctx.rel_path, n.lineno, "Tautological assertion always evaluates to True.", "tautology") for n in ast.walk(mod_ctx.tree) if isinstance(n, ast.Assert) and _const_truth(n.test) is True]
     local_classes = {s.name: s for s in mod_ctx.tree.body if isinstance(s, ast.ClassDef)}
     own_methods = {
         cname: {m.name for m in cnode.body if isinstance(m, _FN_TYPES)}
@@ -311,7 +311,7 @@ def _check_vacuous_assertions(mod_ctx: ModuleContext) -> list[Violation]:
     for fn, cname, inh_skip, label in checks:
         skipped = inh_skip or any(_is_skip_marker_expr(d) for d in fn.decorator_list) or any(isinstance(s, ast.Call) and _callee_name(s).lower() in _EXEMPT_CALL_NAMES for s in _iter_exec_nodes(fn))
         if not skipped and not _has_effective_check(fn, cname, v_funcs, v_methods, local_classes, mod_vars):
-            violations.append(_v(Severity.ERROR, "test_vacuous_assertion", mod_ctx.rel_path, fn.lineno, f"{label} lacks assertions or raises/warns verification."))
+            violations.append(_v(Severity.ERROR, "test_vacuous_assertion", mod_ctx.rel_path, fn.lineno, f"{label} lacks assertions or raises/warns verification.", f"fn:{cname}.{fn.name}" if cname else f"fn:{fn.name}"))
     return violations
 
 
@@ -451,12 +451,12 @@ def _check_warning_patterns(mod_ctx: ModuleContext, warn_test_lines: int) -> lis
     """Check ephemeral naming, private method calls, raw doc assertions, and test module budget."""
     violations: list[Violation] = []
     if _EPHEMERAL_STEM_RE.search(stem := Path(mod_ctx.rel_path).stem):
-        violations.append(_v(Severity.WARNING, "test_ephemeral_naming", mod_ctx.rel_path, 1, f"Ephemeral test module name '{stem}' should be merged into its domain test file."))
+        violations.append(_v(Severity.WARNING, "test_ephemeral_naming", mod_ctx.rel_path, 1, f"Ephemeral test module name '{stem}' should be merged into its domain test file.", f"stem:{stem}"))
     if mod_ctx.lines > warn_test_lines:
-        violations.append(_v(Severity.WARNING, "test_module_budget", mod_ctx.rel_path, 1, f"Test module {mod_ctx.rel_path} has {mod_ctx.lines} lines, exceeding warning threshold {warn_test_lines}."))
+        violations.append(_v(Severity.WARNING, "test_module_budget", mod_ctx.rel_path, 1, f"Test module {mod_ctx.rel_path} has {mod_ctx.lines} lines, exceeding warning threshold {warn_test_lines}.", "test_module_lines"))
     for node in ast.walk(mod_ctx.tree):
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and _is_single_private(node.func.attr) and not (isinstance(node.func.value, ast.Name) and node.func.value.id in _ALLOW_PRIV_CALL_RECV):
-            violations.append(_v(Severity.WARNING, "test_private_access", mod_ctx.rel_path, node.lineno, f"Direct private method call '.{node.func.attr}()' couples tests to internal implementation."))
+            violations.append(_v(Severity.WARNING, "test_private_access", mod_ctx.rel_path, node.lineno, f"Direct private method call '.{node.func.attr}()' couples tests to internal implementation.", f"priv_call:{node.func.attr}"))
         elif isinstance(node, _FN_TYPES) and node.name.startswith("test_"):
             exec_nodes = list(_iter_exec_nodes(node))
             temp_vars = _collect_temp_vars(node, exec_nodes)
@@ -479,7 +479,7 @@ def _check_warning_patterns(mod_ctx: ModuleContext, warn_test_lines: int) -> lis
                 and not _is_temp_io_call(s, temp_vars)
             ]
             if read_lines and any(_DOC_NAMES_RE.search(p) for p in path_strs):
-                violations.append(_v(Severity.WARNING, "test_raw_doc_assertion", mod_ctx.rel_path, min(read_lines), f"Test '{node.name}' reads documentation directly via file IO."))
+                violations.append(_v(Severity.WARNING, "test_raw_doc_assertion", mod_ctx.rel_path, min(read_lines), f"Test '{node.name}' reads documentation directly via file IO.", f"raw_doc:{node.name}"))
     return violations
 
 def _extract_import_sets(node: ast.AST) -> tuple[set[str], set[str], set[str], bool]:
@@ -575,7 +575,7 @@ def _check_ungrounded_cases(mod_ctx: ModuleContext) -> list[Violation]:
     for fn, cname, cls_params, g_attrs, base_ok, label in checks:
         ignored = _STD_TEST_PARAMS | cls_params | _extract_parametrize_names(fn)
         if not (base_ok or _node_uses_grounding(fn, grounded, subp, implib) or any(a.arg not in ignored for a in (*fn.args.posonlyargs, *fn.args.args, *fn.args.kwonlyargs)) or uses_attr(fn, g_attrs, cname)):
-            violations.append(_v(Severity.WARNING, "test_ungrounded_case", mod_ctx.rel_path, fn.lineno, f"{label} does not reference production symbols, custom fixtures, or subprocess/importlib execution."))
+            violations.append(_v(Severity.WARNING, "test_ungrounded_case", mod_ctx.rel_path, fn.lineno, f"{label} does not reference production symbols, custom fixtures, or subprocess/importlib execution.", f"ungrounded:{fn.name}"))
     return violations
 
 class TestContractRule(ArchitectureRule):

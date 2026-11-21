@@ -94,6 +94,7 @@ class Violation:
     message: str
     severity: Severity = Severity.ERROR
     phase: str = "P1"
+    symbol: str = ""
 
 
 @dataclass(frozen=True)
@@ -168,27 +169,6 @@ class BladeResult:
 
 
 @dataclass(frozen=True)
-class ReviewContext:
-    """Context required for unanchored independent adjudication."""
-
-    pr_id: str
-    task_spec: str
-    pr_diff: str
-    modified_files: tuple[str, ...] = ()
-
-
-@dataclass(frozen=True)
-class AdjudicationReport:
-    """Comprehensive adjudication report for a pull request."""
-
-    verdict: Verdict
-    fatal_cause: str
-    blade_evaluations: tuple[BladeResult, ...] = ()
-    markdown_output: str = ""
-    created_at: str = ""
-
-
-@dataclass(frozen=True)
 class AntiPatternCase:
     """Registered anti-pattern case for the trophy case database."""
 
@@ -200,3 +180,32 @@ class AntiPatternCase:
     fatal_cause_analysis: str
     tags: tuple[str, ...] = ()
     created_at: str = ""
+
+
+@dataclass(frozen=True)
+class ReviewContext:
+    """Context required for unanchored independent adjudication."""
+
+    pr_id: str = ""
+    task_spec: str = ""
+    pr_diff: str = ""
+    modified_files: tuple[str, ...] = ()
+    repo_root: str | None = None
+    injected_cases: tuple[AntiPatternCase, ...] = ()
+    few_shot_prompt: str = ""
+
+
+@dataclass(frozen=True)
+class AdjudicationReport:
+    """Comprehensive adjudication report for a pull request."""
+
+    verdict: Verdict
+    fatal_cause: str
+    blade_evaluations: tuple[BladeResult, ...] = ()
+    markdown_output: str = ""
+    created_at: str = ""
+    prompt_bundle_markdown: str = ""
+    structured_payload_json: str = ""
+    semantic_review_used: bool = False
+    llm_provider: str | None = None
+    llm_model: str | None = None

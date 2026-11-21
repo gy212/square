@@ -22,9 +22,11 @@ class AntiCheatRule(ArchitectureRule):
 
     def check(self, context: ProjectContext) -> list[Violation]:
         """Execute anti-cheating checks on all project modules."""
+        if not context.config.ban_compression_cheating:
+            return []
         violations: list[Violation] = []
-        for mod_name, mod_ctx in context.modules.items():
-            if "tests/" in mod_ctx.rel_path:
+        for mod_ctx in context.modules.values():
+            if mod_ctx.is_test:
                 continue
 
             violations.extend(
@@ -104,6 +106,7 @@ class AntiCheatRule(ArchitectureRule):
                                 "Refactor into an explicit loop or dedicated function."
                             ),
                             severity=Severity.ERROR,
+                            symbol="monstrous_comprehension",
                         )
                     )
         return violations

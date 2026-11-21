@@ -14,6 +14,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict
 
+from harness.config.schema import RuleConfig
 from harness.foundation.types import ExecutionContext
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -68,6 +69,10 @@ def test_t1_f11_private_symbol_access_check(
 ) -> None:
     """F11.3: Catches cross-module unauthorized access to private symbols starting with _."""
     sandbox_env.write_file(
+        "harness/foundation/types.py",
+        '"""基础类型定义。"""\n\n_internal_secret_cache = {}\n',
+    )
+    sandbox_env.write_file(
         "caller.py", sample_code_snippets["violation_private_symbol_access"]
     )
 
@@ -88,7 +93,9 @@ def test_t1_f11_primitive_single_entry_check(
         '"""存储服务。"""\nimport os\n\ndef save_data(src: str, dst: str) -> None:\n    os.replace(src, dst)\n',
     )
     engine_cls = harness_api.rules_engine_cls
-    engine = engine_cls()
+    engine = engine_cls(
+        config=RuleConfig(atomic_io_allowed_paths=("harness/foundation/atomic_io.py",))
+    )
     violations = engine.check_primitives(sandbox_env.root_dir)
     assertions.assert_rule_violation(violations, "primitive")
 

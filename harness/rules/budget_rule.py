@@ -18,8 +18,8 @@ class ModuleBudgetRule(ArchitectureRule):
         max_lines = context.config.max_module_lines
         warn_lines = context.config.warn_module_lines
 
-        for mod_name, mod_ctx in context.modules.items():
-            if "tests/" in mod_ctx.rel_path:
+        for mod_ctx in context.modules.values():
+            if mod_ctx.is_test:
                 continue
 
             lines = mod_ctx.lines
@@ -34,6 +34,7 @@ class ModuleBudgetRule(ArchitectureRule):
                             f"exceeding the maximum budget of {max_lines} lines."
                         ),
                         severity=Severity.ERROR,
+                        symbol="module_lines",
                     )
                 )
             elif lines > warn_lines:
@@ -47,6 +48,7 @@ class ModuleBudgetRule(ArchitectureRule):
                             f"exceeding the warning threshold of {warn_lines} lines."
                         ),
                         severity=Severity.WARNING,
+                        symbol="module_lines",
                     )
                 )
 
@@ -64,8 +66,8 @@ class FunctionBudgetRule(ArchitectureRule):
         violations: list[Violation] = []
         max_lines = context.config.max_function_lines
 
-        for mod_name, mod_ctx in context.modules.items():
-            if "tests/" in mod_ctx.rel_path:
+        for mod_ctx in context.modules.values():
+            if mod_ctx.is_test:
                 continue
 
             for node in ast.walk(mod_ctx.tree):
@@ -83,6 +85,7 @@ class FunctionBudgetRule(ArchitectureRule):
                                     f"exceeding the maximum budget of {max_lines} lines."
                                 ),
                                 severity=Severity.ERROR,
+                                symbol=f"fn:{node.name}",
                             )
                         )
 

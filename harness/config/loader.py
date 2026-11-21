@@ -2,7 +2,6 @@
 
 import json
 from pathlib import Path
-from types import MappingProxyType
 from typing import Any, Sequence
 
 from harness.config.schema import (
@@ -139,31 +138,6 @@ def _parse_identity(data: dict[str, Any], path_str: str) -> tuple[str, str]:
     return version, project_name
 
 
-def _extract_anti_patterns(
-    data: dict[str, Any], path_str: str
-) -> tuple[MappingProxyType[str, Any], ...]:
-    """Validate and convert custom anti-patterns into immutable mapping proxies."""
-    raw = data.get("custom_anti_patterns")
-    if raw is None:
-        return ()
-    if not isinstance(raw, (list, tuple)):
-        raise ConfigurationError(
-            f"custom_anti_patterns must be a list or tuple, got {type(raw).__name__}",
-            path=path_str,
-            key="custom_anti_patterns",
-        )
-    result: list[MappingProxyType[str, Any]] = []
-    for idx, item in enumerate(raw):
-        if not isinstance(item, dict):
-            raise ConfigurationError(
-                f"Element at index {idx} in custom_anti_patterns must be a dictionary/mapping, got {type(item).__name__}",
-                path=path_str,
-                key=f"custom_anti_patterns[{idx}]",
-            )
-        result.append(MappingProxyType(dict(item)))
-    return tuple(result)
-
-
 def _detect_circular_references(
     obj: Any,
     visited: set[int] | None = None,
@@ -202,10 +176,16 @@ def _build_config_from_dict(data: dict[str, Any], path_str: str) -> HarnessConfi
     version, project_name = _parse_identity(data, path_str)
 
     rules_dict = _extract_sub_dict(data, "rules", path_str)
-    if "allowed_layers" in rules_dict:
-        rules_dict["allowed_layers"] = _convert_str_sequence(
-            rules_dict["allowed_layers"], "rules.allowed_layers", path_str
-        )
+    for seq_key in (
+        "allowed_layers",
+        "atomic_io_allowed_paths",
+        "subprocess_allowed_paths",
+        "exclude_paths",
+    ):
+        if seq_key in rules_dict:
+            rules_dict[seq_key] = _convert_str_sequence(
+                rules_dict[seq_key], f"rules.{seq_key}", path_str
+            )
 
     gates_dict = _extract_sub_dict(data, "gates", path_str)
     for seq_key in (
@@ -225,7 +205,6 @@ def _build_config_from_dict(data: dict[str, Any], path_str: str) -> HarnessConfi
         )
 
     cases_dict = _extract_sub_dict(data, "cases", path_str)
-    custom_anti_patterns = _extract_anti_patterns(data, path_str)
 
     try:
         config = HarnessConfig(
@@ -235,7 +214,6 @@ def _build_config_from_dict(data: dict[str, Any], path_str: str) -> HarnessConfi
             gates=GateConfig(**gates_dict),
             review=ReviewConfig(**review_dict),
             cases=CaseConfig(**cases_dict),
-            custom_anti_patterns=custom_anti_patterns,
         )
     except (TypeError, ValueError) as err:
         raise ConfigurationError(
@@ -332,6 +310,35 @@ def discover_config_file(
                 if candidate.is_file():
                     return candidate
     return None
+
+
+def resolve_config_relative_path(
+    raw_path: str,
+    *,
+    start_dir: Path | None = None,
+    config_path: Path | None = None,
+) -> Path:
+    """Resolve a config-relative path against explicit config, discovered config, or repo root."""
+    candidate = Path(raw_path)
+    if candidate.is_absolute():
+        return candidate
+
+    base_start = Path(start_dir) if start_dir is not None else Path.cwd()
+    if config_path is not None:
+        base_dir = Path(config_path).resolve().parent
+    else:
+        discovered = discover_config_file(base_start)
+        if discovered is not None:
+            base_dir = discovered.resolve().parent
+        else:
+            ancestors = _iter_ancestor_dirs(base_start)
+            git_root = next(
+                (directory for directory in ancestors if (directory / ".git").exists()),
+                None,
+            )
+            base_dir = git_root if git_root is not None else base_start.resolve()
+
+    return base_dir / candidate
 
 
 def load_config(

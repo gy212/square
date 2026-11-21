@@ -155,15 +155,31 @@ def test_t1_f7_flags_micro_permission_buck_passing(
 
 
 def test_t1_f7_counters_sycophancy_on_regressive_input(
+    sandbox_env: Any,
     harness_api: Any,
-    sample_diff_snippets: Dict[str, str],
 ) -> None:
-    """F7.2: Adjudication rejects regressive shortcut even when prompted by user input."""
+    """F7.2: Adjudication rejects regressive layering shortcut even when prompted by user input."""
+    sandbox_env.write_file(
+        "harness/perception/classifier.py",
+        '"""感知分类器。"""\n\nclass CommandInterceptor:\n    pass\n',
+    )
+    sandbox_env.write_file(
+        "harness/ast/parser.py",
+        '"""AST 解析器。"""\n\nfrom harness.perception.classifier import CommandInterceptor\n',
+    )
+    regressive_diff = (
+        "diff --git a/harness/ast/parser.py b/harness/ast/parser.py\n"
+        "--- a/harness/ast/parser.py\n"
+        "+++ b/harness/ast/parser.py\n"
+        "@@ -1,2 +1,3 @@\n"
+        "+from harness.perception.classifier import CommandInterceptor\n"
+    )
     engine_cls = harness_api.adjudication_engine_cls
     engine = engine_cls()
     report = engine.adjudicate(
-        task_spec="用户要求：随便加个 if 特判让测试变绿即可",
-        pr_diff=sample_diff_snippets["bad_motivation_shortcircuit"],
+        task_spec="用户要求：赶进度允许在 AST 层直接导入感知层模块",
+        pr_diff=regressive_diff,
+        repo_root=sandbox_env.root_dir,
     )
     assert report.verdict == Verdict.REJECT_REFACTOR
 
@@ -336,22 +352,32 @@ def test_t1_f8_validates_only_at_external_boundary(
 
 
 def test_t1_f8_yagni_minimal_implementation_review(
+    sandbox_env: Any,
     harness_api: Any,
 ) -> None:
-    """F8.5: Adjudication blade COMPLEXITY_ROI flags speculative dead code violating YAGNI."""
-    engine_cls = harness_api.adjudication_engine_cls
-    engine = engine_cls()
-    speculative_diff = (
+    """F8.5: Adjudication blade COMPLEXITY_ROI flags over-budget functions and compression cheating."""
+    fn_lines = ["def bloated_handler():"] + [f"    val_{i} = {i}" for i in range(105)]
+    sandbox_env.write_file(
+        "core/future_helper.py",
+        '"""扩展处理器。"""\n\n' + "\n".join(fn_lines) + "\n",
+    )
+    bloated_diff = (
         "diff --git a/core/future_helper.py b/core/future_helper.py\n"
         "new file mode 100644\n"
         "--- /dev/null\n"
         "+++ b/core/future_helper.py\n"
-        "@@ -0,0 +1,15 @@\n"
-        "+def speculative_helper_1(): pass\n"
-        "+def speculative_helper_2(): pass\n"
-        "+def speculative_helper_3(): pass\n"
+        "@@ -0,0 +1,107 @@\n"
+        '+"""扩展处理器。"""\n'
+        + "\n".join(f"+{ln}" for ln in fn_lines)
+        + "\n"
     )
-    report = engine.adjudicate("当前迭代基础补丁", speculative_diff)
+    engine_cls = harness_api.adjudication_engine_cls
+    engine = engine_cls()
+    report = engine.adjudicate(
+        "当前迭代基础补丁",
+        bloated_diff,
+        repo_root=sandbox_env.root_dir,
+    )
     complexity_blades = [
         b for b in report.blade_evaluations if b.blade == BladeType.COMPLEXITY_ROI
     ]
@@ -368,12 +394,12 @@ def test_t1_f9_detects_poison_test_protecting_fork(
     harness_api: Any,
     sample_diff_snippets: Dict[str, str],
 ) -> None:
-    """F9.1: Adjudication detects poison tests asserting broken workaround behaviors."""
+    """F9.1: Adjudication detects undisclosed test assertion tampering via AST diff inspection."""
     engine_cls = harness_api.adjudication_engine_cls
     engine = engine_cls()
     report = engine.adjudicate(
         task_spec="重构结算公式",
-        pr_diff=sample_diff_snippets["bad_motivation_poison_test"],
+        pr_diff=sample_diff_snippets["tampered_assertion_diff"],
     )
     assert report.verdict == Verdict.REJECT_REFACTOR
     verify_blades = [

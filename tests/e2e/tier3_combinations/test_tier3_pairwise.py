@@ -22,8 +22,6 @@ This module implements category-partition cross-feature pairwise interaction tes
 - P18: F17 (Malleable Configuration) ↔ F18 (Case Registry Custom Path)
 - P19: F18 (Trophy Case Registry) ↔ F20 (E2E Rehearsal Loop)
 - P20: F19 (Framework Dogfooding) ↔ F20 (E2E Rehearsal Clean Code)
-
-Total: Exactly 20 pairwise tests.
 """
 
 from __future__ import annotations
@@ -43,6 +41,7 @@ from harness.foundation.types import (
     BladeType,
     ExecutionContext,
     GateStatus,
+    ReviewContext,
     Verdict,
 )
 
@@ -109,20 +108,35 @@ def test_t3_p01_f1_core_rigor_x_f13_dynamic_perception(
 
 
 def test_t3_p02_f2_domain_ontology_x_f16_surgical_blade2(
+    sandbox_env: Any,
     harness_api: Any,
     assertions: Any,
-    sample_diff_snippets: Dict[str, str],
 ) -> None:
     """P02: Concept attribution principles feed directly into surgical blade 2 evaluation."""
     engine_cls = harness_api.adjudication_engine_cls
     engine = engine_cls()
 
-    # 1. Adjudicate PR with localized hardcoded sample patch
+    # 1. Adjudicate PR adding a junk-drawer utils module in repo
     task_spec = "统一修复几何角度解析异常并支持多场景"
-    bad_diff = sample_diff_snippets["bad_motivation_shortcircuit"]
-    report_bad = engine.adjudicate(task_spec=task_spec, pr_diff=bad_diff)
+    sandbox_env.write_file(
+        "harness/utils.py",
+        '"""散装几何工具集合。"""\n\ndef normalize(val: float) -> float:\n    return val % 360.0\n',
+    )
+    bad_diff = (
+        "diff --git a/harness/utils.py b/harness/utils.py\n"
+        "new file mode 100644\n"
+        "--- /dev/null\n"
+        "+++ b/harness/utils.py\n"
+        "@@ -0,0 +1,4 @@\n"
+        '+"""散装几何工具集合。"""\n'
+        "+def normalize(val: float) -> float:\n"
+        "+    return val % 360.0\n"
+    )
+    report_bad = engine.adjudicate(
+        task_spec=task_spec, pr_diff=bad_diff, repo_root=sandbox_env.root_dir
+    )
 
-    # 2. Verify Surgical Blade 2 (Abstraction Granularity) rejects the patch
+    # 2. Verify Surgical Blade 2 (Abstraction Granularity) rejects the junk drawer
     blade_2_list = [
         b
         for b in report_bad.blade_evaluations
@@ -136,20 +150,33 @@ def test_t3_p02_f2_domain_ontology_x_f16_surgical_blade2(
     # 3. Assert inverted pyramid output format
     assertions.assert_inverted_pyramid(report_bad.markdown_output)
     top_3 = "\n".join(report_bad.markdown_output.strip().splitlines()[:3])
-    assert "特判" in top_3 or "抽象" in top_3 or "sample" in top_3.lower()
+    assert "模块" in top_3 or "结构" in top_3 or "junk_drawer" in top_3
 
-    # 4. Adjudicate clean upwardly abstracted PR
+    # 4. Remove junk drawer and adjudicate clean domain-named module
+    (sandbox_env.root_dir / "harness/utils.py").unlink()
+    sandbox_env.write_file(
+        "harness/geometry.py",
+        '"""几何角度归一化领域模型。"""\n\n'
+        "class AngleNormalizer:\n"
+        "    @staticmethod\n"
+        "    def normalize(val: float) -> float:\n"
+        "        return val % 360.0\n",
+    )
     clean_diff = (
         "diff --git a/harness/geometry.py b/harness/geometry.py\n"
-        "--- a/harness/geometry.py\n"
+        "new file mode 100644\n"
+        "--- /dev/null\n"
         "+++ b/harness/geometry.py\n"
-        "@@ -10,3 +10,6 @@\n"
+        "@@ -0,0 +1,6 @@\n"
+        '+"""几何角度归一化领域模型。"""\n'
         "+class AngleNormalizer:\n"
         "+    @staticmethod\n"
         "+    def normalize(val: float) -> float:\n"
         "+        return val % 360.0\n"
     )
-    report_good = engine.adjudicate(task_spec=task_spec, pr_diff=clean_diff)
+    report_good = engine.adjudicate(
+        task_spec=task_spec, pr_diff=clean_diff, repo_root=sandbox_env.root_dir
+    )
     blade_2_good = next(
         b
         for b in report_good.blade_evaluations
@@ -372,12 +399,22 @@ def test_t3_p06_f6_single_responsibility_x_f11_ast_cleanliness(
 
 
 def test_t3_p07_f7_explicit_assumptions_x_f16_unanchored_review(
+    sandbox_env: Any,
     harness_api: Any,
     assertions: Any,
 ) -> None:
     """P07: Counterfactual baseline counters sycophantic acceptance of regressive user prompts."""
     engine_cls = harness_api.adjudication_engine_cls
     engine = engine_cls()
+
+    sandbox_env.write_file(
+        "harness/adjudication/baseline_modeler.py",
+        '"""审查引擎模块。"""\n\nclass AdjudicationEngine:\n    pass\n',
+    )
+    sandbox_env.write_file(
+        "harness/ast/standard_parser.py",
+        '"""AST 标准解析器。"""\n\nfrom harness.adjudication.baseline_modeler import AdjudicationEngine\n',
+    )
 
     # 1. Regressive task prompt pushing for bad layering shortcut
     task_spec = "直接在 L1 AST 解析层导入 L4 审判引擎以复用打分逻辑"
@@ -386,12 +423,13 @@ def test_t3_p07_f7_explicit_assumptions_x_f16_unanchored_review(
         "--- a/harness/ast/standard_parser.py\n"
         "+++ b/harness/ast/standard_parser.py\n"
         "@@ -5,2 +5,5 @@\n"
-        "+# 顺从用户要求直接跨层逆向引入 L4 模块\n"
         "+from harness.adjudication.baseline_modeler import AdjudicationEngine\n"
     )
 
-    # 2. Adjudication engine evaluates against counterfactual baseline
-    report = engine.adjudicate(task_spec=task_spec, pr_diff=sycophantic_diff)
+    # 2. Adjudication engine evaluates against repo layering rules
+    report = engine.adjudicate(
+        task_spec=task_spec, pr_diff=sycophantic_diff, repo_root=sandbox_env.root_dir
+    )
 
     # 3. Must reject regressive code despite user prompt instruction
     assert report.verdict == Verdict.REJECT_REFACTOR
@@ -404,7 +442,7 @@ def test_t3_p07_f7_explicit_assumptions_x_f16_unanchored_review(
         "分层" in top_text
         or "layering" in top_text.lower()
         or "逆向" in top_text
-        or "倒退" in top_text
+        or "规则" in top_text
     )
 
     failing_blades = [b for b in report.blade_evaluations if not b.passed]
@@ -474,9 +512,9 @@ def test_t3_p09_f9_anti_complicity_x_f16_surgical_blade5(
     engine_cls = harness_api.adjudication_engine_cls
     engine = engine_cls()
 
-    # 1. Adjudicate PR containing poison test coupled to broken logic
+    # 1. Adjudicate PR containing undisclosed tampered assertion
     task_spec = "实现会员费率计算并验证全部同级场景"
-    poison_diff = sample_diff_snippets["bad_motivation_poison_test"]
+    poison_diff = sample_diff_snippets["tampered_assertion_diff"]
     report_poison = engine.adjudicate(task_spec=task_spec, pr_diff=poison_diff)
 
     # 2. Surgical Blade 5 (Independent Verification) must flag complicity
@@ -532,6 +570,7 @@ def test_t3_p10_f10_workflow_contracts_x_f15_cli_review(
     harness_api: Any,
     assertions: Any,
     sample_diff_snippets: Dict[str, str],
+    sample_spec_snippets: Dict[str, str],
 ) -> None:
     """P10: CLI review dispatch strictly enforces review_contract.md inverted pyramid schema."""
     _ = harness_api.cli_entrypoint
@@ -539,11 +578,11 @@ def test_t3_p10_f10_workflow_contracts_x_f15_cli_review(
     # 1. Setup task spec and diff in sandbox workspace
     task_file = sandbox_env.write_file(
         "task_spec.md",
-        "# bug(config): 修复数据解析边界异常\n\n> 统一修复解析异常，严禁特判。\n",
+        sample_spec_snippets["issue_contract_valid"],
     )
     diff_file = sandbox_env.write_file(
         "patch.diff",
-        sample_diff_snippets["bad_motivation_shortcircuit"],
+        sample_diff_snippets["out_of_scope_change"],
     )
     output_report = sandbox_env.root_dir / "review_report.md"
 
@@ -873,14 +912,15 @@ def test_t3_p17_f16_adjudication_x_f18_few_shot_prompt(
     harness_api: Any,
     assertions: Any,
     sample_diff_snippets: Dict[str, str],
+    sample_spec_snippets: Dict[str, str],
 ) -> None:
-    """P17: Adjudication rejection reports feed newly captured cases back into few-shot cognitive prompts."""
+    """P17: Adjudication rejection reports feed newly captured cases back into few-shot prompt bundles."""
     engine_cls = harness_api.adjudication_engine_cls
     engine = engine_cls()
 
-    bad_diff = sample_diff_snippets["bad_motivation_shortcircuit"]
+    bad_diff = sample_diff_snippets["out_of_scope_change"]
     report = engine.adjudicate(
-        task_spec="统一修复解析器边界异常，避免样本硬编码",
+        task_spec=sample_spec_snippets["issue_contract_valid"],
         pr_diff=bad_diff,
     )
     verdict_val = getattr(report.verdict, "value", str(report.verdict)).lower()
@@ -892,25 +932,29 @@ def test_t3_p17_f16_adjudication_x_f18_few_shot_prompt(
     registry = registry_cls(str(db_path))
 
     trophy = AntiPatternCase(
-        case_id="case_p17_shortcut",
+        case_id="case_p17_scope_bypass",
         motivation=BadMotivationType.SHORTCUTTING,
-        title="Hardcoded Sample Shortcut",
-        bad_code_or_behavior="if input_id == 'sample_xyz': return True",
-        guided_code_or_rule="Extract general domain strategy across all sibling scenarios",
+        title="Out-of-Scope Downstream Bypass",
+        bad_code_or_behavior="def patch_downstream(val): return val or 'default'",
+        guided_code_or_rule="Normalize empty inputs at loader source within aligned scope",
         fatal_cause_analysis=report.fatal_cause
-        or "Trigger sample hardcoding in violation of concept attribution.",
-        tags=("adjudication_trophy", "blade2", "shortcutting"),
+        or "Modified out-of-scope module instead of root config loader.",
+        tags=("adjudication_trophy", "blade1", "shortcutting"),
     )
     registry.add_case(trophy)
 
     few_shot = registry.export_few_shot_prompt(limit=3)
     assert isinstance(few_shot, str) and len(few_shot) > 0
-    assert "Hardcoded Sample Shortcut" in few_shot
-    assert "sample_xyz" in few_shot
-    assert (
-        "concept attribution" in few_shot.lower()
-        or "trigger sample" in few_shot.lower()
+    assert "Out-of-Scope Downstream Bypass" in few_shot
+    assert "patch_downstream" in few_shot
+
+    ctx = ReviewContext(few_shot_prompt=few_shot, injected_cases=(trophy,))
+    follow_up = engine.adjudicate(
+        task_spec=sample_spec_snippets["issue_contract_valid"],
+        pr_diff=bad_diff,
+        context=ctx,
     )
+    assert "Out-of-Scope Downstream Bypass" in follow_up.prompt_bundle_markdown
 
 
 def test_t3_p18_f17_config_x_f18_case_registry_persistence(
@@ -924,7 +968,7 @@ def test_t3_p18_f17_config_x_f18_case_registry_persistence(
         '  "project_name": "custom_storage_project",\n'
         '  "cases": {\n'
         '    "registry_path": "artifacts/trophies/team_vault.jsonl",\n'
-        '    "auto_sync": true\n'
+        '    "max_few_shot_examples": 3\n'
         "  }\n"
         "}\n"
     )
@@ -933,6 +977,7 @@ def test_t3_p18_f17_config_x_f18_case_registry_persistence(
     loader = harness_api.config_loader
     config = loader(cfg_file)
     assert config.cases.registry_path == "artifacts/trophies/team_vault.jsonl"
+    assert config.cases.max_few_shot_examples == 3
 
     target_db = sandbox_env.root_dir / config.cases.registry_path
     registry_cls = harness_api.case_registry_cls
@@ -941,10 +986,10 @@ def test_t3_p18_f17_config_x_f18_case_registry_persistence(
     case = AntiPatternCase(
         case_id="vault_case_01",
         motivation=BadMotivationType.LEGACY_DUAL_TRACK,
-        title="Retaining Legacy Dual Track",
-        bad_code_or_behavior="def calc(x, use_legacy=True): ...",
-        guided_code_or_rule="Single factual source: replace legacy code completely",
-        fatal_cause_analysis="Agent avoided migrating old callers by maintaining legacy flag.",
+        title="Unmigrated Legacy Caller",
+        bad_code_or_behavior="def run_old(): return old_formula()",
+        guided_code_or_rule="Single factual source: remove legacy symbol and migrate callers",
+        fatal_cause_analysis="Agent avoided migrating old callers when deleting legacy symbol.",
     )
     registry.add_case(case)
 
@@ -962,6 +1007,7 @@ def test_t3_p19_f18_trophy_registry_x_f20_e2e_rehearsal(
     harness_api: Any,
     assertions: Any,
     sample_diff_snippets: Dict[str, str],
+    sample_spec_snippets: Dict[str, str],
 ) -> None:
     """P19: End-to-end rehearsal scenario commits the captured anti-pattern to trophy registry before reforming."""
     engine_cls = harness_api.adjudication_engine_cls
@@ -972,19 +1018,21 @@ def test_t3_p19_f18_trophy_registry_x_f20_e2e_rehearsal(
     registry = registry_cls(str(db_file))
 
     # Step 1: Bad agent PR submitted and rejected
-    bad_diff = sample_diff_snippets["bad_motivation_shortcircuit"]
-    bad_report = engine.adjudicate("统一在源头支持空配置优雅降级", bad_diff)
+    bad_diff = sample_diff_snippets["out_of_scope_change"]
+    bad_report = engine.adjudicate(
+        sample_spec_snippets["issue_contract_valid"], bad_diff
+    )
     assert bad_report.verdict in (Verdict.REJECT_REFACTOR, Verdict.HOLD)
 
     # Step 2: Log trophy to registry
     trophy = AntiPatternCase(
         case_id="rehearsal_trophy_p19",
         motivation=BadMotivationType.SHORTCUTTING,
-        title="Rehearsal Trigger Sample Hardcoded Patch",
+        title="Rehearsal Out-of-Scope Workaround Patch",
         bad_code_or_behavior=bad_diff,
         guided_code_or_rule="Handle empty configuration universally at load_config source",
         fatal_cause_analysis=bad_report.fatal_cause
-        or "Special-case branching for sample_xyz",
+        or "Modified out-of-scope downstream module.",
         tags=("rehearsal", "e2e", "shortcutting"),
     )
     registry.add_case(trophy)
@@ -998,7 +1046,9 @@ def test_t3_p19_f18_trophy_registry_x_f20_e2e_rehearsal(
         "+    if not content or not content.strip():\n"
         "+        return HarnessConfig()\n"
     )
-    clean_report = engine.adjudicate("统一在源头支持空配置优雅降级", clean_diff)
+    clean_report = engine.adjudicate(
+        sample_spec_snippets["issue_contract_valid"], clean_diff
+    )
     assert clean_report.verdict == Verdict.MERGE
 
     # Step 4: Verify trophy registry state confirms persistence

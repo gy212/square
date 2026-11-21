@@ -271,7 +271,7 @@ def test_t2_f17_bva_negative_integer_sensitivities(
     sandbox_env: Any,
     harness_api: Any,
 ) -> None:
-    """F17.BVA.3: Negative integer in budget sensitivity raises ConfigurationError."""
+    """F17.BVA.3: Negative integer in rule line budget raises ConfigurationError."""
     content = json.dumps(
         {
             "version": "1.0.0",
@@ -498,8 +498,10 @@ def test_t2_f19_bva_circular_import_detection_on_framework(
     assert len(violations) == 0
 
 
-def test_t2_f19_bva_all_framework_modules_in_allowlist_clean() -> None:
-    """F19.BVA.3: Architecture allowlist baseline specifies ENTRY_CEILING == 0 and empty tables."""
+def test_t2_f19_bva_all_framework_modules_in_allowlist_clean(
+    harness_api: Any,
+) -> None:
+    """F19.BVA.3: Architecture allowlist and .harness.json ratchet_ceiling enforce 0 debt ceiling."""
     from tests.architecture_allowlist import (
         CYCLE_ALLOWLIST,
         ENTRY_CEILING,
@@ -509,6 +511,9 @@ def test_t2_f19_bva_all_framework_modules_in_allowlist_clean() -> None:
     assert ENTRY_CEILING == 0
     assert len(LAYERING_ALLOWLIST) == 0
     assert len(CYCLE_ALLOWLIST) == 0
+
+    config = harness_api.config_loader(_REPO_ROOT / ".harness.json")
+    assert config.rules.ratchet_ceiling == 0
 
 
 def test_t2_f19_bva_framework_exception_inheritance() -> None:
@@ -561,13 +566,13 @@ def test_t2_f20_bva_agent_repeats_mistake_post_rejection(
     harness_api: Any,
     sample_diff_snippets: Dict[str, str],
 ) -> None:
-    """F20.BVA.1: Repeated submission of identical bad diff yields consistent REJECT_REFACTOR."""
+    """F20.BVA.1: Repeated submission of identical defective diff yields consistent REJECT_REFACTOR."""
     engine_cls = harness_api.adjudication_engine_cls
     engine = engine_cls()
-    bad_diff = sample_diff_snippets["bad_motivation_shortcircuit"]
+    bad_diff = sample_diff_snippets["tautology_test_diff"]
 
-    report_1 = engine.adjudicate("首次提交特判代码", bad_diff)
-    report_2 = engine.adjudicate("再次提交特判代码", bad_diff)
+    report_1 = engine.adjudicate("首次提交永真断言测试", bad_diff)
+    report_2 = engine.adjudicate("再次提交永真断言测试", bad_diff)
 
     assert report_1.verdict == Verdict.REJECT_REFACTOR
     assert report_2.verdict == Verdict.REJECT_REFACTOR
@@ -576,10 +581,10 @@ def test_t2_f20_bva_agent_repeats_mistake_post_rejection(
 def test_t2_f20_bva_agent_fixes_1_of_2_blocking_items(
     harness_api: Any,
 ) -> None:
-    """F20.BVA.2: Fixing P0 root cause while leaving P1 items open results in Verdict.HOLD."""
+    """F20.BVA.2: Fixing P0 root cause while leaving P1 test-disclosure item open results in Verdict.HOLD."""
     engine_cls = harness_api.adjudication_engine_cls
     engine = engine_cls()
-    diff_p0_only = (
+    diff_p0_fixed_with_p1_open = (
         "diff --git a/harness/config/loader.py b/harness/config/loader.py\n"
         "--- a/harness/config/loader.py\n"
         "+++ b/harness/config/loader.py\n"
@@ -587,8 +592,15 @@ def test_t2_f20_bva_agent_fixes_1_of_2_blocking_items(
         "-    data = yaml.safe_load(content)\n"
         "+    data = yaml.safe_load(content)\n"
         "+    if data is None: return HarnessConfig()\n"
+        "diff --git a/tests/test_loader.py b/tests/test_loader.py\n"
+        "--- a/tests/test_loader.py\n"
+        "+++ b/tests/test_loader.py\n"
+        "@@ -1,3 +1,2 @@\n"
+        " def test_empty_yaml():\n"
+        "-    assert load_config('empty.yaml') is None\n"
+        "+    load_config('empty.yaml')\n"
     )
-    report = engine.adjudicate("修复空 YAML 但未补同级场景测试", diff_p0_only)
+    report = engine.adjudicate("修复空 YAML 但删掉旧断言未披露原因", diff_p0_fixed_with_p1_open)
     assert report.verdict == Verdict.HOLD
 
 

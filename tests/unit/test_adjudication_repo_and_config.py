@@ -1,0 +1,317 @@
+"""Unit tests for repository-grounded adjudication, anti-false-positive, and ReviewConfig knobs."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from harness.adjudication.baseline_modeler import AdjudicationEngine
+from harness.config.schema import ReviewConfig, RuleConfig
+from harness.foundation.types import BladeType, ReviewContext, Verdict
+
+
+def _write_file(root: Path, rel_path: str, content: str) -> Path:
+    """Create a file under root with parent directories."""
+    target = root / rel_path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(content, encoding="utf-8")
+    return target
+
+
+class TestRepositoryGroundedAdjudication:
+    """Verify cross-file residual references and incremental RuleEngine checks in real repos."""
+
+    def test_residual_reference_in_untouched_file_blocks_then_clears(
+        self, tmp_path: Path
+    ) -> None:
+        _write_file(tmp_path, "pkg/__init__.py", "")
+        _write_file(
+            tmp_path,
+            "pkg/billing.py",
+            '"""Billing core module."""\n\n\ndef compute_total(x: int) -> int:\n    return x * 2\n',
+        )
+        _write_file(
+            tmp_path,
+            "pkg/api.py",
+            '"""API caller module."""\n\nfrom pkg.billing import old_tax\n\n\ndef handle(x: int) -> int:\n    return old_tax(x)\n',
+        )
+
+        incomplete_diff = (
+            "diff --git a/pkg/billing.py b/pkg/billing.py\n"
+            "--- a/pkg/billing.py\n"
+            "+++ b/pkg/billing.py\n"
+            "@@ -1,5 +1,4 @@\n"
+            "-def old_tax(x: int) -> int:\n"
+            "-    return x\n"
+            " def compute_total(x: int) -> int:\n"
+            "     return x * 2\n"
+        )
+        task_spec = (
+            "## 摘要\n\n移除旧计税函数。\n\n"
+            "- **同级影响范围**：计税入口、API 调用方\n"
+            "- **待移除旧路径**：`pkg.billing.old_tax`\n"
+        )
+        engine = AdjudicationEngine(
+            ReviewConfig(strictness="strict"),
+            rule_config=RuleConfig(allowed_layers=()),
+        )
+        blocked = engine.adjudicate(task_spec, incomplete_diff, repo_root=tmp_path)
+        assert blocked.verdict == Verdict.REJECT_REFACTOR
+        assert "pkg/api.py:3" in blocked.fatal_cause
+        assert "old_tax" in blocked.fatal_cause
+
+        payload = json.loads(blocked.structured_payload_json)
+        assert len(payload["repo_facts"]["residual_references"]) >= 1
+        assert "pkg/api.py" in [
+            c["rel_path"] for c in payload["repo_facts"]["module_callers"]
+        ]
+
+        # Complete migration touching pkg/api.py removes residual reference -> MERGE
+        _write_file(
+            tmp_path,
+            "pkg/api.py",
+            '"""API caller module."""\n\nfrom pkg.billing import compute_total\n\n\ndef handle(x: int) -> int:\n    return compute_total(x)\n',
+        )
+        complete_diff = (
+            incomplete_diff
+            + "diff --git a/pkg/api.py b/pkg/api.py\n"
+            "--- a/pkg/api.py\n"
+            "+++ b/pkg/api.py\n"
+            "@@ -1,6 +1,6 @@\n"
+            "-from pkg.billing import old_tax\n"
+            "+from pkg.billing import compute_total\n"
+            " def handle(x: int) -> int:\n"
+            "-    return old_tax(x)\n"
+            "+    return compute_total(x)\n"
+        )
+        cleared = engine.adjudicate(task_spec, complete_diff, repo_root=tmp_path)
+        assert cleared.verdict == Verdict.MERGE
+
+    def test_deleted_file_residual_import_blocks_blade3(self, tmp_path: Path) -> None:
+        _write_file(tmp_path, "app/__init__.py", "")
+        _write_file(
+            tmp_path,
+            "app/consumer.py",
+            '"""App consumer."""\n\nimport app.legacy_mod\n',
+        )
+        diff = (
+            "diff --git a/app/legacy_mod.py b/app/legacy_mod.py\n"
+            "deleted file mode 100644\n"
+            "--- a/app/legacy_mod.py\n"
+            "+++ /dev/null\n"
+            "@@ -1,2 +0,0 @@\n"
+            "-def legacy_fn():\n"
+            "-    return 1\n"
+        )
+        engine = AdjudicationEngine(rule_config=RuleConfig(allowed_layers=()))
+        report = engine.adjudicate("删除废弃模块", diff, repo_root=tmp_path)
+        assert report.verdict == Verdict.REJECT_REFACTOR
+        assert "app/consumer.py:3" in report.fatal_cause
+
+    def test_incremental_rule_engine_ignores_untouched_legacy_debt(
+        self, tmp_path: Path
+    ) -> None:
+        _write_file(tmp_path, "pkg/__init__.py", "")
+        # Untouched legacy file has silent swallowing & missing docstring
+        _write_file(
+            tmp_path,
+            "pkg/untouched_legacy.py",
+            "def bad():\n    try:\n        return 1\n    except Exception:\n        pass\n",
+        )
+        # Clean diff-touched file
+        _write_file(
+            tmp_path,
+            "pkg/clean_new.py",
+            '"""Clean domain handler."""\n\n\ndef ok() -> int:\n    return 1\n',
+        )
+        clean_diff = (
+            "diff --git a/pkg/clean_new.py b/pkg/clean_new.py\n"
+            "--- a/pkg/clean_new.py\n"
+            "+++ b/pkg/clean_new.py\n"
+            "@@ -1,4 +1,5 @@\n"
+            "+def ok() -> int:\n"
+            "+    return 1\n"
+        )
+        engine = AdjudicationEngine(rule_config=RuleConfig(allowed_layers=()))
+        clean_report = engine.adjudicate("新增领域处理器", clean_diff, repo_root=tmp_path)
+        assert clean_report.verdict == Verdict.MERGE
+
+        # Now diff touches a file with silent exception swallowing -> blocked incrementally
+        _write_file(
+            tmp_path,
+            "pkg/new_bad.py",
+            '"""Bad handler."""\n\n\ndef fail() -> None:\n    try:\n        pass\n    except Exception:\n        pass\n',
+        )
+        bad_diff = (
+            "diff --git a/pkg/new_bad.py b/pkg/new_bad.py\n"
+            "--- a/pkg/new_bad.py\n"
+            "+++ b/pkg/new_bad.py\n"
+            "@@ -1,5 +1,8 @@\n"
+            "+def fail() -> None:\n"
+            "+    try:\n"
+            "+        pass\n"
+            "+    except Exception:\n"
+            "+        pass\n"
+        )
+        bad_report = engine.adjudicate("新增失败处理器", bad_diff, repo_root=tmp_path)
+        assert bad_report.verdict == Verdict.REJECT_REFACTOR
+        assert "pkg/new_bad.py" in bad_report.fatal_cause
+        assert "pkg/untouched_legacy.py" not in bad_report.markdown_output
+
+
+class TestNegativeEquivalenceNoFalsePositives:
+    """Legitimate identifiers and patterns must not trigger legacy sample-word false alarms."""
+
+    def test_legitimate_domain_patterns_pass_without_false_positives(self) -> None:
+        diff = (
+            "diff --git a/ui/view.py b/ui/view.py\n"
+            "--- a/ui/view.py\n"
+            "+++ b/ui/view.py\n"
+            "@@ -1,3 +1,12 @@\n"
+            "+class SampleRateConfig:\n"
+            "+    DISPATCH = {'create': 'ok'}\n"
+            "+    def render(self, action: str, val: str | None) -> str:\n"
+            "+        if val is None:\n"
+            "+            val = 'default_fallback'\n"
+            "+        if action == 'create':\n"
+            "+            return val\n"
+            "+        return 'other'\n"
+        )
+        report = AdjudicationEngine().adjudicate("支持采样率视图配置", diff)
+        assert report.verdict == Verdict.MERGE
+
+
+class TestResidualRefPrecisionInRepo:
+    """Ensure deleted methods or same-named methods on unrelated objects do not false-positive."""
+
+    def test_unrelated_object_method_call_not_flagged_as_residual_reference(
+        self, tmp_path: Path
+    ) -> None:
+        _write_file(tmp_path, "pkg/__init__.py", "")
+        _write_file(
+            tmp_path,
+            "pkg/core.py",
+            '"""Core service module."""\n\n\nclass ActiveService:\n    pass\n',
+        )
+        _write_file(
+            tmp_path,
+            "pkg/caller.py",
+            '"""Caller module."""\n\nfrom pkg.core import ActiveService\n\n\ndef work(fp) -> None:\n    fp.close()\n',
+        )
+        diff = (
+            "diff --git a/pkg/core.py b/pkg/core.py\n"
+            "--- a/pkg/core.py\n"
+            "+++ b/pkg/core.py\n"
+            "@@ -1,7 +1,4 @@\n"
+            " class ActiveService:\n"
+            "     pass\n"
+            "-class OldConn:\n"
+            "-    def close(self):\n"
+            "-        pass\n"
+            "-def close():\n"
+            "-    pass\n"
+        )
+        engine = AdjudicationEngine(rule_config=RuleConfig(allowed_layers=()))
+        report = engine.adjudicate("清理废弃连接器", diff, repo_root=tmp_path)
+        assert report.verdict == Verdict.MERGE
+
+
+class TestReviewConfigRuntimeSemantics:
+    """Verify every ReviewConfig knob genuinely alters adjudication behavior."""
+
+    def test_active_blades_filters_executed_blades(self) -> None:
+        cfg = ReviewConfig(active_blades=(BladeType.ROOT_CAUSE,))
+        diff = (
+            "diff --git a/tests/test_x.py b/tests/test_x.py\n"
+            "--- a/tests/test_x.py\n"
+            "+++ b/tests/test_x.py\n"
+            "@@ -1,2 +1,4 @@\n"
+            "+def test_tau():\n"
+            "+    assert True\n"
+        )
+        report = AdjudicationEngine(cfg).adjudicate("仅检查根因维度", diff)
+        assert [b.blade for b in report.blade_evaluations] == [BladeType.ROOT_CAUSE]
+        assert report.verdict == Verdict.MERGE
+
+        empty_cfg = ReviewConfig(active_blades=())
+        empty_report = AdjudicationEngine(empty_cfg).adjudicate("跳过维度", diff)
+        assert empty_report.blade_evaluations == ()
+        assert empty_report.verdict == Verdict.MERGE
+
+    def test_enforce_unanchored_baseline_and_strictness_levels(self) -> None:
+        soft_defect_spec = (
+            "## 摘要\n\n修复配置解析。\n\n"
+            "- **目标公共层**：`harness/config/loader.py`\n"
+            "- **同级影响范围**：无\n"
+            "- **待移除旧路径**：无\n"
+        )
+        valid_diff = (
+            "diff --git a/harness/config/loader.py b/harness/config/loader.py\n"
+            "--- a/harness/config/loader.py\n"
+            "+++ b/harness/config/loader.py\n"
+            "@@ -1,2 +1,3 @@\n"
+            "+# fix\n"
+        )
+
+        # strict: soft defect -> REJECT_REFACTOR
+        strict_rep = AdjudicationEngine(ReviewConfig(strictness="strict")).adjudicate(
+            soft_defect_spec, valid_diff
+        )
+        assert strict_rep.verdict == Verdict.REJECT_REFACTOR
+
+        # normal: soft defect downgraded to P1 -> HOLD
+        normal_rep = AdjudicationEngine(ReviewConfig(strictness="normal")).adjudicate(
+            soft_defect_spec, valid_diff
+        )
+        assert normal_rep.verdict == Verdict.HOLD
+        assert "[P1-1]" in normal_rep.markdown_output
+
+        # lenient: soft defect recorded only -> MERGE
+        lenient_soft_rep = AdjudicationEngine(
+            ReviewConfig(strictness="lenient")
+        ).adjudicate(soft_defect_spec, valid_diff)
+        assert lenient_soft_rep.verdict == Verdict.MERGE
+
+        # enforce_unanchored_baseline=False skips soft contract penalty even in strict
+        no_baseline_rep = AdjudicationEngine(
+            ReviewConfig(strictness="strict", enforce_unanchored_baseline=False)
+        ).adjudicate(soft_defect_spec, valid_diff)
+        assert no_baseline_rep.verdict == Verdict.MERGE
+
+        # lenient caps hard P0 failure at HOLD (never REJECT_REFACTOR)
+        hard_p0_diff = (
+            "diff --git a/harness/cli/entrypoint.py b/harness/cli/entrypoint.py\n"
+            "+# out of scope\n"
+        )
+        lenient_hard_rep = AdjudicationEngine(
+            ReviewConfig(strictness="lenient")
+        ).adjudicate(soft_defect_spec, hard_p0_diff)
+        assert lenient_hard_rep.verdict == Verdict.HOLD
+
+    def test_enforce_inverted_pyramid_false_renders_linear_bottom_verdict(self) -> None:
+        cfg = ReviewConfig(enforce_inverted_pyramid=False)
+        diff = "diff --git a/core/a.py b/core/a.py\n+x = 1\n"
+        report = AdjudicationEngine(cfg).adjudicate("线性诊断输出验证", diff)
+        lines = [ln.strip() for ln in report.markdown_output.splitlines() if ln.strip()]
+        assert lines[0] == "# PR 诊断报告（线性展开模式）"
+        assert lines[-2].startswith("- **评审结论**：")
+        assert lines[-1].startswith("- **核心结论**：")
+
+    def test_enable_repo_analysis_false_skips_repo_scan(self, tmp_path: Path) -> None:
+        _write_file(tmp_path, "pkg/__init__.py", "")
+        _write_file(tmp_path, "pkg/caller.py", "from pkg.deleted import old_fn\n")
+        diff = (
+            "diff --git a/pkg/deleted.py b/pkg/deleted.py\n"
+            "deleted file mode 100644\n"
+            "--- a/pkg/deleted.py\n"
+            "+++ /dev/null\n"
+            "-def old_fn(): pass\n"
+        )
+        cfg = ReviewConfig(enable_repo_analysis=False)
+        ctx = ReviewContext(pr_id="1", task_spec="删除模块", pr_diff=diff, repo_root=str(tmp_path))
+        report = AdjudicationEngine(cfg).adjudicate("删除模块", diff, context=ctx)
+        assert report.verdict == Verdict.MERGE
+        payload = json.loads(report.structured_payload_json)
+        assert payload["repo_facts"] is None

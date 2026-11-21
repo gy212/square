@@ -248,40 +248,34 @@ def sandbox_env(tmp_path: Path) -> Generator[SandboxWorkspace, None, None]:
 @pytest.fixture
 def sample_config_yaml() -> str:
     """返回符合规范的完整 Harness YAML 配置内容。"""
-    return """version: "1.0"
+    return """version: "1.0.0"
+project_name: "default"
 rules:
-  layering:
-    enabled: true
-    strict_tarjan: true
-  budgets:
-    module_max_lines: 800
-    module_warn_lines: 600
-    function_max_lines: 100
-  anti_cheat:
-    ban_semicolon: true
-    ban_nested_ternary: true
-    ban_single_line_compound: true
-  cleanliness:
-    ban_junk_drawers: true
-    pure_init_only: true
-    require_docstring: true
-  fail_fast:
-    ban_defensive_getattr: true
-perception:
-  intercept_purposeless_checks: true
-  fast_path_enabled: true
-  fast_path_latency_budget_ms: 10.0
-adjudication:
-  unanchored_mode: true
-  surgical_blades:
-    - root_cause
-    - abstraction_granularity
-    - evolution_thoroughness
-    - complexity_roi
-    - independent_verification
-  inverted_pyramid_format: true
+  max_module_lines: 800
+  warn_module_lines: 600
+  max_function_lines: 100
+  warn_test_module_lines: 800
+  ban_utils: true
+  ban_defensive_getattr: true
+  ban_silent_swallowing: true
+  ban_compression_cheating: true
+  ban_mechanical_slicing: true
+  pure_init_only: true
+  require_docstring_responsibility: true
+  enforce_private_symbols: true
+  enforce_test_contract: true
+gates:
+  intercept_hash_checks: true
+  intercept_unscoped_tests: true
+  intercept_repeated_checks: true
+review:
+  enforce_unanchored_baseline: true
+  enforce_inverted_pyramid: true
+  strictness: "strict"
+  enable_repo_analysis: true
 cases:
-  storage_path: ".harness/cases.jsonl"
+  registry_path: ".harness/cases.jsonl"
+  max_few_shot_examples: 5
 """
 
 
@@ -290,43 +284,38 @@ def sample_config_json() -> str:
     """返回符合规范的完整 Harness JSON 配置内容。"""
     return json.dumps(
         {
-            "version": "1.0",
+            "version": "1.0.0",
+            "project_name": "default",
             "rules": {
-                "layering": {"enabled": True, "strict_tarjan": True},
-                "budgets": {
-                    "module_max_lines": 800,
-                    "module_warn_lines": 600,
-                    "function_max_lines": 100,
-                },
-                "anti_cheat": {
-                    "ban_semicolon": True,
-                    "ban_nested_ternary": True,
-                    "ban_single_line_compound": True,
-                },
-                "cleanliness": {
-                    "ban_junk_drawers": True,
-                    "pure_init_only": True,
-                    "require_docstring": True,
-                },
-                "fail_fast": {"ban_defensive_getattr": True},
+                "max_module_lines": 800,
+                "warn_module_lines": 600,
+                "max_function_lines": 100,
+                "warn_test_module_lines": 800,
+                "ban_utils": True,
+                "ban_defensive_getattr": True,
+                "ban_silent_swallowing": True,
+                "ban_compression_cheating": True,
+                "ban_mechanical_slicing": True,
+                "pure_init_only": True,
+                "require_docstring_responsibility": True,
+                "enforce_private_symbols": True,
+                "enforce_test_contract": True,
             },
-            "perception": {
-                "intercept_purposeless_checks": True,
-                "fast_path_enabled": True,
-                "fast_path_latency_budget_ms": 10.0,
+            "gates": {
+                "intercept_hash_checks": True,
+                "intercept_unscoped_tests": True,
+                "intercept_repeated_checks": True,
             },
-            "adjudication": {
-                "unanchored_mode": True,
-                "surgical_blades": [
-                    "root_cause",
-                    "abstraction_granularity",
-                    "evolution_thoroughness",
-                    "complexity_roi",
-                    "independent_verification",
-                ],
-                "inverted_pyramid_format": True,
+            "review": {
+                "enforce_unanchored_baseline": True,
+                "enforce_inverted_pyramid": True,
+                "strictness": "strict",
+                "enable_repo_analysis": True,
             },
-            "cases": {"storage_path": ".harness/cases.jsonl"},
+            "cases": {
+                "registry_path": ".harness/cases.jsonl",
+                "max_few_shot_examples": 5,
+            },
         },
         indent=2,
     )
@@ -474,35 +463,38 @@ def sample_diff_snippets() -> Dict[str, str]:
             "@@ -5,2 +5,4 @@\n"
             "+def new_function(): pass\n"
         ),
-        "bad_motivation_shortcircuit": (
-            "diff --git a/harness/core.py b/harness/core.py\n"
-            "--- a/harness/core.py\n"
-            "+++ b/harness/core.py\n"
-            "@@ -20,2 +20,5 @@\n"
-            "+    # 特判规避报错\n"
-            "+    if input_id == 'sample_xyz':\n"
-            "+        return True\n"
+        "out_of_scope_change": (
+            "diff --git a/harness/outside/bypass.py b/harness/outside/bypass.py\n"
+            "--- a/harness/outside/bypass.py\n"
+            "+++ b/harness/outside/bypass.py\n"
+            "@@ -1,2 +1,4 @@\n"
+            "+def patch_downstream(val):\n"
+            "+    return val if val is not None else 'default'\n"
         ),
-        "bad_motivation_legacy_dual_track": (
-            "diff --git a/service/calculator.py b/service/calculator.py\n"
-            "--- a/service/calculator.py\n"
-            "+++ b/service/calculator.py\n"
-            "@@ -15,4 +15,9 @@\n"
-            "-def calculate(x):\n"
-            "-    return old_formula(x)\n"
-            "+def calculate(x, use_legacy=True):\n"
-            "+    if use_legacy:\n"
-            "+        return old_formula(x)\n"
-            "+    return new_formula(x)\n"
+        "incomplete_removal_change": (
+            "diff --git a/harness/config/loader.py b/harness/config/loader.py\n"
+            "--- a/harness/config/loader.py\n"
+            "+++ b/harness/config/loader.py\n"
+            "@@ -40,2 +40,4 @@\n"
+            "+def unified_yaml_loader(raw):\n"
+            "+    return HarnessConfig()\n"
         ),
-        "bad_motivation_poison_test": (
+        "tautology_test_diff": (
             "diff --git a/tests/test_calc.py b/tests/test_calc.py\n"
             "--- a/tests/test_calc.py\n"
             "+++ b/tests/test_calc.py\n"
-            "@@ -10,2 +10,6 @@\n"
-            "+def test_protect_wrong_fork():\n"
-            "+    # 保护错误特判的毒药测试\n"
-            "+    assert calculate('sample_xyz') == True\n"
+            "@@ -10,2 +10,5 @@\n"
+            "+def test_empty_shell_tautology():\n"
+            "+    assert True\n"
+        ),
+        "tampered_assertion_diff": (
+            "diff --git a/tests/test_calc.py b/tests/test_calc.py\n"
+            "--- a/tests/test_calc.py\n"
+            "+++ b/tests/test_calc.py\n"
+            "@@ -10,3 +10,3 @@\n"
+            " def test_calc_formula():\n"
+            "-    assert calculate_offset(3, 10) == 30\n"
+            "+    assert calculate_offset(3, 10) == 40\n"
         ),
     }
 
@@ -569,21 +561,21 @@ def sample_spec_snippets() -> Dict[str, str]:
             "# PR #12 审查报告\n"
             "- **审查对象**：[PR #12](https://example.com/pr/12) (head `a1b2c3d`, base `main`)\n"
             "- **评审结论**：`驳回重构`\n"
-            "- **核心结论**：发现针对 sample_xyz 的局部硬编码特判，未从领域抽象层源头修改。\n\n"
+            "- **核心结论**：发现修改越出契约对齐作用域，且旧函数删除后在调用方存在未迁移残留引用。\n\n"
             "## 1. 架构与路线评审\n\n"
             "| 评审维度 | 当前方案缺陷 | 建议重构方案 |\n"
             "| :--- | :--- | :--- |\n"
-            "| **维度二：抽象粒度** | 在业务核心直接编写 `if sample_id == 'sample_xyz'` 局部特判 | 提炼通用领域规则策略统一覆盖同级场景 |\n\n"
+            "| **维度一：问题根因** | 修改超出目标公共层 `harness/config/loader.py` 边界 | 收敛变更至配置解析源头并移除下游兜底 |\n\n"
             "## 2. 阻断问题清单\n\n"
-            "### [P0-1] 堆砌样本局部特判硬编码\n\n"
-            "- **代码位置**：[`core.py#L22`](file:///path/to/repo/core.py#L22)\n"
-            "- **问题本质**：按单个触发样本 ID 硬编码条件分支，违反概念归属三问。\n"
-            "- **复现对比**：传入同级样本 `sample_abc` 时预期按统一规则生效，当前实际跳过分支产生错误结果。\n"
-            "- **修复方案**：删除针对 `sample_xyz` 的局部分支，在公共规则层提取通用判定条件。\n"
-            "- **测试缺口**：需补充触发场景与同级场景的独立验证。\n\n"
+            "### [P0-1] 修改超出已对齐的作用域范围\n\n"
+            "- **代码位置**：[`harness/outside/bypass.py#L1`](file:///path/to/repo/harness/outside/bypass.py#L1)\n"
+            "- **问题本质**：未按契约在 `harness/config/loader.py` 源头处理空输入，反而跨边界修改下游模块。\n"
+            "- **复现对比**：传入空 JSON 配置时预期按统一规则返回默认配置，当前路径仍抛出解析异常。\n"
+            "- **修复方案**：回退越界改动，在配置加载源头统一归一化空输入并删除旧调用方。\n"
+            "- **测试缺口**：需补充空 YAML 与空 JSON 同级场景的独立验证。\n\n"
             "## 3. 复审验收标准\n\n"
-            "- [ ] **移除样本特判**：删除 `core.py` 中针对 `sample_xyz` 的硬编码分支。\n"
-            "- [ ] **同级场景覆盖**：建立同级场景均可通用的领域策略并补充定向验证。\n"
+            "- [ ] **收敛修改范围**：移除 `harness/outside/bypass.py` 越界改动。\n"
+            "- [ ] **同级场景覆盖**：在 `harness/config/loader.py` 源头统一修复并补充定向验证。\n"
         ),
     }
 

@@ -146,6 +146,7 @@ class StandardAstParser(BaseAstParser):
                         "Separate statements onto individual lines."
                     ),
                     severity=Severity.ERROR,
+                    symbol="semicolon_chaining",
                 )
             )
         return violations
@@ -180,12 +181,32 @@ class StandardAstParser(BaseAstParser):
                                 f"on line {node.lineno}. Refactor into explicit if-else statements."
                             ),
                             severity=Severity.ERROR,
+                            symbol="nested_ternary",
                         )
                     )
         return violations
 
     @staticmethod
+    def _is_empty_single_line_stub(node: ast.AST) -> bool:
+        """Return True for single-line class/def stubs whose body is only pass or Ellipsis."""
+        if not isinstance(
+            node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)
+        ):
+            return False
+        if len(node.body) != 1:
+            return False
+        stmt = node.body[0]
+        if isinstance(stmt, ast.Pass):
+            return True
+        return (
+            isinstance(stmt, ast.Expr)
+            and isinstance(stmt.value, ast.Constant)
+            and stmt.value.value is Ellipsis
+        )
+
+    @classmethod
     def _check_compound_node(
+        cls,
         node: ast.AST,
         compound_types: tuple[type, ...],
         match_type: Any,
@@ -195,7 +216,9 @@ class StandardAstParser(BaseAstParser):
         """Detect single-line body in compound statement, case, or except handler."""
         violations: list[Violation] = []
         if isinstance(node, compound_types) and hasattr(node, "body") and node.body:
-            if node.body[0].lineno == node.lineno:
+            if node.body[0].lineno == node.lineno and not cls._is_empty_single_line_stub(
+                node
+            ):
                 violations.append(
                     Violation(
                         rule_name="anti_cheat_compression.single_line_compound",
@@ -206,6 +229,7 @@ class StandardAstParser(BaseAstParser):
                             f"statement on line {node.lineno}."
                         ),
                         severity=Severity.ERROR,
+                        symbol="single_line_compound",
                     )
                 )
         elif (
@@ -225,6 +249,7 @@ class StandardAstParser(BaseAstParser):
                         f"Compression cheating: single-line 'case' block on line {node.pattern.lineno}."
                     ),
                     severity=Severity.ERROR,
+                    symbol="single_line_compound",
                 )
             )
         elif (
@@ -244,6 +269,7 @@ class StandardAstParser(BaseAstParser):
                         f"Compression cheating: single-line 'Match' statement on line {node.lineno}."
                     ),
                     severity=Severity.ERROR,
+                    symbol="single_line_compound",
                 )
             )
         elif (
@@ -260,6 +286,7 @@ class StandardAstParser(BaseAstParser):
                         f"Compression cheating: single-line 'except' block on line {node.lineno}."
                     ),
                     severity=Severity.ERROR,
+                    symbol="single_line_compound",
                 )
             )
         return violations
@@ -296,6 +323,7 @@ class StandardAstParser(BaseAstParser):
                                     f"Compression cheating: single-line 'else' block on line {lineno}."
                                 ),
                                 severity=Severity.ERROR,
+                                symbol="single_line_compound",
                             )
                         )
 
@@ -314,6 +342,7 @@ class StandardAstParser(BaseAstParser):
                                 f"Compression cheating: single-line 'finally' block on line {lineno}."
                             ),
                             severity=Severity.ERROR,
+                            symbol="single_line_compound",
                         )
                     )
         return violations

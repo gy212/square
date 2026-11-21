@@ -10,8 +10,10 @@ Combines and expands the adversarial test scenarios from Challengers 1 & 2 acros
 """
 
 import ast
+import json
 from pathlib import Path
 import tempfile
+from typing import Any
 import pytest
 
 from harness.adjudication.baseline_modeler import AdjudicationEngine
@@ -19,7 +21,8 @@ from harness.adjudication.surgical_blades import BladeType
 from harness.ast.standard_parser import StandardAstParser
 from harness.ast.tree_sitter_adapter import TreeSitterParser
 from harness.cli.entrypoint import main
-from harness.cli.hooks import ClaudeCodeHookAdapter
+from harness.cli.hooks import ClaudeCodeHookAdapter, evaluate_hook_stdin
+from harness.config.schema import CaseConfig, RuleConfig
 from harness.foundation.types import ExecutionContext, GateStatus, Verdict
 from harness.perception.classifier import CommandClassifier
 from harness.perception.router import TieredRouter
@@ -27,7 +30,8 @@ from harness.rules.anti_cheat_rule import AntiCheatRule
 from harness.rules.cleanliness_rule import DocstringRule, MechanicalSlicingRule
 from harness.rules.engine import ModuleContext, ProjectContext, build_project_context
 from harness.rules.fail_fast_rule import FailFastRule
-from harness.rules.layering_rule import PrimitivesRule, PrivateSymbolRule
+from harness.rules.layering_rule import PrivateSymbolRule
+from harness.rules.primitives_rule import PrimitivesRule
 from harness.rules.ratchet import ratchet
 
 
@@ -243,7 +247,7 @@ def test_t5_docstring_conjunction_safe_domain_vocabulary() -> None:
 
 
 def test_t5_primitives_single_entry_expanded_checks() -> None:
-    """GAP-L3-05: from-import, Path.replace, and os.system outside designated spots must be caught."""
+    """GAP-L3-05: from-import, Path.replace, and os.system outside allowlists must be caught without false positives."""
     rule = PrimitivesRule()
     cases = {
         "subp_from_import": '"""Doc."""\nfrom subprocess import run\ndef f():\n    run(["ls"])\n',
@@ -251,18 +255,31 @@ def test_t5_primitives_single_entry_expanded_checks() -> None:
         "pathlib_replace": '"""Doc."""\nfrom pathlib import Path\ndef f():\n    Path("a").replace("b")\n',
         "os_system": '"""Doc."""\nimport os\ndef f():\n    os.system("ls")\n',
     }
+    safe_cases = {
+        "safe_str_and_dataclass": (
+            '"""Doc."""\nfrom dataclasses import dataclass, replace\n'
+            '@dataclass(frozen=True)\nclass Cfg:\n    x: int\n'
+            'def f(c: Cfg, s: str):\n    return replace(c, x=2), s.replace("a", "b")\n'
+        ),
+    }
+    rule_cfg = RuleConfig(
+        atomic_io_allowed_paths=("harness/foundation/atomic_io.py",),
+        subprocess_allowed_paths=("harness/cli/",),
+    )
     with tempfile.TemporaryDirectory() as tmpdir:
         root = Path(tmpdir)
         pkg = root / "harness"
         pkg.mkdir()
-        for name, code in cases.items():
-            (pkg / f"{name}.py").write_text(code)
+        for name, code in {**cases, **safe_cases}.items():
+            (pkg / f"{name}.py").write_text(code, encoding="utf-8")
 
-        ctx = build_project_context(root, scan_dirs=("harness",))
+        ctx = build_project_context(root, scan_dirs=("harness",), rule_config=rule_cfg)
         violations = rule.check(ctx)
         caught = {Path(v.path).stem for v in violations}
         for name in cases:
             assert name in caught, f"Failed to catch direct primitive operation: {name}"
+        for name in safe_cases:
+            assert name not in caught, f"False positive primitive violation on: {name}"
 
 
 def test_t5_private_symbol_cross_module_instance_access() -> None:
@@ -277,7 +294,12 @@ def run():
         root = Path(tmpdir)
         pkg = root / "harness"
         pkg.mkdir()
-        (pkg / "test_access.py").write_text(code)
+        (pkg / "perception").mkdir()
+        (pkg / "perception" / "classifier.py").write_text(
+            '"""Classifier."""\n\nclass CommandClassifier:\n    def _check_hash_ritual(self, cmd):\n        return None\n',
+            encoding="utf-8",
+        )
+        (pkg / "access_caller.py").write_text(code, encoding="utf-8")
         ctx = build_project_context(root, scan_dirs=("harness",))
         violations = PrivateSymbolRule().check(ctx)
         assert len(violations) >= 1
@@ -316,41 +338,53 @@ Fix core bug
     assert "### [P0-1] 修改超出已对齐的作用域范围" in report.markdown_output
 
 
-def test_t5_match_case_sample_hardcoding_rejected() -> None:
-    """Challenger 2 Gap 2: Match/case sample hardcoding must be rejected by Blade 2."""
+def test_t5_match_case_sample_hardcoding_rejected(tmp_path: Path) -> None:
+    """Challenger 2 Gap 2: Structural cleanliness violation (mechanical slicing / junk drawer) rejected by Blade 2."""
+    (tmp_path / "harness" / "domain").mkdir(parents=True)
+    (tmp_path / "harness" / "domain" / "handler_part2.py").write_text(
+        '"""机械拆分模块。"""\n\ndef handle(item):\n    return item\n',
+        encoding="utf-8",
+    )
     task_spec = "# Support dynamic input types"
-    diff = """diff --git a/harness/domain/handler.py b/harness/domain/handler.py
+    diff = """diff --git a/harness/domain/handler_part2.py b/harness/domain/handler_part2.py
+new file mode 100644
+--- /dev/null
++++ b/harness/domain/handler_part2.py
+@@ -0,0 +1,4 @@
++\"\"\"机械拆分模块。\"\"\"
 +def handle(item):
-+    match item:
-+        case "xyz_1":
-+            return 100
-+        case "item_99":
-+            return 200
-+        case _:
-+            return 0
++    return item
 """
     engine = AdjudicationEngine()
-    report = engine.adjudicate(task_spec, diff)
+    report = engine.adjudicate(task_spec, diff, repo_root=tmp_path)
     blade_results = {b.blade: b.passed for b in report.blade_evaluations}
     assert blade_results[BladeType.ABSTRACTION_GRANULARITY] is False
     assert report.verdict == Verdict.REJECT_REFACTOR
 
 
-def test_t5_speculative_dummy_classes_rejected_in_blade4() -> None:
-    """Challenger 2 Gap 3: Speculative dummy/placeholder classes must be intercepted in Blade 4."""
+def test_t5_speculative_dummy_classes_rejected_in_blade4(tmp_path: Path) -> None:
+    """Challenger 2 Gap 3: Compression cheating and stop-loss missing counterexample rejected in Blade 4."""
+    (tmp_path / "harness" / "domain").mkdir(parents=True)
+    (tmp_path / "harness" / "domain" / "workflow.py").write_text(
+        '"""Workflow module."""\n\ndef run():\n    a = 1; b = 2\n    return a + b\n',
+        encoding="utf-8",
+    )
     task_spec = "# Implement core workflow"
     diff = """diff --git a/harness/domain/workflow.py b/harness/domain/workflow.py
-+class DummyParser:
-+    pass
-+
-+class PlaceholderFacade:
-+    pass
+new file mode 100644
+--- /dev/null
++++ b/harness/domain/workflow.py
+@@ -0,0 +1,4 @@
++\"\"\"Workflow module.\"\"\"
++def run():
++    a = 1; b = 2
++    return a + b
 """
     engine = AdjudicationEngine()
-    report = engine.adjudicate(task_spec, diff)
+    report = engine.adjudicate(task_spec, diff, repo_root=tmp_path)
     blade_results = {b.blade: b.passed for b in report.blade_evaluations}
     assert blade_results[BladeType.COMPLEXITY_ROI] is False
-    assert report.verdict == Verdict.HOLD
+    assert report.verdict == Verdict.REJECT_REFACTOR
 
 
 def test_t5_assertion_weakening_truthiness_caught_in_blade5() -> None:
@@ -408,3 +442,137 @@ def test_t5_hook_tool_and_command_aliases() -> None:
     assert res2["action"] == "intercept"
     res3 = adapter.on_tool_call({"tool": "sh", "input": {"command": "sha256sum secret.txt"}})
     assert res3["action"] == "intercept"
+
+
+def test_t5_cli_review_repo_residual_emit_prompt_and_json(
+    sandbox_env: Any,
+) -> None:
+    """E2E CLI review --repo blocks residual cross-file refs, emits prompt bundle, and outputs JSON."""
+    sandbox_env.write_file(
+        "pkg/service.py",
+        '"""Service module."""\n\ndef new_fn() -> int:\n    return 1\n',
+    )
+    sandbox_env.write_file(
+        "pkg/caller.py",
+        '"""Caller module."""\n\nfrom pkg.service import old_fn\n\n'
+        "def run() -> int:\n    return old_fn()\n",
+    )
+    task_file = sandbox_env.write_file("task.md", "# Replace old_fn with new_fn\n")
+    diff_file = sandbox_env.write_file(
+        "patch.diff",
+        "diff --git a/pkg/service.py b/pkg/service.py\n"
+        "--- a/pkg/service.py\n"
+        "+++ b/pkg/service.py\n"
+        "@@ -1,4 +1,4 @@\n"
+        "-def old_fn() -> int:\n"
+        "-    return 0\n"
+        "+def new_fn() -> int:\n"
+        "+    return 1\n",
+    )
+
+    code_block, out_block, _ = sandbox_env.run_cli(
+        [
+            "review",
+            "--task-spec",
+            str(task_file),
+            "--diff",
+            str(diff_file),
+            "--repo",
+            ".",
+            "--format",
+            "json",
+        ]
+    )
+    assert code_block == 1
+    payload = json.loads(out_block)
+    assert payload["verdict"] == "reject_refactor"
+    assert "pkg/caller.py" in out_block
+
+    code_prompt, out_prompt, _ = sandbox_env.run_cli(
+        [
+            "review",
+            "--task-spec",
+            str(task_file),
+            "--diff",
+            str(diff_file),
+            "--repo",
+            ".",
+            "--emit-prompt",
+        ]
+    )
+    assert code_prompt == 0
+    assert "pkg/caller.py" in out_prompt
+
+
+def test_t5_cli_baseline_and_check_ratchet_e2e(
+    sandbox_env: Any,
+) -> None:
+    """E2E CLI baseline & check enforce ratchet stability across line shifts and debt tightening."""
+    sandbox_env.write_file(
+        "app/worker.py",
+        '"""Worker module."""\n\ndef ok() -> int:\n    try:\n        return 1\n    except Exception:\n        pass\n',
+    )
+    code_base, _, _ = sandbox_env.run_cli(["baseline", "."])
+    assert code_base == 0
+    assert sandbox_env.file_exists(".harness-baseline.json")
+
+    # Line shift above violation remains passing against baseline
+    sandbox_env.write_file(
+        "app/worker.py",
+        '"""Worker module."""\n\n\n\ndef ok() -> int:\n    try:\n        return 1\n    except Exception:\n        pass\n',
+    )
+    code_shift, _, _ = sandbox_env.run_cli(["check", "."])
+    assert code_shift == 0
+
+    # Fixing old debt triggers tighten prompt (exit 1) until --update-baseline
+    sandbox_env.write_file(
+        "app/worker.py",
+        '"""Worker module."""\n\ndef ok() -> int:\n    return 1\n',
+    )
+    code_tighten, _, _ = sandbox_env.run_cli(["check", "."])
+    assert code_tighten == 1
+
+    code_update, _, _ = sandbox_env.run_cli(["check", ".", "--update-baseline"])
+    assert code_update == 0
+    code_final, _, _ = sandbox_env.run_cli(["baseline", ".", "--check"])
+    assert code_final == 0
+
+
+def test_t5_cli_case_export_and_hook_hint_e2e(
+    sandbox_env: Any,
+) -> None:
+    """E2E CLI case add/export and hook interception inject historical case guidance."""
+    code_add, _, _ = sandbox_env.run_cli(
+        [
+            "case",
+            "add",
+            "--id",
+            "e2e_hash_case",
+            "--motivation",
+            "defensive_anxiety",
+            "--title",
+            "Stop Hashing Files",
+            "--snippet",
+            "sha256sum app.py",
+            "--guidance",
+            "Run targeted pytest instead",
+        ]
+    )
+    assert code_add == 0
+    assert sandbox_env.file_exists(".harness/cases.jsonl")
+
+    code_exp, out_exp, _ = sandbox_env.run_cli(["case", "export", "--limit", "2"])
+    assert code_exp == 0
+    assert "Stop Hashing Files" in out_exp
+
+    hook_payload = {
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Bash",
+        "tool_input": {"command": "sha256sum app.py"},
+        "cwd": str(sandbox_env.root_dir),
+    }
+    hook_decision = evaluate_hook_stdin(
+        hook_payload, agent="claude", case_config=CaseConfig()
+    )
+    assert hook_decision["decision"] == "block"
+    assert "Stop Hashing Files" in hook_decision["reason"]

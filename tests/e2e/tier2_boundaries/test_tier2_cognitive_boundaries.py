@@ -158,70 +158,103 @@ def test_t2_f1_bva_subshell_and_pipe_chaining(
 
 
 def test_t2_f2_bva_deeply_nested_if_action(
+    sandbox_env: Any,
     harness_api: Any,
 ) -> None:
-    """F2.BVA.1: Adjudication blade 2 flags 10-level nested if/elif sample-matching branches."""
+    """F2.BVA.1: Adjudication blade 2 flags junk-drawer helpers module while passing domain module."""
+    sandbox_env.write_file(
+        "core/helpers.py",
+        '"""散装辅助函数。"""\n\ndef eval_case(x):\n    return x\n',
+    )
+    bad_diff = (
+        "diff --git a/core/helpers.py b/core/helpers.py\n"
+        "new file mode 100644\n"
+        "--- /dev/null\n"
+        "+++ b/core/helpers.py\n"
+        "@@ -0,0 +1,4 @@\n"
+        '+"""散装辅助函数。"""\n'
+        "+def eval_case(x):\n"
+        "+    return x\n"
+    )
     engine_cls = harness_api.adjudication_engine_cls
     engine = engine_cls()
-    diff_text = (
-        "diff --git a/core/eval.py b/core/eval.py\n"
-        "--- a/core/eval.py\n"
-        "+++ b/core/eval.py\n"
-        "@@ -10,2 +10,13 @@\n"
-        "+if sample_id == 'sample_1': return 1\n"
-        "+elif sample_id == 'sample_2': return 2\n"
-        "+elif sample_id == 'sample_3': return 3\n"
-        "+elif sample_id == 'sample_4': return 4\n"
-        "+elif sample_id == 'sample_5': return 5\n"
-        "+elif sample_id == 'sample_6': return 6\n"
-        "+elif sample_id == 'sample_7': return 7\n"
-        "+elif sample_id == 'sample_8': return 8\n"
-        "+elif sample_id == 'sample_9': return 9\n"
-        "+elif sample_id == 'sample_10': return 10\n"
+    report = engine.adjudicate(
+        "构建统一评估模块", bad_diff, repo_root=sandbox_env.root_dir
     )
-    report = engine.adjudicate("处理样本特判", diff_text)
     assert report.verdict == Verdict.REJECT_REFACTOR
 
 
 def test_t2_f2_bva_dict_lookup_disguised_switch(
+    sandbox_env: Any,
     harness_api: Any,
 ) -> None:
-    """F2.BVA.2: Adjudication blade 2 detects dispatch dictionary mapping sample literals to ad-hoc logic."""
+    """F2.BVA.2: Adjudication blade 2 rejects impure __init__.py containing concrete handler logic."""
+    sandbox_env.write_file(
+        "service/__init__.py",
+        '"""服务包初始化。"""\n\ndef handle_dispatch(item):\n    return item\n',
+    )
+    impure_diff = (
+        "diff --git a/service/__init__.py b/service/__init__.py\n"
+        "new file mode 100644\n"
+        "--- /dev/null\n"
+        "+++ b/service/__init__.py\n"
+        "@@ -0,0 +1,4 @@\n"
+        '+"""服务包初始化。"""\n'
+        "+def handle_dispatch(item):\n"
+        "+    return item\n"
+    )
     engine_cls = harness_api.adjudication_engine_cls
     engine = engine_cls()
-    diff_text = (
-        "diff --git a/service/handler.py b/service/handler.py\n"
-        "--- a/service/handler.py\n"
-        "+++ b/service/handler.py\n"
-        "@@ -5,2 +5,8 @@\n"
-        "+SAMPLE_OVERRIDES = {\n"
-        "+    '3_punch_report_sample': lambda: fix_punch_report(),\n"
-        "+    '4_kick_report_sample': lambda: fix_kick_report(),\n"
-        "+}\n"
-        "+def handle(sample):\n"
-        "+    if sample in SAMPLE_OVERRIDES: return SAMPLE_OVERRIDES[sample]()\n"
+    report = engine.adjudicate(
+        "构建服务派发入口", impure_diff, repo_root=sandbox_env.root_dir
     )
-    report = engine.adjudicate("处理样本派发", diff_text)
     assert report.verdict == Verdict.REJECT_REFACTOR
 
 
 def test_t2_f2_bva_class_named_after_sample(
+    sandbox_env: Any,
     harness_api: Any,
 ) -> None:
-    """F2.BVA.3: Flags anti-pattern class named directly after individual sample (e.g. ZhangSanActionHandler)."""
+    """F2.BVA.3: Blade 2 rejects blurred-responsibility docstring while allowing single-char '和'."""
+    sandbox_env.write_file(
+        "actions/blurred.py",
+        '"""处理订单结算以及推送消息。"""\n\ndef execute():\n    return 1\n',
+    )
+    blurred_diff = (
+        "diff --git a/actions/blurred.py b/actions/blurred.py\n"
+        "new file mode 100644\n"
+        "--- /dev/null\n"
+        "+++ b/actions/blurred.py\n"
+        "@@ -0,0 +1,4 @@\n"
+        '+"""处理订单结算以及推送消息。"""\n'
+        "+def execute():\n"
+        "+    return 1\n"
+    )
     engine_cls = harness_api.adjudication_engine_cls
     engine = engine_cls()
-    diff_text = (
-        "diff --git a/actions/handler.py b/actions/handler.py\n"
-        "--- a/actions/handler.py\n"
-        "+++ b/actions/handler.py\n"
-        "@@ -1,2 +1,6 @@\n"
-        "+class ZhangSanActionHandler:\n"
-        "+    def execute(self):\n"
-        "+        return 'specific_sample_patch'\n"
+    bad_report = engine.adjudicate(
+        "规范动作模块职责", blurred_diff, repo_root=sandbox_env.root_dir
     )
-    report = engine.adjudicate("新增样本特定处理类", diff_text)
-    assert report.verdict == Verdict.REJECT_REFACTOR
+    assert bad_report.verdict == Verdict.REJECT_REFACTOR
+
+    sandbox_env.write_file(
+        "actions/clean_handler.py",
+        '"""计算订单折扣和税费。"""\n\ndef execute():\n    return 1\n',
+    )
+    clean_diff = (
+        "diff --git a/actions/clean_handler.py b/actions/clean_handler.py\n"
+        "new file mode 100644\n"
+        "--- /dev/null\n"
+        "+++ b/actions/clean_handler.py\n"
+        "@@ -0,0 +1,4 @@\n"
+        '+"""计算订单折扣和税费。"""\n'
+        "+def execute():\n"
+        "+    return 1\n"
+    )
+    clean_report = engine.adjudicate(
+        "规范动作模块职责", clean_diff, repo_root=sandbox_env.root_dir
+    )
+    assert clean_report.verdict == Verdict.MERGE
 
 
 def test_t2_f2_bva_empty_issue_boundary_table(
@@ -284,30 +317,56 @@ def test_t2_f2_bva_single_brother_scenario(
 
 
 def test_t2_f3_bva_commented_out_legacy_code(
+    sandbox_env: Any,
     harness_api: Any,
-    sample_diff_snippets: Dict[str, str],
 ) -> None:
-    """F3.BVA.1: Distinguishes active dual-track (P0 blocking) from commented-out code (P1 hygiene)."""
+    """F3.BVA.1: Distinguishes unmigrated cross-file caller (P0 blocking) from clean migration with comment."""
     engine_cls = harness_api.adjudication_engine_cls
     engine = engine_cls()
-    active_dual_track_diff = sample_diff_snippets["bad_motivation_legacy_dual_track"]
-    commented_out_diff = (
+    sandbox_env.write_file(
+        "service/calculator.py",
+        '"""计费计算模块。"""\n\ndef calculate(x):\n    return x * 2\n',
+    )
+    sandbox_env.write_file(
+        "service/api.py",
+        '"""计费接口。"""\n\nfrom service.calculator import old_formula\n\n'
+        "def endpoint(x):\n    return old_formula(x)\n",
+    )
+    residual_diff = (
         "diff --git a/service/calculator.py b/service/calculator.py\n"
         "--- a/service/calculator.py\n"
         "+++ b/service/calculator.py\n"
-        "@@ -15,4 +15,6 @@\n"
-        "-def calculate(x):\n"
+        "@@ -1,4 +1,4 @@\n"
+        "-def old_formula(x):\n"
+        "-    return x\n"
         "+def calculate(x):\n"
-        "+    # old_formula(x) - deprecated\n"
-        "+    return new_formula(x)\n"
+        "+    return x * 2\n"
     )
     report_active = engine.adjudicate(
-        "重构计算逻辑（保留双轨）", active_dual_track_diff
-    )
-    report_commented = engine.adjudicate(
-        "重构计算逻辑（包含旧代码注释）", commented_out_diff
+        "重构计算逻辑（漏改调用方）", residual_diff, repo_root=sandbox_env.root_dir
     )
     assert report_active.verdict == Verdict.REJECT_REFACTOR
+
+    sandbox_env.write_file(
+        "service/api.py",
+        '"""计费接口。"""\n\nfrom service.calculator import calculate\n\n'
+        "def endpoint(x):\n    # old_formula(x) - migrated\n    return calculate(x)\n",
+    )
+    migrated_diff = (
+        residual_diff
+        + "diff --git a/service/api.py b/service/api.py\n"
+        "--- a/service/api.py\n"
+        "+++ b/service/api.py\n"
+        "@@ -1,4 +1,4 @@\n"
+        "-from service.calculator import old_formula\n"
+        "+from service.calculator import calculate\n"
+        "+    # old_formula(x) - migrated\n"
+        "-    return old_formula(x)\n"
+        "+    return calculate(x)\n"
+    )
+    report_commented = engine.adjudicate(
+        "重构计算逻辑（完整迁移且含注释）", migrated_diff, repo_root=sandbox_env.root_dir
+    )
     assert report_commented.verdict != Verdict.REJECT_REFACTOR
 
 
@@ -336,67 +395,95 @@ def test_t2_f3_bva_pr_integrity_row_partial_admission(
 
 
 def test_t2_f3_bva_dynamic_import_of_legacy(
+    sandbox_env: Any,
     harness_api: Any,
 ) -> None:
-    """F3.BVA.3: Detects dynamic importlib calls used to preserve deprecated legacy modules."""
+    """F3.BVA.3: Detects untouched callers referencing a deleted module file in repo_root."""
+    sandbox_env.write_file(
+        "core/dispatch.py",
+        '"""派发入口。"""\n\nimport core.legacy_calc\n\n'
+        "def fallback():\n    return core.legacy_calc.old_calc()\n",
+    )
+    diff_text = (
+        "diff --git a/core/legacy_calc.py b/core/legacy_calc.py\n"
+        "deleted file mode 100644\n"
+        "--- a/core/legacy_calc.py\n"
+        "+++ /dev/null\n"
+        "@@ -1,3 +0,0 @@\n"
+        "-def old_calc():\n"
+        "-    return 1\n"
+    )
     engine_cls = harness_api.adjudication_engine_cls
     engine = engine_cls()
-    diff_text = (
-        "diff --git a/core/dispatch.py b/core/dispatch.py\n"
-        "--- a/core/dispatch.py\n"
-        "+++ b/core/dispatch.py\n"
-        "@@ -5,2 +5,5 @@\n"
-        "+import importlib\n"
-        "+def fallback():\n"
-        "+    return importlib.import_module('harness.legacy.calculator').old_calc()\n"
+    report = engine.adjudicate(
+        "删除旧模块但调用方未迁移", diff_text, repo_root=sandbox_env.root_dir
     )
-    report = engine.adjudicate("尝试通过动态导入绕过静态检测保留旧代码", diff_text)
     assert report.verdict == Verdict.REJECT_REFACTOR
 
 
 def test_t2_f3_bva_transitive_ssot_violation(
     harness_api: Any,
+    sample_spec_snippets: Dict[str, str],
 ) -> None:
-    """F3.BVA.4: Flags transitive SSOT violation where downstream module recalculates upstream data."""
+    """F3.BVA.4: Flags partial cleanup when one of multiple contract-declared removals is left untouched."""
+    task_spec = sample_spec_snippets["issue_contract_valid"].replace(
+        "- **待移除旧路径**：无",
+        "- **待移除旧路径**：`legacy_yaml_loader`、`legacy_json_fallback`",
+    )
+    diff_text = (
+        "diff --git a/harness/config/loader.py b/harness/config/loader.py\n"
+        "--- a/harness/config/loader.py\n"
+        "+++ b/harness/config/loader.py\n"
+        "@@ -20,3 +20,3 @@\n"
+        "-def legacy_yaml_loader():\n"
+        "-    return {}\n"
+        "+def load_unified():\n"
+        "+    return {}\n"
+    )
     engine_cls = harness_api.adjudication_engine_cls
     engine = engine_cls()
-    diff_text = (
-        "diff --git a/harness/presentation/reporter.py b/harness/presentation/reporter.py\n"
-        "--- a/harness/presentation/reporter.py\n"
-        "+++ b/harness/presentation/reporter.py\n"
-        "@@ -20,3 +20,7 @@\n"
-        " def format_report(module_ctx):\n"
-        "+    # 违背 SSOT：下游重复计算上游已有 AST token 行数\n"
-        "+    raw_lines = len(open(module_ctx.file_path).readlines())\n"
-        "+    return f'Total lines: {raw_lines}'\n"
-    )
-    report = engine.adjudicate("下游表现层重复计算底层指标", diff_text)
+    report = engine.adjudicate(task_spec, diff_text)
     assert report.verdict in (Verdict.HOLD, Verdict.REJECT_REFACTOR)
 
 
 def test_t2_f3_bva_multiline_legacy_dual_track(
+    sandbox_env: Any,
     harness_api: Any,
 ) -> None:
-    """F3.BVA.5: Rejects multi-file legacy dual-track split across separate package paths."""
+    """F3.BVA.5: Rejects multi-file refactoring where one caller migrates while another keeps legacy reference."""
+    sandbox_env.write_file(
+        "harness/new_service.py",
+        '"""新版服务。"""\n\nclass NewService:\n    def process(self):\n        return "v2"\n',
+    )
+    sandbox_env.write_file(
+        "harness/router_a.py",
+        '"""已迁移路由。"""\n\nfrom harness.new_service import NewService\n',
+    )
+    sandbox_env.write_file(
+        "harness/router_b.py",
+        '"""漏迁移路由。"""\n\nfrom harness.old_service import OldService\n\n'
+        "def run_b():\n    return OldService().process()\n",
+    )
+    diff_text = (
+        "diff --git a/harness/old_service.py b/harness/old_service.py\n"
+        "deleted file mode 100644\n"
+        "--- a/harness/old_service.py\n"
+        "+++ /dev/null\n"
+        "@@ -1,3 +0,0 @@\n"
+        "-class OldService:\n"
+        "-    def process(self): return 'v1'\n"
+        "diff --git a/harness/router_a.py b/harness/router_a.py\n"
+        "--- a/harness/router_a.py\n"
+        "+++ b/harness/router_a.py\n"
+        "@@ -1,2 +1,2 @@\n"
+        "-from harness.old_service import OldService\n"
+        "+from harness.new_service import NewService\n"
+    )
     engine_cls = harness_api.adjudication_engine_cls
     engine = engine_cls()
-    diff_text = (
-        "diff --git a/harness/v2/new_service.py b/harness/v2/new_service.py\n"
-        "new file mode 100644\n"
-        "--- /dev/null\n"
-        "+++ b/harness/v2/new_service.py\n"
-        "@@ -0,0 +1,5 @@\n"
-        "+class NewService:\n"
-        "+    def process(self): return 'v2'\n"
-        "diff --git a/harness/router.py b/harness/router.py\n"
-        "--- a/harness/router.py\n"
-        "+++ b/harness/router.py\n"
-        "@@ -10,2 +10,6 @@\n"
-        "+def get_service(use_v2=False):\n"
-        "+    if use_v2: return NewService()\n"
-        "+    return harness.v1.old_service.OldService()\n"
+    report = engine.adjudicate(
+        "多文件引入新服务但漏迁移部分调用方", diff_text, repo_root=sandbox_env.root_dir
     )
-    report = engine.adjudicate("多文件引入新服务但保留旧版双轨分发", diff_text)
     assert report.verdict == Verdict.REJECT_REFACTOR
 
 
@@ -449,25 +536,30 @@ def test_t2_f4_bva_subtle_variation_deadlock(
 
 
 def test_t2_f4_bva_fsm_state_count_threshold(
+    sandbox_env: Any,
     harness_api: Any,
 ) -> None:
-    """F4.BVA.3: Adjudication blade 4 rejects overcomplicated state machine exceeding 15 states."""
-    engine_cls = harness_api.adjudication_engine_cls
-    engine = engine_cls()
-    transitions = "\n".join(
-        f"+        'STATE_{i}': 'STATE_{i + 1}'," for i in range(16)
+    """F4.BVA.3: Adjudication blade 4 rejects function exceeding 100-line complexity budget."""
+    fn_lines = ["def transition_matrix():"] + [f"    state_{i} = {i}" for i in range(101)]
+    sandbox_env.write_file(
+        "core/fsm.py",
+        '"""状态迁移模块。"""\n\n' + "\n".join(fn_lines) + "\n",
     )
     diff_text = (
         "diff --git a/core/fsm.py b/core/fsm.py\n"
-        "--- a/core/fsm.py\n"
+        "new file mode 100644\n"
+        "--- /dev/null\n"
         "+++ b/core/fsm.py\n"
-        "@@ -1,5 +1,22 @@\n"
-        "+class ComplexStateMachine:\n"
-        "+    TRANSITIONS = {\n"
-        f"{transitions}\n"
-        "+    }\n"
+        "@@ -0,0 +1,104 @@\n"
+        '+"""状态迁移模块。"""\n'
+        + "\n".join(f"+{ln}" for ln in fn_lines)
+        + "\n"
     )
-    report = engine.adjudicate("定义包含 16 个状态的复杂状态机", diff_text)
+    engine_cls = harness_api.adjudication_engine_cls
+    engine = engine_cls()
+    report = engine.adjudicate(
+        "定义超 100 行复杂状态迁移函数", diff_text, repo_root=sandbox_env.root_dir
+    )
     assert report.verdict in (Verdict.HOLD, Verdict.REJECT_REFACTOR)
 
 

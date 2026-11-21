@@ -144,23 +144,23 @@ except ConfigurationError as e:
 except Exception as e:
     record("review_as_int", "cat1_syntax", False, e, f"CRASH with unhandled {type(e).__name__}", traceback.format_exc())
 
-# Test 1.11: custom_anti_patterns item is string instead of dict
+# Test 1.11: legacy removed field gates.sensitivity rejected by strict GateConfig schema
 try:
-    load_config_from_str('{"custom_anti_patterns": ["not_a_dict"]}', format_hint="json")
-    record("anti_patterns_item_string", "cat1_syntax", False, None, "Expected ConfigurationError")
+    load_config_from_str('{"gates": {"sensitivity": "high"}}', format_hint="json")
+    record("legacy_sensitivity_rejected", "cat1_syntax", False, None, "Expected ConfigurationError")
 except ConfigurationError as e:
-    record("anti_patterns_item_string", "cat1_syntax", True, e, f"Cleanly caught with ConfigurationError: {e}")
+    record("legacy_sensitivity_rejected", "cat1_syntax", True, e, f"Cleanly caught with ConfigurationError: {e}")
 except Exception as e:
-    record("anti_patterns_item_string", "cat1_syntax", False, e, f"CRASH with unhandled {type(e).__name__}", traceback.format_exc())
+    record("legacy_sensitivity_rejected", "cat1_syntax", False, e, f"CRASH with unhandled {type(e).__name__}", traceback.format_exc())
 
-# Test 1.12: custom_anti_patterns item is int
+# Test 1.12: legacy removed field cases.auto_sync rejected by strict CaseConfig schema
 try:
-    load_config_from_str('{"custom_anti_patterns": [123]}', format_hint="json")
-    record("anti_patterns_item_int", "cat1_syntax", False, None, "Expected ConfigurationError")
+    load_config_from_str('{"cases": {"auto_sync": true}}', format_hint="json")
+    record("legacy_auto_sync_rejected", "cat1_syntax", False, None, "Expected ConfigurationError")
 except ConfigurationError as e:
-    record("anti_patterns_item_int", "cat1_syntax", True, e, f"Cleanly caught with ConfigurationError: {e}")
+    record("legacy_auto_sync_rejected", "cat1_syntax", True, e, f"Cleanly caught with ConfigurationError: {e}")
 except Exception as e:
-    record("anti_patterns_item_int", "cat1_syntax", False, e, f"CRASH with unhandled {type(e).__name__}", traceback.format_exc())
+    record("legacy_auto_sync_rejected", "cat1_syntax", False, e, f"CRASH with unhandled {type(e).__name__}", traceback.format_exc())
 
 # Test 1.13: Null byte in YAML
 try:
@@ -260,23 +260,23 @@ except ConfigurationError as e:
 except Exception as e:
     record("ratchet_ceiling_str_loader", "cat2_boundary", False, e, f"CRASH with unhandled {type(e).__name__}", traceback.format_exc())
 
-# Test 2.9: sensitivity invalid string
+# Test 2.9: llm_provider without llm_model
 try:
-    validate_config(HarnessConfig(gates=GateConfig(sensitivity="EXTREME")))
-    record("sensitivity_invalid", "cat2_boundary", False, None, "Expected ConfigurationError")
+    validate_config(HarnessConfig(review=ReviewConfig(llm_provider="openai", llm_model=None)))
+    record("llm_provider_missing_model", "cat2_boundary", False, None, "Expected ConfigurationError")
 except ConfigurationError as e:
-    record("sensitivity_invalid", "cat2_boundary", True, e, f"Cleanly caught: {e}")
+    record("llm_provider_missing_model", "cat2_boundary", True, e, f"Cleanly caught: {e}")
 except Exception as e:
-    record("sensitivity_invalid", "cat2_boundary", False, e, f"CRASH with {type(e).__name__}", traceback.format_exc())
+    record("llm_provider_missing_model", "cat2_boundary", False, e, f"CRASH with {type(e).__name__}", traceback.format_exc())
 
-# Test 2.10: sensitivity as non-string via loader (e.g. integer 1)
+# Test 2.10: boolean passed where positive integer expected in llm_timeout_seconds
 try:
-    load_config_from_str('{"gates": {"sensitivity": 1}}', format_hint="json")
-    record("sensitivity_int", "cat2_boundary", False, None, "Expected ConfigurationError")
+    load_config_from_str('{"review": {"llm_timeout_seconds": true}}', format_hint="json")
+    record("llm_timeout_bool_rejected", "cat2_boundary", False, None, "Expected ConfigurationError")
 except ConfigurationError as e:
-    record("sensitivity_int", "cat2_boundary", True, e, f"Cleanly caught: {e}")
+    record("llm_timeout_bool_rejected", "cat2_boundary", True, e, f"Cleanly caught: {e}")
 except Exception as e:
-    record("sensitivity_int", "cat2_boundary", False, e, f"CRASH with unhandled {type(e).__name__}", traceback.format_exc())
+    record("llm_timeout_bool_rejected", "cat2_boundary", False, e, f"CRASH with unhandled {type(e).__name__}", traceback.format_exc())
 
 # Test 2.11: strictness invalid string
 try:
@@ -508,14 +508,13 @@ try:
 except AttributeError:
     record("allowed_layers_immutable", "cat5_immutability", True, None, "allowed_layers is immutable tuple")
 
-# Test 5.6: Deep immutability of custom_anti_patterns dicts
-raw_anti = [{"name": "anti1", "pattern": "def foo"}]
-cfg_anti = load_config_from_str(f'{{"custom_anti_patterns": {raw_anti}}}'.replace("'", '"'), format_hint="json")
+# Test 5.6: Immutability of atomic_io_allowed_paths tuple
+cfg_allow = load_config_from_str('{"rules": {"atomic_io_allowed_paths": ["harness/foundation/atomic_io.py"]}}', format_hint="json")
 try:
-    cfg_anti.custom_anti_patterns[0]["name"] = "mutated"
-    record("custom_anti_patterns_deep_immutability", "cat5_immutability", False, None, "Dicts inside custom_anti_patterns are mutable!")
-except (TypeError, AttributeError):
-    record("custom_anti_patterns_deep_immutability", "cat5_immutability", True, None, "Dicts inside custom_anti_patterns cannot be mutated")
+    cfg_allow.rules.atomic_io_allowed_paths.append("other.py")  # type: ignore
+    record("atomic_io_allowed_paths_immutable", "cat5_immutability", False, None, "atomic_io_allowed_paths is mutable!")
+except AttributeError:
+    record("atomic_io_allowed_paths_immutable", "cat5_immutability", True, None, "atomic_io_allowed_paths is immutable tuple")
 
 
 # Summary

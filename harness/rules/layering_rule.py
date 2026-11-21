@@ -1,8 +1,9 @@
-"""Static architecture rules for unidirectional layering, cycle detection, private symbols, and primitives."""
+"""Static architecture rules for unidirectional layering, cycle detection, and private symbols."""
 
 import ast
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
+import sys
 
 from harness.ast.standard_parser import StandardAstParser
 from harness.config.schema import RuleConfig
@@ -59,7 +60,7 @@ def _extract_imported_targets(
 
         if imp.level > 0:
             base_parts = package.split(".") if package else []
-            base_parts = base_parts[: len(base_parts) - (imp.level - 1)]
+            base_parts = base_parts[: max(0, len(base_parts) - (imp.level - 1))]
             base = ".".join(base_parts + ([imp.module] if imp.module else []))
         else:
             base = imp.module or ""
@@ -146,6 +147,8 @@ class LayeringRule(ArchitectureRule):
         violations: list[Violation] = []
 
         for mod_name, mod_ctx in context.modules.items():
+            if mod_ctx.is_test:
+                continue
             src_layer = _get_layer(mod_name, active_map)
             if src_layer is None:
                 continue
@@ -159,7 +162,7 @@ class LayeringRule(ArchitectureRule):
 
                 if imp.level > 0:
                     base_parts = package.split(".") if package else []
-                    base_parts = base_parts[: len(base_parts) - (imp.level - 1)]
+                    base_parts = base_parts[: max(0, len(base_parts) - (imp.level - 1))]
                     base = ".".join(base_parts + ([imp.module] if imp.module else []))
                 else:
                     base = imp.module or ""
@@ -173,7 +176,6 @@ class LayeringRule(ArchitectureRule):
                 if dst_layer is None:
                     continue
 
-                # Reverse layer dependency
                 if dst_layer > src_layer:
                     violations.append(
                         Violation(
@@ -185,10 +187,10 @@ class LayeringRule(ArchitectureRule):
                                 f"{target_mod} (L{dst_layer}). Architecture must be unidirectional."
                             ),
                             severity=Severity.ERROR,
+                            symbol=f"import:{target_mod}",
                         )
                     )
 
-                # Peer package isolation within Layer 1: ast must not import config
                 if (
                     enforce_peer_isolation
                     and src_layer == 1
@@ -206,6 +208,7 @@ class LayeringRule(ArchitectureRule):
                                 "AST parser must remain pure with zero configuration dependency."
                             ),
                             severity=Severity.ERROR,
+                            symbol=f"peer:{target_mod}",
                         )
                     )
 
@@ -223,14 +226,14 @@ class CycleDetectionRule(ArchitectureRule):
         mod_by_name = context.modules
         known_modules = set(mod_by_name.keys())
 
-        # Build adjacency graph between project modules
         graph: dict[str, set[str]] = defaultdict(set)
         for mod_name, mod_ctx in mod_by_name.items():
+            if mod_ctx.is_test:
+                continue
             targets = _extract_imported_targets(mod_name, mod_ctx, known_modules)
             for dst_target, _ in targets:
                 graph[mod_name].add(dst_target)
 
-        # Tarjan's SCC algorithm
         index = 0
         indices: dict[str, int] = {}
         lowlink: dict[str, int] = {}
@@ -246,7 +249,7 @@ class CycleDetectionRule(ArchitectureRule):
             stack.append(v)
             on_stack[v] = True
 
-            for w in graph.get(v, set()):
+            for w in sorted(graph.get(v, set())):
                 if w not in indices:
                     strongconnect(w)
                     lowlink[v] = min(lowlink[v], lowlink[w])
@@ -264,14 +267,15 @@ class CycleDetectionRule(ArchitectureRule):
                 if len(scc) > 1:
                     sccs.append(scc)
 
-        for node in list(known_modules):
+        for node in sorted(known_modules):
             if node not in indices:
                 strongconnect(node)
 
         violations: list[Violation] = []
         for scc in sccs:
-            cycle_desc = " -> ".join(sorted(scc))
-            entry_mod = scc[0]
+            sorted_scc = sorted(scc)
+            cycle_desc = " -> ".join(sorted_scc)
+            entry_mod = sorted_scc[0]
             rel_path = (
                 mod_by_name[entry_mod].rel_path
                 if entry_mod in mod_by_name
@@ -284,14 +288,32 @@ class CycleDetectionRule(ArchitectureRule):
                     lineno=1,
                     message=f"Circular dependency cycle detected: {cycle_desc}",
                     severity=Severity.ERROR,
+                    symbol=f"cycle:{cycle_desc}",
                 )
             )
 
         return violations
 
 
+def _is_project_module(
+    target_mod: str,
+    level: int,
+    known_modules: set[str],
+    project_roots: set[str],
+) -> bool:
+    """Return True when target_mod refers to a project-internal module rather than stdlib/3rd-party."""
+    if level > 0:
+        return True
+    if not target_mod:
+        return False
+    if target_mod in known_modules:
+        return True
+    top = target_mod.split(".", 1)[0]
+    return top in project_roots and top not in sys.stdlib_module_names
+
+
 class PrivateSymbolRule(ArchitectureRule):
-    """Enforces encapsulation by forbidding cross-module private symbol access and imports."""
+    """Enforces encapsulation by forbidding cross-module private symbol access within project modules."""
 
     @property
     def rule_name(self) -> str:
@@ -303,64 +325,97 @@ class PrivateSymbolRule(ArchitectureRule):
             name.startswith("__") and name.endswith("__")
         )
 
-    def check(self, context: ProjectContext) -> list[Violation]:
-        violations: list[Violation] = []
-
-        for mod_name, mod_ctx in context.modules.items():
-            if "tests/" in mod_ctx.rel_path:
-                continue
-
-            # 1. Check ImportFrom private symbols
-            for node in ast.walk(mod_ctx.tree):
-                if isinstance(node, ast.ImportFrom):
-                    for alias in node.names:
-                        if self._is_private(alias.name):
-                            target_mod = node.module or ""
-                            if target_mod != mod_name:
-                                violations.append(
-                                    Violation(
-                                        rule_name=self.rule_name,
-                                        path=mod_ctx.rel_path,
-                                        lineno=node.lineno,
-                                        message=(
-                                            f"Cross-module private symbol import forbidden: "
-                                            f"'{alias.name}' from '{target_mod}'"
-                                        ),
-                                        severity=Severity.ERROR,
-                                    )
-                                )
-
-            # 2. Check Attribute access on imported external modules
-            imported_modules: dict[str, str] = {}
-            for node in ast.walk(mod_ctx.tree):
-                if isinstance(node, ast.Import):
-                    for alias in node.names:
+    def _collect_project_imports(
+        self,
+        mod_ctx: ModuleContext,
+        known_modules: set[str],
+        project_roots: set[str],
+    ) -> tuple[dict[str, str], dict[str, str]]:
+        """Collect imported project module aliases and instantiated class source labels."""
+        imported_modules: dict[str, str] = {}
+        for node in ast.walk(mod_ctx.tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if _is_project_module(alias.name, 0, known_modules, project_roots):
                         imported_modules[alias.asname or alias.name] = alias.name
-                elif isinstance(node, ast.ImportFrom):
-                    mod_target = node.module or ""
+            elif isinstance(node, ast.ImportFrom):
+                mod_target = node.module or ""
+                if _is_project_module(
+                    mod_target, node.level, known_modules, project_roots
+                ):
                     for alias in node.names:
                         imported_modules[alias.asname or alias.name] = (
-                            f"{mod_target}.{alias.name}"
+                            f"{mod_target}.{alias.name}" if mod_target else alias.name
                         )
 
-            # Track instance assignments: e.g. c = CommandClassifier()
-            instance_sources: dict[str, str] = {}
+        instance_sources: dict[str, str] = {}
+        for node in ast.walk(mod_ctx.tree):
+            if isinstance(node, ast.Assign) and isinstance(node.value, ast.Call):
+                call_func = node.value.func
+                target_class = None
+                if isinstance(call_func, ast.Name) and call_func.id in imported_modules:
+                    target_class = call_func.id
+                elif (
+                    isinstance(call_func, ast.Attribute)
+                    and isinstance(call_func.value, ast.Name)
+                    and call_func.value.id in imported_modules
+                ):
+                    target_class = f"{call_func.value.id}.{call_func.attr}"
+                if target_class:
+                    for target in node.targets:
+                        if isinstance(target, ast.Name):
+                            instance_sources[target.id] = target_class
+        return imported_modules, instance_sources
+
+    def check(self, context: ProjectContext) -> list[Violation]:
+        if not context.config.enforce_private_symbols:
+            return []
+
+        violations: list[Violation] = []
+        known_modules = set(context.modules.keys())
+        project_roots = {name.split(".", 1)[0] for name in known_modules if name}
+
+        for mod_name, mod_ctx in context.modules.items():
+            if mod_ctx.is_test:
+                continue
+
+            package = mod_name if mod_ctx.is_pkg else mod_name.rpartition(".")[0]
+
             for node in ast.walk(mod_ctx.tree):
-                if isinstance(node, ast.Assign) and isinstance(node.value, ast.Call):
-                    call_func = node.value.func
-                    target_class = None
-                    if isinstance(call_func, ast.Name) and call_func.id in imported_modules:
-                        target_class = call_func.id
-                    elif (
-                        isinstance(call_func, ast.Attribute)
-                        and isinstance(call_func.value, ast.Name)
-                        and call_func.value.id in imported_modules
+                if isinstance(node, ast.ImportFrom):
+                    if node.level > 0:
+                        base_parts = package.split(".") if package else []
+                        base_parts = base_parts[: max(0, len(base_parts) - (node.level - 1))]
+                        target_mod = ".".join(
+                            base_parts + ([node.module] if node.module else [])
+                        )
+                    else:
+                        target_mod = node.module or ""
+
+                    if not _is_project_module(
+                        target_mod, node.level, known_modules, project_roots
                     ):
-                        target_class = f"{call_func.value.id}.{call_func.attr}"
-                    if target_class:
-                        for target in node.targets:
-                            if isinstance(target, ast.Name):
-                                instance_sources[target.id] = target_class
+                        continue
+
+                    for alias in node.names:
+                        if self._is_private(alias.name) and target_mod != mod_name:
+                            violations.append(
+                                Violation(
+                                    rule_name=self.rule_name,
+                                    path=mod_ctx.rel_path,
+                                    lineno=node.lineno,
+                                    message=(
+                                        f"Cross-module private symbol import forbidden: "
+                                        f"'{alias.name}' from '{target_mod}'"
+                                    ),
+                                    severity=Severity.ERROR,
+                                    symbol=f"priv_import:{target_mod}.{alias.name}",
+                                )
+                            )
+
+            imported_modules, instance_sources = self._collect_project_imports(
+                mod_ctx, known_modules, project_roots
+            )
 
             for node in ast.walk(mod_ctx.tree):
                 if isinstance(node, ast.Attribute) and self._is_private(node.attr):
@@ -379,9 +434,11 @@ class PrivateSymbolRule(ArchitectureRule):
                                         f"{base_name}.{node.attr}"
                                     ),
                                     severity=Severity.ERROR,
+                                    symbol=f"priv_attr:{base_name}.{node.attr}",
                                 )
                             )
                         elif base_name in instance_sources:
+                            src_cls = instance_sources[base_name]
                             violations.append(
                                 Violation(
                                     rule_name=self.rule_name,
@@ -389,208 +446,11 @@ class PrivateSymbolRule(ArchitectureRule):
                                     lineno=node.lineno,
                                     message=(
                                         f"Cross-module private attribute access forbidden on instance '{base_name}' of "
-                                        f"'{instance_sources[base_name]}': .{node.attr}"
+                                        f"'{src_cls}': .{node.attr}"
                                     ),
                                     severity=Severity.ERROR,
+                                    symbol=f"priv_attr:{src_cls}.{node.attr}",
                                 )
                             )
-
-        return violations
-
-
-class PrimitivesRule(ArchitectureRule):
-    """Restricts atomic IO and OS subprocess operations to designated foundation entry points."""
-
-    @property
-    def rule_name(self) -> str:
-        return "primitives_single_entry"
-
-    def _check_import_from(
-        self,
-        node: ast.ImportFrom,
-        rel_path: str,
-        is_atomic_ok: bool,
-        is_subp_ok: bool,
-        atomic_path: str,
-        subp_dirs: tuple[str, ...],
-    ) -> list[Violation]:
-        violations: list[Violation] = []
-        if not node.module:
-            return violations
-        mod_root = node.module.split(".")[0]
-        if not is_atomic_ok and node.module == "os":
-            for alias in node.names:
-                if alias.name in ("replace", "rename"):
-                    violations.append(
-                        Violation(
-                            rule_name=self.rule_name,
-                            path=rel_path,
-                            lineno=node.lineno,
-                            message=(
-                                f"Direct atomic file operation import 'from os import {alias.name}' "
-                                f"forbidden in {rel_path}; must use {atomic_path}"
-                            ),
-                            severity=Severity.ERROR,
-                        )
-                    )
-        if not is_subp_ok and mod_root == "subprocess":
-            for alias in node.names:
-                if alias.name in (
-                    "run",
-                    "Popen",
-                    "call",
-                    "check_output",
-                    "check_call",
-                ):
-                    violations.append(
-                        Violation(
-                            rule_name=self.rule_name,
-                            path=rel_path,
-                            lineno=node.lineno,
-                            message=(
-                                f"Direct subprocess import 'from subprocess import {alias.name}' "
-                                f"forbidden in {rel_path}; restricted to {subp_dirs}"
-                            ),
-                            severity=Severity.ERROR,
-                        )
-                    )
-        if not is_subp_ok and node.module == "os":
-            for alias in node.names:
-                if alias.name == "system":
-                    violations.append(
-                        Violation(
-                            rule_name=self.rule_name,
-                            path=rel_path,
-                            lineno=node.lineno,
-                            message=(
-                                f"Direct process execution import 'from os import system' "
-                                f"forbidden in {rel_path}; restricted to {subp_dirs}"
-                            ),
-                            severity=Severity.ERROR,
-                        )
-                    )
-        return violations
-
-    def _check_call(
-        self,
-        node: ast.Call,
-        rel_path: str,
-        is_atomic_ok: bool,
-        is_subp_ok: bool,
-        atomic_path: str,
-        subp_dirs: tuple[str, ...],
-    ) -> list[Violation]:
-        violations: list[Violation] = []
-        func = node.func
-        if not is_atomic_ok:
-            if (
-                isinstance(func, ast.Attribute)
-                and func.attr in ("replace", "rename")
-                and isinstance(func.value, ast.Name)
-                and func.value.id == "os"
-            ):
-                violations.append(
-                    Violation(
-                        rule_name=self.rule_name,
-                        path=rel_path,
-                        lineno=node.lineno,
-                        message=(
-                            f"Direct atomic file operation 'os.{func.attr}' forbidden in {rel_path}; "
-                            f"must use {atomic_path}"
-                        ),
-                        severity=Severity.ERROR,
-                    )
-                )
-            elif (
-                isinstance(func, ast.Attribute)
-                and func.attr in ("replace", "rename")
-                and len(node.args) == 1
-            ):
-                violations.append(
-                    Violation(
-                        rule_name=self.rule_name,
-                        path=rel_path,
-                        lineno=node.lineno,
-                        message=(
-                            f"Direct atomic file operation 'Path.{func.attr}' forbidden in {rel_path}; "
-                            f"must use {atomic_path}"
-                        ),
-                        severity=Severity.ERROR,
-                    )
-                )
-
-        if not is_subp_ok:
-            if (
-                isinstance(func, ast.Attribute)
-                and func.attr
-                in ("Popen", "run", "call", "check_output", "check_call")
-                and isinstance(func.value, ast.Name)
-                and func.value.id == "subprocess"
-            ):
-                violations.append(
-                    Violation(
-                        rule_name=self.rule_name,
-                        path=rel_path,
-                        lineno=node.lineno,
-                        message=(
-                            f"Direct subprocess call 'subprocess.{func.attr}' forbidden in {rel_path}; "
-                            f"restricted to {subp_dirs}"
-                        ),
-                        severity=Severity.ERROR,
-                    )
-                )
-            elif (
-                isinstance(func, ast.Attribute)
-                and func.attr == "system"
-                and isinstance(func.value, ast.Name)
-                and func.value.id == "os"
-            ):
-                violations.append(
-                    Violation(
-                        rule_name=self.rule_name,
-                        path=rel_path,
-                        lineno=node.lineno,
-                        message=(
-                            f"Direct process execution call 'os.system' forbidden in {rel_path}; "
-                            f"restricted to {subp_dirs}"
-                        ),
-                        severity=Severity.ERROR,
-                    )
-                )
-        return violations
-
-    def check(self, context: ProjectContext) -> list[Violation]:
-        violations: list[Violation] = []
-        atomic_allowed_path = "harness/foundation/atomic_io.py"
-        subprocess_allowed_dirs = ("harness/cli/", "tests/")
-
-        for mod_name, mod_ctx in context.modules.items():
-            rel_path = mod_ctx.rel_path
-            is_atomic_ok = rel_path == atomic_allowed_path
-            is_subp_ok = any(rel_path.startswith(d) for d in subprocess_allowed_dirs)
-
-            for node in ast.walk(mod_ctx.tree):
-                if isinstance(node, ast.ImportFrom):
-                    violations.extend(
-                        self._check_import_from(
-                            node,
-                            rel_path,
-                            is_atomic_ok,
-                            is_subp_ok,
-                            atomic_allowed_path,
-                            subprocess_allowed_dirs,
-                        )
-                    )
-                elif isinstance(node, ast.Call):
-                    violations.extend(
-                        self._check_call(
-                            node,
-                            rel_path,
-                            is_atomic_ok,
-                            is_subp_ok,
-                            atomic_allowed_path,
-                            subprocess_allowed_dirs,
-                        )
-                    )
 
         return violations
