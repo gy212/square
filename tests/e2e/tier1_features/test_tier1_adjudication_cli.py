@@ -726,40 +726,40 @@ def test_t1_f20_e2e_draft_comment_p2_and_contract_check_cli(
     diff_file = tmp_path / "change.diff"
     diff_file.write_text("diff --git a/pkg/big.py b/pkg/big.py\n+ITEM_0 = 0\n", encoding="utf-8")
 
-    # 1. --draft returns non-blocking exit 0 with Verdict.COMMENT (早期意见)
-    draft_rc = cli_main(
-        ["review", "--task", "早期方案预审", "--diff", str(diff_file), "--repo", str(repo), "--draft"]
-    )
+    # 1. --draft returns exit 0 with Verdict.COMMENT and propagates Draft context into --emit-prompt
+    draft_rc = cli_main(["review", "--task", "早期方案预审", "--diff", str(diff_file), "--repo", str(repo), "--draft"])
     draft_out = capsys.readouterr().out
-    assert draft_rc == 0
-    assert "`早期意见`" in draft_out
-    assert "## 2. 阻断问题清单" not in draft_out
+    assert draft_rc == 0 and "`早期意见`" in draft_out and "## 2. 阻断问题清单" not in draft_out
+    assert cli_main(["review", "--task", "早期方案预审", "--diff", str(diff_file), "--repo", str(repo), "--draft", "--emit-prompt"]) == 0
+    assert "Draft 早期预审" in capsys.readouterr().out
 
-    # 2. Ready PR with non-blocking module_budget warning surfaces P2 appendix in Markdown & JSON
-    merge_rc = cli_main(
-        ["review", "--task", "新增常量表", "--diff", str(diff_file), "--repo", str(repo)]
-    )
+    # 2. Ready PR surfaces P2 appendix and both reports pass `contract-check --type review`
+    merge_rc = cli_main(["review", "--task", "新增常量表", "--diff", str(diff_file), "--repo", str(repo)])
     merge_out = capsys.readouterr().out
-    assert merge_rc == 0
-    assert "## 附：非阻断建议（P2）" in merge_out
-    assert "module_budget" in merge_out
+    assert merge_rc == 0 and "## 附：非阻断建议（P2）" in merge_out and "module_budget" in merge_out
+    for idx, rep_text in enumerate((draft_out, merge_out)):
+        rep_file = tmp_path / f"review_{idx}.md"
+        rep_file.write_text(rep_text, encoding="utf-8")
+        assert cli_main(["contract-check", "--type", "review", str(rep_file)]) == 0
+        capsys.readouterr()
 
-    json_rc = cli_main(
-        ["review", "--task", "新增常量表", "--diff", str(diff_file), "--repo", str(repo), "--format", "json"]
-    )
+    json_rc = cli_main(["review", "--task", "新增常量表", "--diff", str(diff_file), "--repo", str(repo), "--format", "json"])
     payload = json.loads(capsys.readouterr().out)
-    assert json_rc == 0
-    assert payload["verdict"] == "merge"
-    assert any("module_budget" in item for item in payload["p2_suggestions"])
+    assert json_rc == 0 and payload["verdict"] == "merge" and any("module_budget" in item for item in payload["p2_suggestions"])
 
-    # 3. Lightweight PR passes square contract-check CLI with exit 0
+    # 3. H1-free lightweight PR passes with --title, fails without --title, and blocks business/config escape
     light_pr = tmp_path / "light_pr.md"
     light_pr.write_text(
-        "# docs(cli): 补充契约校验命令说明\n\n"
         "## 摘要\n\n更新命令说明。\n\n- **关联事项**：无\n\n"
         "## 1. 变更清单\n\n- `README.md`：新增命令条目\n- **已移除旧资产**：无\n\n"
         "## 2. 验证方式\n\n```bash\nsquare check .\n```\n",
         encoding="utf-8",
     )
-    assert cli_main(["contract-check", "--type", "pr", str(light_pr)]) == 0
+    assert cli_main(["contract-check", "--type", "pr", str(light_pr), "--title", "docs(cli): 补充契约校验命令说明"]) == 0
+    capsys.readouterr()
+    assert cli_main(["contract-check", "--type", "pr", str(light_pr), "--format", "json"]) == 1
+    assert "missing_title" in {i["code"] for i in json.loads(capsys.readouterr().out)["issues"]}
+    assert cli_main(["contract-check", "--type", "pr", str(light_pr), "--title", "chore(config): 调整阈值", "--changed-file", ".harness.json"]) == 1
+    capsys.readouterr()
+    assert cli_main(["review", "--task-spec", str(light_pr), "--diff", str(diff_file), "--no-repo"]) == 1
     capsys.readouterr()

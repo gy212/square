@@ -20,6 +20,7 @@ from harness.adjudication.contract_parser import (
     validate_issue_title,
     validate_pr_title,
 )
+from harness.adjudication.contract_validator import validate_review_contract
 from harness.adjudication.diff_inspector import (
     analyze_test_diff,
     extract_deleted_files,
@@ -297,23 +298,27 @@ class TestInvertedPyramidFormatter:
             fatal_cause="[P0] 在消费端打补丁掩盖缺陷",
         )
         lines = [line.strip() for line in report.strip().splitlines() if line.strip()]
-        assert len(lines) >= 4
+        assert len(lines) >= 5
         assert lines[0] == "# PR 审查报告"
-        assert lines[1] == "- **评审结论**：`驳回重构`"
-        assert lines[2] == "- **核心结论**：[P0] 在消费端打补丁掩盖缺陷"
-        assert lines[3] == "- **核心整改方向**：回到数据源头根治"
-        assert "## 1. 架构与路线评审" in report
+        assert lines[1] == "- **审查对象**：本地变更"
+        assert lines[2] == "- **评审结论**：`驳回重构`"
+        assert lines[3] == "- **核心结论**：[P0] 在消费端打补丁掩盖缺陷"
+        assert lines[4] == "## 1. 架构与路线评审"
+        assert "- **核心整改方向**：" not in report
         assert "| 评审维度 | 当前方案缺陷 | 建议重构方案 |" in report
         assert "- **宏观驳回证据**：" in report
-        assert "- **更简等价方案**：" in report
-        assert "- **原方案演进与缺陷代价**：Downstream fix" in report
+        assert "- **更简等价方案草图**：" in report
+        assert "- **原方案代价对比**：Downstream fix" in report
         assert "- **涉及路径**：`ui/view.py`" in report
         assert "## 2. 阻断问题清单" not in report
+        assert "## 3. 复审验收标准" not in report
+        assert "## 2. 复审验收标准" in report
         assert "待整改模块核心变更点" not in report
         assert "复现对比" not in report
         assert "测试缺口" not in report
-        assert "## 3. 复审验收标准" in report
         assert "- [ ] **" in report
+        review_res = validate_review_contract(report)
+        assert review_res.valid is True and review_res.issues == ()
 
     def test_formatter_comment_and_merge_p2_suggestions(self) -> None:
         formatter = InvertedPyramidFormatter()
@@ -325,6 +330,7 @@ class TestInvertedPyramidFormatter:
             verdict=Verdict.MERGE, fatal_cause="全部通过",
         )
         assert "## 附：非阻断建议（P2）" not in merge_no_p2
+        assert validate_review_contract(merge_no_p2).valid is True
 
         merge_with_p2 = formatter.format(
             task_spec="任务", pr_diff="diff --git a/a.py b/a.py\n+x=1\n",
@@ -335,16 +341,20 @@ class TestInvertedPyramidFormatter:
         assert "## 附：非阻断建议（P2）" in merge_with_p2
         assert "`harness/a.py#L10`：可抽离重复常量" in merge_with_p2
         assert "file:///" not in merge_with_p2
+        assert validate_review_contract(merge_with_p2).valid is True
 
         comment_rep = formatter.format(
             task_spec="任务", pr_diff="diff --git a/a.py b/a.py\n+x=1\n",
             baseline=None, blade_evaluations=pass_blades,
             verdict=Verdict.COMMENT, fatal_cause="Draft 预审通过",
+            p2_suggestions=("`harness/a.py#L10`：可抽离重复常量",),
         )
         assert "- **评审结论**：`早期意见`" in comment_rep
         assert "## 1. 架构与路线评审" in comment_rep
+        assert "## 附：非阻断建议（P2）" in comment_rep
         assert "## 2. 阻断问题清单" not in comment_rep
         assert "## 3. 复审验收标准" not in comment_rep
+        assert validate_review_contract(comment_rep).valid is True
 
 
 class TestAdjudicationEngine:
@@ -655,9 +665,22 @@ class TestAdjudicationEngine:
         draft_clean = engine.adjudicate(staged_with_tracking, diff, context=draft_ctx)
         assert draft_clean.verdict == Verdict.COMMENT
         assert "`早期意见`" in draft_clean.markdown_output
+        assert "Draft 早期预审" in draft_clean.prompt_bundle_markdown
 
-        draft_p0 = engine.adjudicate(staged_no_tracking, diff, context=draft_ctx)
-        assert draft_p0.verdict == Verdict.REJECT_REFACTOR
+        # In-progress soft contract defect in Draft mode -> COMMENT (early hint, not REJECT_REFACTOR)
+        draft_soft = engine.adjudicate(staged_no_tracking, diff, context=draft_ctx)
+        assert draft_soft.verdict == Verdict.COMMENT
+
+        # True hard P0 directional error (out-of-scope modification) in Draft mode -> REJECT_REFACTOR
+        scoped_spec = (
+            "## 摘要\n\n仅修改配置加载器。\n\n"
+            "- **目标公共层**：`harness/config/loader.py`\n"
+            "- **同级影响范围**：YAML、JSON\n"
+            "- **待移除旧路径**：无\n"
+        )
+        wrong_dir_diff = "diff --git a/ui/renderer.py b/ui/renderer.py\n+x = 1\n"
+        draft_hard_p0 = engine.adjudicate(scoped_spec, wrong_dir_diff, context=draft_ctx)
+        assert draft_hard_p0.verdict == Verdict.REJECT_REFACTOR
 
     def test_segment_glob_and_self_hosting_literals(self) -> None:
         assert path_matches_scope("harness/cli/entrypoint.py", "harness/*.py") is False

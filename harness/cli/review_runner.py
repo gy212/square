@@ -21,7 +21,6 @@ from harness.foundation.exceptions import (
     ConfigurationError,
 )
 from harness.foundation.types import (
-    AdjudicationReport,
     AntiPatternCase,
     BadMotivationType,
     ReviewContext,
@@ -241,42 +240,6 @@ def _resolve_engine_use_llm(
     return True if use_llm else None
 
 
-def _render_review_report(report: AdjudicationReport, output_format: str) -> str:
-    """Render report in JSON or Markdown while preserving p2_suggestions passthrough."""
-    if output_format == "json":
-        raw_json = report.structured_payload_json
-        if not raw_json:
-            return json.dumps(
-                {
-                    "verdict": report.verdict.value,
-                    "fatal_cause": report.fatal_cause,
-                    "p2_suggestions": list(report.p2_suggestions),
-                },
-                indent=2,
-                ensure_ascii=False,
-            )
-        if not report.p2_suggestions:
-            return raw_json
-        try:
-            payload = json.loads(raw_json)
-        except json.JSONDecodeError:
-            return raw_json
-        if isinstance(payload, dict) and not payload.get("p2_suggestions"):
-            payload["p2_suggestions"] = list(report.p2_suggestions)
-            return json.dumps(payload, indent=2, ensure_ascii=False)
-        return raw_json
-
-    rendered = report.markdown_output
-    if (
-        report.verdict == Verdict.MERGE
-        and report.p2_suggestions
-        and "非阻断建议" not in rendered
-    ):
-        items = "\n".join(f"- {item}" for item in report.p2_suggestions)
-        rendered = f"{rendered.rstrip()}\n\n## 附：非阻断建议（P2）\n\n{items}\n"
-    return rendered
-
-
 def _execute_and_render_review(
     *,
     task_content: str,
@@ -343,6 +306,7 @@ def _execute_and_render_review(
                     if effective_repo_root is not None
                     else None,
                     "injected_cases_count": len(injected_cases),
+                    "is_draft": is_draft,
                 },
                 indent=2,
                 ensure_ascii=False,
@@ -350,7 +314,11 @@ def _execute_and_render_review(
         else:
             rendered = report.prompt_bundle_markdown
     else:
-        rendered = _render_review_report(report, output_format)
+        rendered = (
+            report.structured_payload_json
+            if output_format == "json"
+            else report.markdown_output
+        )
 
     sys.stdout.write(rendered if rendered.endswith("\n") else rendered + "\n")
     if output:

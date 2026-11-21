@@ -4,15 +4,15 @@
 A malleable Harness framework for AI Coding Agents to reshape model behavior motivation via cognitive scaffolding, AST architecture gates, unanchored independent adjudication, and strict dogfooding.
 
 ### System Layering (Unidirectional, Strict L0 ~ L6)
-- **L0: Foundation (`harness/foundation/`)**: Core domain types, immutable models, crash-safe atomic file operations (`atomic_io.py`), and fail-fast exception hierarchy. Zero external dependencies.
+- **L0: Foundation (`harness/foundation/`)**: Core domain types, immutable models, crash-safe atomic file operations (`atomic_io.py`), shared Markdown lexical scanning primitives (`markdown_scan.py`), and fail-fast exception hierarchy. Zero external dependencies.
 - **L1: Config & Syntax/AST Parsing (`harness/config/`, `harness/ast/`)**: Strict bidirectional peer isolation (`config` and `ast` cannot import each other):
   - `harness/config/`: YAML/JSON configuration loading & fail-fast schema validation.
   - `harness/ast/`: Dual-engine parser adapter (`StandardAstParser` based on Python `ast` + `tokenize`, optional `TreeSitterParser`), module classifier, and repository AST index.
 - **L2: Architecture Guards & Ratchet (`harness/rules/`)**: 13 default static architecture & test-contract rules (`DocstringRule`, `CleanlinessRule`, `PureInitRule`, `MechanicalSlicingRule`, `FailFastRule`, `LayeringRule` with L1 peer isolation, `CycleDetectionRule` via Tarjan, `PrivateSymbolRule`, `PrimitivesRule` for `atomic_io_allowed_paths` & `subprocess_allowed_paths`, `ModuleBudgetRule`, `FunctionBudgetRule`, `AntiCheatRule`, `TestContractRule`), plus `RatchetEngine` (`ratchet.py`) for monotonic baseline migration.
 - **L3: Dynamic Perception & Interception (`harness/perception/`)**: Runtime command classifier, purposeless self-check detector (hash checks, unconstrained test runs, duplicate checks), heuristic question generator, and smart tiered routing (Fast-Path vs Strict-Gate).
-- **L4: Unanchored Independent Adjudication (`harness/adjudication/`)**: Unanchored independent modeling engine (Counterfactual Baseline), 5 surgical blades evaluator (root cause, abstraction granularity, evolution thoroughness, complexity ROI, independent verification), unified review prompt bundle builder (`prompt_bundle.py`), repository AST auditor, optional LLM client, and inverted pyramid formatter.
+- **L4: Unanchored Independent Adjudication (`harness/adjudication/`)**: Unanchored independent modeling engine (Counterfactual Baseline), 5 surgical blades evaluator (root cause, abstraction granularity, evolution thoroughness, complexity ROI, independent verification), Issue/PR/Review contract parser & validator (`contract_parser.py`, `contract_validator.py`), unified review prompt bundle builder (`prompt_bundle.py`), repository AST auditor, optional LLM client, and 4-state inverted pyramid formatter.
 - **L5: Case Registry & Knowledge Base (`harness/cases/`)**: Anti-pattern case database, trophy registry CLI/API, persistent JSONL store, and Few-Shot guidance injection.
-- **L6: CLI & Agent Lifecycle Hooks (`harness/cli/`)**: Command-line interface dispatcher, idempotent project bootstrapper (`bootstrap.py`), check/baseline runner, review runner (`--emit-prompt` / `--use-llm` / `--no-llm`), and agent lifecycle hook adapters (Claude Code, Codex, Antigravity).
+- **L6: CLI & Agent Lifecycle Hooks (`harness/cli/`)**: Command-line interface dispatcher, idempotent project bootstrapper (`bootstrap.py`), check/baseline runner, Issue/PR/Review contract-check runner (`contract_runner.py`), review runner (`--emit-prompt` / `--draft` / `--use-llm` / `--no-llm`), and agent lifecycle hook adapters (Claude Code, Codex, Antigravity).
 
 ## Spec Governance & Maintenance Decisions
 
@@ -63,7 +63,7 @@ Every feature from the Survey phase is mapped to its assigned milestone.
 | M2 | AST Architecture Guards & Dynamic Gate Engine | Dual-engine AST parser (standard ast + tree-sitter adapter), anti-cheating compression detector, 13 static rules & ratchet engine, dynamic command interception & heuristic questioning, fast-path/strict-gate router (Features 11-14) | M1 | DONE |
 | M3 | Unanchored Adjudication, Trophy Logging & CLI Hooks | Counterfactual baseline modeling, 5 surgical blades review, prompt bundle export, inverted pyramid report formatter, trophy case registry CLI/tool, and agent hooks integration (Features 15, 16, 18) | M1, M2 | DONE |
 | M4 | Dogfooding Architecture Compliance & E2E Rehearsal | Self-guarding `test_architecture.py`, E2E rehearsal scenario simulation, 100% pass of E2E test suite, and Tier 5 adversarial coverage hardening (Features 19, 20) | M1, M2, M3, TEST_READY | DONE |
-| E2E | Opaque-Box E2E Testing Track | Independent requirement-driven test infrastructure and Tiers 1-4 comprehensive test suite across all 20 features | none (parallel) | DONE |
+| E2E | Opaque-Box E2E Testing Track | Independent requirement-driven test infrastructure and Tiers 1-5 comprehensive test suite across all 20 features | none (parallel) | DONE |
 
 ## Interface Contracts
 
@@ -71,6 +71,7 @@ Every feature from the Survey phase is mapped to its assigned milestone.
 - `HarnessConfig`: Immutable configuration model loaded from YAML/JSON with validation (`load_config(path: str | Path | None) -> HarnessConfig`).
 - `RuleConfig`, `GateConfig`, `ReviewConfig`, `CaseConfig`: Typed sub-configurations (including `atomic_io_allowed_paths`, `subprocess_allowed_paths`, `baseline_path`, `ratchet_ceiling`, `enforce_test_contract`, `warn_test_module_lines`).
 - `HarnessError`, `ConfigurationError`, `GateViolationError`, `ArchitectureViolationError`: Structured domain exceptions.
+- Markdown lexical scan primitives (`harness/foundation/markdown_scan.py`): `ScannedMarkdownLine`, `scan_markdown_document`, `strip_inline_code_spans`, `strip_markdown_html_comments`, and `split_markdown_table_row_raw` shared across L4 and L6.
 
 ### L1 Parser & L2 Rules (`harness/ast/`, `harness/rules/`)
 - `BaseAstParser`: Abstract parser interface with methods `parse_file(path: Path) -> AstParseResult` and `get_tokens(path: Path) -> list[TokenInfo]`.
@@ -82,24 +83,27 @@ Every feature from the Survey phase is mapped to its assigned milestone.
 ### L3 Perception & L4 Adjudication (`harness/perception/`, `harness/adjudication/`)
 - `CommandInterceptor`: `intercept(command: str, context: ExecutionContext) -> InterceptResult` (`ALLOW`, `FAST_PATH`, `INTERCEPT_WITH_QUESTION`).
 - `QuestionGenerator`: `generate_question(motivation: BadMotivationType, details: dict) -> str`.
+- `ReviewContext`: Immutable adjudication input context (including `pr_id`, `task_spec`, `pr_diff`, `modified_files`, `repo_root`, `injected_cases`, `few_shot_prompt`, and `is_draft: bool`).
 - `AdjudicationEngine`: `adjudicate(task_spec: str, pr_diff: str, context: ReviewContext) -> AdjudicationReport`.
 - `ReviewPromptBundle`: Unified prompt bundle generated by `prompt_bundle.py` for both `square review --emit-prompt` and LLM semantic adjudication.
-- `AdjudicationReport`: Contains `verdict` (`REJECT_REFACTOR`, `HOLD`, `MERGE`), `fatal_cause: str`, `blade_evaluations`, `markdown_output`, and `prompt_bundle_markdown`.
+- `AdjudicationReport`: Contains 4-state `verdict` (`REJECT_REFACTOR`, `HOLD`, `MERGE`, `COMMENT`), `fatal_cause: str`, `blade_evaluations`, `p2_suggestions: tuple[str, ...]`, `markdown_output`, and `prompt_bundle_markdown`.
+- Contract validation (`harness/adjudication/contract_validator.py`): `validate_issue_contract`, `validate_pr_contract`, `validate_review_contract`, and `is_lightweight_eligible_paths` returning `ContractValidationResult`.
 
 ### L5 Cases & L6 CLI (`harness/cases/`, `harness/cli/`)
 - `CaseRegistry`: `add_case(case: AntiPatternCase) -> None`, `list_cases(filter_by: str | None) -> list[AntiPatternCase]`, `export_few_shot_prompt(...)`.
-- `cli.main()`: Entry point for `square init`, `square check`, `square baseline`, `square intercept`, `square hook`, `square review` (with `--emit-prompt`), and `square case`.
+- `cli.main()`: Entry point for `square init`, `square check`, `square baseline`, `square intercept`, `square hook`, `square review` (with `--emit-prompt` and `--draft`), `square contract-check` (`--type issue|pr|review`, `--title`, `--mode`, `--diff`, `--changed-file`, `--draft`, `--format`), and `square case`.
 
 ## Code Layout
 ```text
 /home/square/
 ├── harness/
 │   ├── __init__.py                # Clean export of public API & version
-│   ├── foundation/                # L0: Types, exceptions, atomic IO
+│   ├── foundation/                # L0: Types, exceptions, atomic IO, Markdown lexical scan
 │   │   ├── __init__.py
 │   │   ├── exceptions.py          # Domain exception hierarchy (Fail-Fast)
 │   │   ├── types.py               # Immutable domain data models
-│   │   └── atomic_io.py           # Atomic file reading/writing primitives
+│   │   ├── atomic_io.py           # Atomic file reading/writing primitives
+│   │   └── markdown_scan.py       # Shared Markdown lexical scanner (fences, inline code, HTML comments, tables)
 │   ├── config/                    # L1: Configuration models & loader (isolated from ast)
 │   │   ├── __init__.py
 │   │   ├── schema.py              # Configuration schema & defaults
@@ -132,6 +136,7 @@ Every feature from the Survey phase is mapped to its assigned milestone.
 │   │   ├── __init__.py
 │   │   ├── baseline_modeler.py    # Counterfactual baseline modeler & engine
 │   │   ├── contract_parser.py     # Issue / PR / Review structured contract parser
+│   │   ├── contract_validator.py  # Issue / PR / Review structured contract validator
 │   │   ├── diff_inspector.py      # Unified diff AST & scope inspector
 │   │   ├── formatter.py           # Inverted pyramid report generator
 │   │   ├── llm_client.py          # Optional semantic LLM review client
@@ -146,10 +151,11 @@ Every feature from the Survey phase is mapped to its assigned milestone.
 │       ├── __init__.py
 │       ├── bootstrap.py           # Idempotent project & portable hook bootstrapper
 │       ├── check_runner.py        # check & baseline execution orchestrator
-│       ├── entrypoint.py          # Main CLI commands (init, check, baseline, intercept, hook, review, case)
+│       ├── contract_runner.py     # contract-check CLI runner & text/JSON formatter
+│       ├── entrypoint.py          # Main CLI commands (init, check, baseline, intercept, hook, review, contract-check, case)
 │       ├── hook_session.py        # Cross-process hook session & duplicate check state
 │       ├── hooks.py               # Agent lifecycle hook stdin/stdout adapters
-│       └── review_runner.py       # review (--emit-prompt / LLM) & case CLI orchestrator
+│       └── review_runner.py       # review (--emit-prompt / --draft / LLM) & case CLI orchestrator
 ├── specs/                         # Source contracts (2 resident + 1 stack pack + 3 on-demand)
 │   ├── engineering_contract.md    # Resident: universal engineering/testing kernel + static gate index
 │   ├── communication_contract.md  # Resident: clear expression, honest boundary & anti-sycophancy contract
@@ -162,7 +168,7 @@ Every feature from the Survey phase is mapped to its assigned milestone.
 │   ├── test_architecture.py       # Framework self-guarding architecture tests
 │   ├── architecture_allowlist.py  # Ratchet baseline registry (ENTRY_CEILING = 0)
 │   ├── unit/                      # Modular unit tests
-│   └── e2e/                       # Requirement-driven E2E test suite (Tiers 1-4)
+│   └── e2e/                       # Requirement-driven E2E test suite (Tiers 1-5)
 ├── PROJECT.md                     # Single source of truth project scope & governance decisions
 └── TEST_READY.md                  # Published by E2E Testing track when ready
 ```

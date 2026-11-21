@@ -122,27 +122,27 @@ def _setup_review(subparsers: Any) -> None:
 
 
 def _setup_contract_check(subparsers: Any) -> None:
-    """Register contract-check subcommand for Issue and PR document validation."""
+    """Register contract-check subcommand for Issue, PR, and Review document validation."""
     contract_parser = subparsers.add_parser(
         "contract-check",
-        help="Validate Issue or PR Markdown document against Square contracts",
+        help="Validate Issue, PR, or Review Markdown document against Square contracts",
     )
     contract_parser.add_argument(
         "--type",
         dest="contract_type",
-        choices=["issue", "pr"],
+        choices=["issue", "pr", "review"],
         required=True,
-        help="Contract document type to validate (issue or pr)",
+        help="Contract document type to validate (issue, pr, or review)",
     )
     contract_parser.add_argument(
         "file",
-        help="Path to Issue/PR Markdown file, or '-' to read from stdin",
+        help="Path to contract Markdown file, or '-' to read from stdin",
     )
     contract_parser.add_argument(
         "--title",
         dest="title",
         default=None,
-        help="Explicit Issue/PR title (extracted from leading '# ' heading if omitted)",
+        help="Explicit Issue/PR title (recommended since compliant bodies omit leading '# ')",
     )
     contract_parser.add_argument(
         "--mode",
@@ -150,6 +150,26 @@ def _setup_contract_check(subparsers: Any) -> None:
         choices=["auto", "standard", "lightweight"],
         default="auto",
         help="Contract template mode (auto, standard, or lightweight)",
+    )
+    contract_parser.add_argument(
+        "--diff",
+        dest="diff_path",
+        default=None,
+        help="Path to unified diff file for PR lightweight eligibility check",
+    )
+    contract_parser.add_argument(
+        "--changed-file",
+        dest="changed_files",
+        action="append",
+        default=None,
+        help="Changed repository file path for PR lightweight eligibility check (repeatable)",
+    )
+    contract_parser.add_argument(
+        "--draft",
+        dest="is_draft",
+        action="store_true",
+        default=False,
+        help="Validate PR contract as an in-progress Draft PR",
     )
     contract_parser.add_argument(
         "--format",
@@ -499,6 +519,9 @@ def _dispatch_subcommand(args: argparse.Namespace) -> int:
             title=args.title,
             mode=args.mode,
             output_format=args.output_format,
+            diff_path=args.diff_path,
+            changed_files=args.changed_files,
+            is_draft=args.is_draft,
         )
     if args.subcommand == "case":
         return _handle_case(args)

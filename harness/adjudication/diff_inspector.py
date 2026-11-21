@@ -44,6 +44,7 @@ class TestDiffSummary:
     scope_assert_deltas: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...]
     added_test_code: str
     added_test_id_code: str
+    modified_file_tests: tuple[tuple[str, frozenset[str]], ...] = ()
 
 
 def is_doc_file_path(path: str) -> bool:
@@ -338,6 +339,7 @@ def analyze_test_diff(diff_blocks: list[tuple[str, str]]) -> TestDiffSummary:
     del_map: dict[tuple[str, str, str], list[str]] = {}
     add_map: dict[tuple[str, str, str], list[str]] = {}
     del_funcs, mod_files, add_skel, add_id = set(), set(), [], []
+    file_tests_map: dict[str, set[str]] = {}
     for path, blk in test_blocks:
         blk_del: set[str] = set()
         for hdr, hlines in split_block_hunks(blk):
@@ -351,6 +353,7 @@ def analyze_test_diff(diff_blocks: list[tuple[str, str]]) -> TestDiffSummary:
             del_funcs.update(blk_del)
             if path:
                 mod_files.add(path)
+                file_tests_map.setdefault(path, set()).update(blk_del)
     mod_tests, has_unpres, deltas = set(del_funcs), False, []
     for (fp, cname, sname), d_list in del_map.items():
         dc, ac = Counter(d_list), Counter(a_list := add_map.get((fp, cname, sname), []))
@@ -361,9 +364,13 @@ def analyze_test_diff(diff_blocks: list[tuple[str, str]]) -> TestDiffSummary:
             mod_tests.add(sname)
         if fp:
             mod_files.add(fp)
+            target_set = file_tests_map.setdefault(fp, set())
+            if sname != "__module__":
+                target_set.add(sname)
         if novel := ac - dc:
             deltas.append((tuple(d for d in d_list if unpres[d] > 0), tuple(a for a in a_list if novel[a] > 0)))
-    return TestDiffSummary(frozenset(mod_tests), frozenset(del_funcs), frozenset(mod_files), has_unpres, tuple(deltas), "\n".join(add_skel), "\n".join(add_id))
+    file_tests = tuple((fp, frozenset(ts)) for fp, ts in sorted(file_tests_map.items()))
+    return TestDiffSummary(frozenset(mod_tests), frozenset(del_funcs), frozenset(mod_files), has_unpres, tuple(deltas), "\n".join(add_skel), "\n".join(add_id), file_tests)
 
 
 def extract_deleted_files(diff_blocks: list[tuple[str, str]]) -> tuple[str, ...]:

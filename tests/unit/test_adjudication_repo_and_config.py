@@ -357,3 +357,62 @@ class TestReviewConfigRuntimeSemantics:
         assert "## 附：非阻断建议（P2）" in report.markdown_output
         payload = json.loads(report.structured_payload_json)
         assert any("module_budget" in item for item in payload["p2_suggestions"])
+
+    def test_engine_blocks_lightweight_pr_escape_and_validates_path_level_test_disclosure(self) -> None:
+        engine = AdjudicationEngine()
+        light_pr = (
+            "## 摘要\n\n调整说明与配置。\n\n- **关联事项**：无\n\n"
+            "## 1. 变更清单\n\n- `harness/rules/engine.py`：更新\n- **已移除旧资产**：无\n\n"
+            "## 2. 验证方式\n\n```bash\nsquare check .\n```\n"
+        )
+        # P0-3: Lightweight PR with production .py or .harness.json diff -> REJECT_REFACTOR; docs-only -> MERGE
+        biz_diff = "diff --git a/harness/rules/engine.py b/harness/rules/engine.py\n+X = 1\n"
+        cfg_diff = "diff --git a/.harness.json b/.harness.json\n+\"warn_module_lines\": 900\n"
+        doc_diff = "diff --git a/README.md b/README.md\n+# updated docs\n"
+        assert engine.adjudicate(light_pr, biz_diff).verdict == Verdict.REJECT_REFACTOR
+        assert engine.adjudicate(light_pr, cfg_diff).verdict == Verdict.REJECT_REFACTOR
+        assert engine.adjudicate(light_pr, doc_diff).verdict == Verdict.MERGE
+
+        # P0-4: Path-level `原 \`tests/...\`` disclosure without hardcoded old keywords passes;
+        # missing second test file or missing rationale is accurately blocked
+        two_file_test_diff = (
+            "diff --git a/tests/unit/test_alpha.py b/tests/unit/test_alpha.py\n"
+            "@@ -1,2 +1,2 @@\n def test_one():\n-    assert run(1) == 1\n+    assert run(1) == 2\n"
+            "diff --git a/tests/unit/test_beta.py b/tests/unit/test_beta.py\n"
+            "@@ -1,2 +1,2 @@\n def test_two():\n-    assert run(2) == 3\n+    assert run(2) == 4\n"
+        )
+        path_level_ok = (
+            "## 3. 测试与验证说明\n\n"
+            "- **变更测试断言说明**：\n"
+            "  - 原 `tests/unit/test_alpha.py` -> 现 `tests/unit/test_alpha.py`：修复旧版章节编号跳号断层，改为连续编号校验。\n"
+            "  - 原 `tests/unit/test_beta.py` -> 现 `tests/unit/test_beta.py`：同步更新接口返回字段预期以匹配新契约。\n"
+        )
+        missing_second_file = (
+            "## 3. 测试与验证说明\n\n"
+            "- **变更测试断言说明**：原 `tests/unit/test_alpha.py` -> 现 `tests/unit/test_alpha.py`：修复旧版章节编号跳号断层，改为连续编号校验。\n"
+        )
+        missing_reason = (
+            "## 3. 测试与验证说明\n\n"
+            "- **变更测试断言说明**：\n"
+            "  - 原 `tests/unit/test_alpha.py` -> 现 `tests/unit/test_alpha.py`\n"
+            "  - 原 `tests/unit/test_beta.py` -> 现 `tests/unit/test_beta.py`\n"
+        )
+        assert engine.adjudicate(path_level_ok, two_file_test_diff).verdict == Verdict.MERGE
+        assert engine.adjudicate(missing_second_file, two_file_test_diff).verdict == Verdict.REJECT_REFACTOR
+        assert engine.adjudicate(missing_reason, two_file_test_diff).verdict == Verdict.REJECT_REFACTOR
+
+        # Module-level assertion change (modified_tests empty, modified_test_files non-empty)
+        mod_level_diff = (
+            "diff --git a/tests/unit/test_mod_a.py b/tests/unit/test_mod_a.py\n"
+            "@@ -1 +1 @@\n-assert VALUE == 1\n+assert VALUE == 2\n"
+            "diff --git a/tests/unit/test_mod_b.py b/tests/unit/test_mod_b.py\n"
+            "@@ -1 +1 @@\n-assert OTHER == 1\n+assert OTHER == 2\n"
+        )
+        mod_partial = "- **变更测试断言说明**：原 `tests/unit/test_mod_a.py` -> 现 `tests/unit/test_mod_a.py`：更新模块常量预期以匹配真实计算。\n"
+        mod_full = (
+            "- **变更测试断言说明**：\n"
+            "  - 原 `tests/unit/test_mod_a.py` -> 现 `tests/unit/test_mod_a.py`：更新模块常量预期以匹配真实计算。\n"
+            "  - 原 `tests/unit/test_mod_b.py` -> 现 `tests/unit/test_mod_b.py`：同步更新模块常量预期以匹配真实计算。\n"
+        )
+        assert engine.adjudicate(mod_partial, mod_level_diff).verdict == Verdict.REJECT_REFACTOR
+        assert engine.adjudicate(mod_full, mod_level_diff).verdict == Verdict.MERGE

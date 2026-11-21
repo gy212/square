@@ -241,7 +241,7 @@ def test_t2_f7_bva_contradictory_spec_input(
     assert engine.adjudicate(valid_pr, clean_diff).verdict == Verdict.MERGE
 
     contradictory_scope_pr = valid_pr.replace(
-        "- **未覆盖项与保留分支**：远程 URL 配置拉取维持独立下载器职责，不在本地加载器覆盖",
+        "- **未覆盖项与保留分支**：无（本地加载入口已全部闭环，远程 URL 配置拉取维持独立下载器职责）",
         "- **未覆盖项与保留分支**：部分场景待后续补充",
     )
     bad_baseline = BaselineModeler().model_baseline(contradictory_scope_pr)
@@ -558,11 +558,11 @@ def test_t2_f10_bva_pr_disclosure_says_none_honestly(
     """F10.BVA.4: PR contract checker approves integrity red line item honestly stating '无'."""
     pr_valid_text = sample_spec_snippets["pr_contract_valid"]
     pr_honest_none = pr_valid_text.replace(
-        "- **未覆盖项与保留分支**：远程 URL 配置拉取维持独立下载器职责，不在本地加载器覆盖",
+        "- **未覆盖项与保留分支**：无（本地加载入口已全部闭环，远程 URL 配置拉取维持独立下载器职责）",
         "- **未覆盖项与保留分支**：无",
     )
     pr_blank_evasion = pr_valid_text.replace(
-        "- **未覆盖项与保留分支**：远程 URL 配置拉取维持独立下载器职责，不在本地加载器覆盖",
+        "- **未覆盖项与保留分支**：无（本地加载入口已全部闭环，远程 URL 配置拉取维持独立下载器职责）",
         "- **未覆盖项与保留分支**：   ",
     )
 
@@ -621,21 +621,17 @@ def test_t2_f10_bva_staged_delivery_and_contract_check_cli(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """F10.BVA.6: Staged PR with tracking Issue passes adjudication & contract-check; missing tracking/Draft fails."""
+    """F10.BVA.6: Staged PR, Draft flag, lightweight escape blocking, stop-loss details, and review contract-check."""
+    staged_title = "refactor(config): 分阶段收口配置解析 (#12, 1/2)"
     staged_pr = (
-        "# refactor(config): 分阶段收口配置解析 (#12, 1/2)\n\n"
         "## 摘要\n\n完成配置解析第一阶段闭环。\n\n"
-        "- **关联事项**：关联 #12\n"
-        "- **交付范围**：`分阶段交付 (1/2)`\n"
-        "- **PR 状态**：`Ready`\n\n"
+        "- **关联事项**：关联 #12\n- **交付范围**：`分阶段交付 (1/2)`\n\n"
         "## 1. 架构变更与清理\n\n"
         "- **根因修改位置**：`harness/config/loader.py`\n"
-        "- **同级场景覆盖**：YAML、JSON\n"
-        "- **已移除旧路径**：无\n"
+        "- **同级场景覆盖**：YAML、JSON\n- **已移除旧路径**：无\n"
         "- **未覆盖项与保留分支**：暂未覆盖 TOML 入口，后续跟踪 #43。\n\n"
         "## 2. 变更前后行为对照\n\n"
-        "| 验证场景 | 变更前表现 | 变更后表现 |\n"
-        "| :--- | :--- | :--- |\n"
+        "| 验证场景 | 变更前表现 | 变更后表现 |\n| :--- | :--- | :--- |\n"
         "| **触发场景**：空 YAML | 抛错 | 返回默认配置 |\n\n"
         "## 3. 测试与验证说明\n\n"
         "- **新增与更新测试**：`tests/unit/test_config.py`\n"
@@ -645,35 +641,67 @@ def test_t2_f10_bva_staged_delivery_and_contract_check_cli(
     diff = "diff --git a/harness/config/loader.py b/harness/config/loader.py\n+def ok(): return 1\n"
     engine = AdjudicationEngine()
     assert engine.adjudicate(staged_pr, diff).verdict == Verdict.MERGE
-    assert validate_pr_contract(staged_pr).valid is True
+    assert validate_pr_contract(staged_pr, title=staged_title).valid is True
+    assert "missing_title" in {i.code for i in validate_pr_contract(staged_pr).issues}
+    assert "duplicate_h1" in {i.code for i in validate_pr_contract(f"# {staged_title}\n\n{staged_pr}", title=staged_title).issues}
 
     no_track_pr = staged_pr.replace("后续跟踪 #43", "后续再补")
     assert engine.adjudicate(no_track_pr, diff).verdict == Verdict.REJECT_REFACTOR
-    assert "staged_tracking_missing" in {i.code for i in validate_pr_contract(no_track_pr).issues}
+    assert "staged_tracking_missing" in {i.code for i in validate_pr_contract(no_track_pr, title=staged_title).issues}
 
-    full_evasive_pr = staged_pr.replace("`分阶段交付 (1/2)`", "`全量交付`")
+    full_evasive_pr = staged_pr.replace("`分阶段交付 (1/2)`", "`完整交付`")
     assert engine.adjudicate(full_evasive_pr, diff).verdict == Verdict.REJECT_REFACTOR
+    assert "delivery_scope_conflict" in {i.code for i in validate_pr_contract(full_evasive_pr, title=staged_title).issues}
 
-    wip_bad_pr = staged_pr.replace("`分阶段交付 (1/2)`", "WIP 草稿")
-    assert "draft_mismatch" in {i.code for i in validate_pr_contract(wip_bad_pr).issues}
-    assert validate_pr_contract(wip_bad_pr.replace("`Ready`", "`Draft`")).valid is True
+    wip_title = "refactor(config): [WIP] 分阶段收口配置解析 (#12, 1/2)"
+    assert "draft_mismatch" in {i.code for i in validate_pr_contract(staged_pr, title=wip_title, is_draft=False).issues}
+    assert validate_pr_contract(staged_pr, title=wip_title, is_draft=True).valid is True
 
     pr_file = tmp_path / "pr_staged.md"
     pr_file.write_text(staged_pr, encoding="utf-8")
-    assert cli_main(["contract-check", "--type", "pr", str(pr_file), "--format", "json"]) == 0
+    assert cli_main(["contract-check", "--type", "pr", str(pr_file), "--title", staged_title, "--format", "json"]) == 0
     payload = json.loads(capsys.readouterr().out)
     assert payload["valid"] is True and payload["mode"] == "standard"
+    assert cli_main(["contract-check", "--type", "pr", str(pr_file), "--title", wip_title, "--draft"]) == 0
+    capsys.readouterr()
 
-    bad_issue_file = tmp_path / "bad_issue.md"
-    bad_issue_file.write_text(
-        "# bug(cli): 残留注释\n\n<!-- 未移除注释 -->\n## 摘要\n\n<待填写>\n",
+    # Lightweight PR with business .py or .harness.json diff blocked on both contract-check & review CLI
+    light_file = tmp_path / "light.md"
+    light_file.write_text(
+        "## 摘要\n\n更新说明。\n- **关联事项**：无\n\n## 1. 变更清单\n\n- `README.md`：更新\n- **已移除旧资产**：无\n\n## 2. 验证方式\n\n```bash\nsquare check .\n```\n",
         encoding="utf-8",
     )
+    diff_file = tmp_path / "biz.diff"
+    diff_file.write_text(diff, encoding="utf-8")
+    assert cli_main(["contract-check", "--type", "pr", str(light_file), "--title", "chore(config): 调整规则", "--changed-file", ".harness.json", "--format", "json"]) == 1
+    assert "mode_mismatch" in {i["code"] for i in json.loads(capsys.readouterr().out)["issues"]}
+    assert cli_main(["contract-check", "--type", "pr", str(light_file), "--title", "docs(config): 夹带业务代码", "--diff", str(diff_file)]) == 1
+    capsys.readouterr()
+    assert cli_main(["review", "--task-spec", str(light_file), "--diff", str(diff_file), "--no-repo"]) == 1
+    reject_report_out = capsys.readouterr().out
+    review_file = tmp_path / "reject_review.md"
+    review_file.write_text(reject_report_out, encoding="utf-8")
+    assert cli_main(["contract-check", "--type", "review", str(review_file)]) == 0
+    capsys.readouterr()
+
+    # Stop-loss Issue (受阻熔断汇报) without <details> code fence is rejected, with <details> passes
+    stop_loss_file = tmp_path / "stop_loss.md"
+    stop_loss_body = (
+        "## 摘要\n\n核心假设被证伪。\n- **关联事项**：无\n- **根因状态**：`受阻熔断汇报`\n\n"
+        "## 1. 现象与目标\n\n- **复现条件 / 变更范围**：`harness/config/loader.py`\n- **当前表现与目标**：输出最小反例。\n\n"
+        "## 2. 验收标准\n\n- [ ] 对齐极简替代方案。\n"
+    )
+    stop_loss_file.write_text(stop_loss_body, encoding="utf-8")
+    assert cli_main(["contract-check", "--type", "issue", str(stop_loss_file), "--title", "refactor(config): 核心假设受阻熔断汇报", "--format", "json"]) == 1
+    assert "missing_counterexample" in {i["code"] for i in json.loads(capsys.readouterr().out)["issues"]}
+    stop_loss_file.write_text(stop_loss_body + "\n<details><summary>反例</summary>\n\n```python\nassert 1 == 2\n```\n</details>\n", encoding="utf-8")
+    assert cli_main(["contract-check", "--type", "issue", str(stop_loss_file), "--title", "refactor(config): 核心假设受阻熔断汇报"]) == 0
+    capsys.readouterr()
+
+    bad_issue_file = tmp_path / "bad_issue.md"
+    bad_issue_file.write_text("# bug(cli): 残留注释\n\n<!-- 未移除注释 -->\n## 摘要\n\n<待填写>\n", encoding="utf-8")
     assert cli_main(["contract-check", "--type", "issue", str(bad_issue_file), "--format", "json"]) == 1
     bad_payload = json.loads(capsys.readouterr().out)
-    assert bad_payload["valid"] is False
-    assert {"html_comment", "placeholder", "missing_section"} <= {
-        item["code"] for item in bad_payload["issues"]
-    }
+    assert {"duplicate_h1", "html_comment", "placeholder", "missing_section"} <= {item["code"] for item in bad_payload["issues"]}
     assert validate_issue_contract(bad_issue_file.read_text(encoding="utf-8")).valid is False
     assert cli_main(["contract-check", "--type", "pr", str(tmp_path / "missing.md")]) == 2

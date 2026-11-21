@@ -6,29 +6,52 @@ from dataclasses import dataclass
 from pathlib import Path
 import re
 
-_HTML_COMMENT_RE = re.compile(r"<!--[\s\S]*?-->")
+from harness.foundation.markdown_scan import (
+    extract_single_backtick_spans,
+    has_fenced_details_block,
+    is_fence_close,
+    match_fence_open,
+    scan_markdown_document,
+    split_markdown_table_row_raw,
+    strip_inline_code_spans,
+    strip_markdown_html_comments,
+    unescape_markdown_table_cell,
+)
+
 _MARKDOWN_LINK_RE = re.compile(r"\[([^\]]+)\]\([^)]+\)")
-_FENCE_OPEN_RE = re.compile(r"^(`{3,}|~{3,})(.*)$")
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 _ANGLE_PLACEHOLDER_RE = re.compile(
-    r"(?<![A-Za-z0-9_])<(?![=\-\s<>])([^<>]*?(?<![=\-\s<>]))>(?![A-Za-z0-9_=])"
+    r"(?<![A-Za-z0-9_\u4e00-\u9fff\])])<(?![=\-\s<>])([^<>]*?(?<![=\-\s<>]))>"
+    r"(?![A-Za-z0-9_\u4e00-\u9fff=])"
 )
+_SINGLE_TICK_ANGLE_RE = re.compile(r"^<([^<>]+)>$")
 _DIGIT_RANGE_PREFIX_RE = re.compile(r"^\d+[～~\-]\d+")
-_STANDALONE_BACKTICK_ANGLE_RE = re.compile(r"^`([^`]+)`$")
-_NONE_DECLARATION_RE = re.compile(r"^(?:无|暂无|none|n/a)(?:[。.,，、；;：:\s—\-]|$|[（(])", re.IGNORECASE)
+_NONE_DECLARATION_RE = re.compile(
+    r"^(?:无|暂无|none|n/a)(?:[。.,，、；;：:\s—\-]|$|[（(])", re.IGNORECASE
+)
 _PLACEHOLDER_PREFIXES = ("明确指出", "完整列出", "明确列出", "说明核心逻辑", "简述")
-_HTML_TAG_NAMES = frozenset({"details", "summary", "br", "code", "pre", "sub", "sup", "a", "p", "div", "span"})
+_HTML_TAG_NAMES = frozenset(
+    {"details", "summary", "br", "code", "pre", "sub", "sup", "a", "p", "div", "span"}
+)
 _ASCII_PLACEHOLDER_MARKERS = ("placeholder", "todo", "tbd", "issue", "...", "xxx")
 SCOPE_FILE_EXTS = (".py", ".sh", ".json", ".yaml", ".yml", ".toml", ".md", ".txt", ".rst", ".ini", ".cfg")
 _COMPARISON_HEADERS = (("验证场景", "当前表现", "预期表现"), ("验证场景", "变更前表现", "变更后表现"))
 _ISSUE_TITLE_RE = re.compile(r"^(bug|feat|refactor|perf|docs|test|chore)\(([a-zA-Z0-9_\-/]+)\):\s+(\S.*)$")
 _PR_TITLE_RE = re.compile(r"^(feat|fix|refactor|perf|docs|test|chore)\(([a-zA-Z0-9_\-/]+)\):\s+(\S.*)$")
+_TITLE_BODY_PREFIX_RE = re.compile(r"^[a-z]+\([a-zA-Z0-9_\-/]+\):\s+(.*)$")
 _STAGED_SUFFIX_RE = re.compile(r"\s*\(#(\d+),\s*(\d+)/(\d+)\)$")
+_DELIVERY_STAGE_RE = re.compile(r"[（(]\s*(\d+)\s*/\s*(\d+)\s*[）)]")
 _TRACKING_ISSUE_RE = re.compile(r"(?<![A-Za-z0-9_/\\#])#([1-9]\d*)(?![A-Za-z0-9_])")
 _H1_HEADING_RE = re.compile(r"^#(?!#)(?:\s+(.*)|\s*)$")
-_WIP_TITLE_RE = re.compile(r"(?:^\s*(?:\[WIP\]|\(WIP\)|WIP[\s:：\-])|(?:\[WIP\]|\(WIP\))\s*$|未完成草稿)", re.IGNORECASE)
+_WIP_TITLE_RE = re.compile(
+    r"^\s*(?:\[(?:WIP|草稿|Draft)\]|\((?:WIP|草稿|Draft)\)|(?:WIP|草稿|Draft)\s*[:：\-]|WIP\s+)",
+    re.IGNORECASE,
+)
+_WIP_TITLE_SUFFIX_RE = re.compile(r"(?:\[(?:WIP|草稿)\]|\((?:WIP|草稿)\))\s*$", re.IGNORECASE)
 _WIP_WORD_RE = re.compile(r"(?<![A-Za-z0-9_])WIP(?![A-Za-z0-9_])", re.IGNORECASE)
+_STOP_LOSS_PROSE_KWS: tuple[str, ...] = ("受阻熔断汇报", "熔断停手", "stop-loss", "止损")
 _PR_TITLE_MAX_BODY_LEN = 35
+_IDENT_SEG_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
 @dataclass(frozen=True)
@@ -38,6 +61,7 @@ class ParsedPRContract:
     title: str = ""
     delivery_scope: str = ""
     stage_marker: tuple[int, int, int] | None = None
+    delivery_stage_marker: tuple[int, int] | None = None
     pr_status: str = ""
     is_wip: bool = False
     has_uncovered_field: bool = False
@@ -65,8 +89,8 @@ class ParsedPRContract:
 
 
 def strip_html_comments(text: str) -> str:
-    """Remove HTML template guidance comments before parsing contract content."""
-    return _HTML_COMMENT_RE.sub("", text)
+    """Remove non-fenced, non-code HTML template guidance comments via L0 lexical scanner."""
+    return strip_markdown_html_comments(text)
 
 
 def is_none_declaration(raw_value: str) -> bool:
@@ -82,7 +106,9 @@ def is_none_declaration(raw_value: str) -> bool:
 def _build_key_pattern(key_name: str) -> re.Pattern[str]:
     """Compile bullet key matcher supporting colon outside or inside '**...**'."""
     escaped_key = re.escape(key_name).replace(r"\ /\ ", r"\s*/\s*")
-    return re.compile(r"^(\s*)[-*]\s+\*\*\s*" + escaped_key + r"\s*(?:\*\*\s*[：:]|[：:]\s*\*\*)\s*(.*)$")
+    return re.compile(
+        r"^(\s*)[-*]\s+\*\*\s*" + escaped_key + r"\s*(?:\*\*\s*[：:]|[：:]\s*\*\*)\s*(.*)$"
+    )
 
 
 def _normalize_inline_token(token: str) -> str:
@@ -91,177 +117,153 @@ def _normalize_inline_token(token: str) -> str:
     return re.sub(r"^[-*]\s+", "", unlinked).strip().strip("`").strip()
 
 
-def match_fence_open(stripped: str) -> str | None:
-    """Return fence delimiter prefix when stripped line opens a fenced code block."""
-    match = _FENCE_OPEN_RE.match(stripped)
-    if not match:
-        return None
-    marker, rest = match.group(1), match.group(2)
-    return None if marker[0] == "`" and "`" in rest else marker
+def _is_escaped_at(text: str, pos: int) -> bool:
+    """Return True when character at pos is preceded by an odd number of backslashes."""
+    backslashes, idx = 0, pos - 1
+    while idx >= 0 and text[idx] == "\\":
+        backslashes += 1
+        idx -= 1
+    return backslashes % 2 == 1
 
 
-def is_fence_close(stripped: str, fence_prefix: str) -> bool:
-    """Return True when stripped line closes the active fenced code block."""
-    return bool(stripped and stripped.startswith(fence_prefix) and not stripped.strip(fence_prefix[0]))
+def _is_placeholder_inner(inner: str) -> bool:
+    """Return True when angle-bracket interior text represents an unfilled contract placeholder."""
+    stripped = inner.strip()
+    if not stripped or (stripped[0].isdigit() and not _DIGIT_RANGE_PREFIX_RE.match(stripped)):
+        return False
+    lowered = stripped.lower()
+    if lowered.startswith(("http://", "https://")):
+        return False
+    if lowered.lstrip("/").split()[0].rstrip("/") in _HTML_TAG_NAMES:
+        return False
+    return bool(_CJK_RE.search(stripped) or any(m in lowered for m in _ASCII_PLACEHOLDER_MARKERS))
 
 
-def strip_inline_code_spans(text: str) -> str:
-    """Strip CommonMark inline code spans supporting arbitrary matching backtick run lengths."""
-    out: list[str] = []
-    idx, total = 0, len(text)
-    while idx < total:
-        if text[idx] != "`":
-            out.append(text[idx])
-            idx += 1
-            continue
-        run_end = idx
-        while run_end < total and text[run_end] == "`":
-            run_end += 1
-        run_len = run_end - idx
-        search, close_pos = run_end, -1
-        while search < total:
-            pos = text.find("`" * run_len, search)
-            if pos == -1:
-                break
-            after = pos + run_len
-            while after < total and text[after] == "`":
-                after += 1
-            if after - pos == run_len:
-                close_pos = pos
-                break
-            search = after
-        if close_pos != -1:
-            idx = close_pos + run_len
-        else:
-            out.append(text[idx:run_end])
-            idx = run_end
-    return "".join(out)
-
-
-def is_template_placeholder(text: str, *, allow_standalone_backtick: bool = False) -> bool:
-    """Return True when text contains an unfilled angle-bracket contract placeholder."""
-    candidate = text.strip()
-    if allow_standalone_backtick:
-        tick_match = _STANDALONE_BACKTICK_ANGLE_RE.fullmatch(candidate)
-        if tick_match:
-            candidate = tick_match.group(1).strip()
-    for inner in _ANGLE_PLACEHOLDER_RE.findall(candidate):
-        stripped = inner.strip()
-        if not stripped:
-            continue
-        if stripped[0].isdigit() and not _DIGIT_RANGE_PREFIX_RE.match(stripped):
-            continue
-        lowered = stripped.lower()
-        if lowered.startswith(("http://", "https://")):
-            continue
-        tag_head = lowered.lstrip("/").split()[0].rstrip("/")
-        if tag_head in _HTML_TAG_NAMES:
-            continue
-        if _CJK_RE.search(stripped) or any(m in lowered for m in _ASCII_PLACEHOLDER_MARKERS):
+def is_template_placeholder(text: str, *, allow_standalone_backtick: bool = True) -> bool:
+    """Return True when text contains an unfilled bare or single-backtick contract placeholder."""
+    no_code = strip_inline_code_spans(text)
+    for match in _ANGLE_PLACEHOLDER_RE.finditer(no_code):
+        if not _is_escaped_at(no_code, match.start()) and _is_placeholder_inner(match.group(1)):
             return True
+    if allow_standalone_backtick:
+        for span in extract_single_backtick_spans(text):
+            angle_match = _SINGLE_TICK_ANGLE_RE.fullmatch(span.strip())
+            if angle_match and _is_placeholder_inner(angle_match.group(1)):
+                return True
     return False
 
 
 def extract_leading_h1_title(text: str) -> tuple[str | None, int | None]:
-    """Extract leading '# Title' heading and 1-based line number when present."""
-    for idx, line in enumerate(text.splitlines(), start=1):
-        stripped = line.strip()
+    """Extract leading non-fenced, non-comment '# Title' heading and 1-based line number."""
+    for sline in scan_markdown_document(text):
+        if sline.in_html_comment:
+            continue
+        if sline.in_fence:
+            return None, None
+        stripped = sline.text_no_comment.strip()
         if not stripped:
             continue
         match = _H1_HEADING_RE.match(stripped)
-        if match:
-            return (match.group(1) or "").strip(), idx
-        return None, None
+        return ((match.group(1) or "").strip(), sline.lineno) if match else (None, None)
     return None, None
 
 
 def extract_contract_field(text: str, key_name: str) -> tuple[bool, str]:
-    """Extract raw value (including indented continuation lines) for '- **key_name**：value'."""
-    cleaned_text = strip_html_comments(text)
+    """Extract raw value (including indented continuations) for '- **key_name**：value'."""
+    scanned = scan_markdown_document(text)
     key_pattern = _build_key_pattern(key_name)
-    lines = cleaned_text.splitlines()
-
-    for idx, line in enumerate(lines):
-        match = key_pattern.match(line)
+    for idx, sline in enumerate(scanned):
+        if sline.in_fence or sline.in_html_comment:
+            continue
+        match = key_pattern.match(sline.text_no_comment)
         if not match:
             continue
-
         base_indent = len(match.group(1))
-        collected: list[str] = []
-        inline_val = match.group(2).strip()
-        if inline_val:
-            collected.append(inline_val)
-
+        collected = [match.group(2).strip()] if match.group(2).strip() else []
         fence_prefix: str | None = None
         fence_indent = 0
-        for next_line in lines[idx + 1 :]:
-            stripped = next_line.strip()
-            next_indent = len(next_line) - len(next_line.lstrip(" \t"))
+        for next_sline in scanned[idx + 1 :]:
             if fence_prefix is not None:
-                if not stripped:
+                stripped_raw = next_sline.raw.strip()
+                if not stripped_raw:
                     collected.append("")
                     continue
-                collected.append(next_line[min(next_indent, fence_indent) :].rstrip())
-                if is_fence_close(stripped, fence_prefix):
+                next_indent = len(next_sline.raw) - len(next_sline.raw.lstrip(" \t"))
+                collected.append(next_sline.raw[min(next_indent, fence_indent) :].rstrip())
+                if is_fence_close(stripped_raw, fence_prefix):
                     fence_prefix = None
                 continue
-
+            if next_sline.in_html_comment:
+                continue
+            line_text = next_sline.raw if next_sline.in_fence else next_sline.text_no_comment
+            stripped = line_text.strip()
             if not stripped:
                 continue
+            next_indent = len(line_text) - len(line_text.lstrip(" \t"))
             if stripped.startswith(("#", "|", "<details")) or next_indent <= base_indent:
                 break
             opened_fence = match_fence_open(stripped)
             if opened_fence is not None:
-                fence_prefix = opened_fence
-                fence_indent = next_indent
+                fence_prefix, fence_indent = opened_fence, next_indent
             collected.append(stripped)
-
         return True, "\n".join(collected).strip()
-
     return False, ""
 
 
 def strip_contract_field(text: str, key_name: str) -> str:
-    """Return text with the specified '- **key_name**：...' block removed."""
-    cleaned_text = strip_html_comments(text)
+    """Return text with the specified non-fenced '- **key_name**：...' block removed."""
+    scanned = scan_markdown_document(text)
     key_pattern = _build_key_pattern(key_name)
-    lines = cleaned_text.splitlines()
     kept: list[str] = []
-    skipping = False
-    base_indent = 0
+    skipping, base_indent = False, 0
     fence_prefix: str | None = None
 
-    for line in lines:
+    for sline in scanned:
         if not skipping:
-            match = key_pattern.match(line)
-            if match:
-                skipping = True
-                base_indent = len(match.group(1))
-                fence_prefix = None
-                continue
-            kept.append(line)
+            if not sline.in_fence and not sline.in_html_comment:
+                if match := key_pattern.match(sline.text_no_comment):
+                    skipping, base_indent, fence_prefix = True, len(match.group(1)), None
+                    continue
+            kept.append(sline.text_no_comment)
             continue
-
-        stripped = line.strip()
         if fence_prefix is not None:
-            if is_fence_close(stripped, fence_prefix):
+            if is_fence_close(sline.raw.strip(), fence_prefix):
                 fence_prefix = None
             continue
-
-        if not stripped:
-            kept.append(line)
+        if sline.in_html_comment:
             continue
-        next_indent = len(line) - len(line.lstrip(" \t"))
+        line_text = sline.raw if sline.in_fence else sline.text_no_comment
+        stripped = line_text.strip()
+        if not stripped:
+            kept.append(line_text)
+            continue
+        next_indent = len(line_text) - len(line_text.lstrip(" \t"))
         if stripped.startswith(("#", "|", "<details")) or next_indent <= base_indent:
             skipping = False
-            kept.append(line)
+            kept.append(line_text)
             continue
-
-        opened_fence = match_fence_open(stripped)
-        if opened_fence is not None:
-            fence_prefix = opened_fence
-
+        if (opened := match_fence_open(stripped)) is not None:
+            fence_prefix = opened
     return "\n".join(kept)
+
+
+def has_stop_loss_signal(text: str, *, include_prose_keywords: bool = True) -> bool:
+    """Return True when text declares a stop-loss / circuit-breaker report."""
+    has_rc, rc_val = extract_contract_field(text, "根因状态")
+    if has_rc and ("受阻熔断" in rc_val or "熔断停手" in rc_val):
+        return True
+    if not include_prose_keywords:
+        return False
+    return any(
+        any(kw in sline.text_no_comment.lower() for kw in _STOP_LOSS_PROSE_KWS)
+        for sline in scan_markdown_document(text)
+        if not sline.in_fence and not sline.in_html_comment
+    )
+
+
+def has_counterexample_details_block(text: str) -> bool:
+    """Return True when text has a non-fenced <details> block with a non-empty fenced code block."""
+    return has_fenced_details_block(text)
 
 
 def _skip_contract_item(token: str) -> bool:
@@ -279,7 +281,6 @@ def extract_contract_items(text: str, key_name: str) -> tuple[bool, list[str]]:
     found, raw_val = extract_contract_field(text, key_name)
     if not found or not raw_val or is_none_declaration(raw_val):
         return found, []
-
     items: list[str] = []
     for raw_line in raw_val.splitlines():
         normalized_line = _normalize_inline_token(raw_line)
@@ -290,9 +291,6 @@ def extract_contract_items(text: str, key_name: str) -> tuple[bool, list[str]]:
             if not _skip_contract_item(item):
                 items.append(item)
     return True, items
-
-
-_IDENT_SEG_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
 def _normalize_scope_token(token: str) -> str:
@@ -316,7 +314,6 @@ def extract_scope_paths(scope_items: list[str]) -> list[str]:
         r"|\b[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+\b)"
     )
     module_token_re = re.compile(r"^[a-z_][a-z0-9_.]*$")
-
     for item in scope_items:
         clean = item.split("#", 1)[0].split("::", 1)[0].strip()
         if re.match(r"^[A-Za-z0-9_./\-*?]+$", clean) and (
@@ -326,12 +323,10 @@ def extract_scope_paths(scope_items: list[str]) -> list[str]:
             if normalized and normalized not in scopes:
                 scopes.append(normalized)
             continue
-
         for match in path_token_re.finditer(item):
             normalized = _normalize_scope_token(match.group(1))
             if normalized and normalized not in scopes:
                 scopes.append(normalized)
-
     return scopes
 
 
@@ -354,9 +349,7 @@ def _translate_glob_token(match: re.Match[str]) -> str:
     token = match.group(0)
     if token[0] == "*":
         return "[^/]*"
-    if token == "?":
-        return "[^/]"
-    return re.escape(token)
+    return "[^/]" if token == "?" else re.escape(token)
 
 
 def _glob_scope_to_regex(pattern: str) -> re.Pattern[str]:
@@ -366,7 +359,6 @@ def _glob_scope_to_regex(pattern: str) -> re.Pattern[str]:
         if seg == "**" and segs and segs[-1] == "**":
             continue
         segs.append(seg)
-
     parts: list[str] = ["^"]
     total = len(segs)
     for idx, seg in enumerate(segs):
@@ -383,7 +375,6 @@ def _glob_scope_to_regex(pattern: str) -> re.Pattern[str]:
         if idx > 0 and segs[idx - 1] != "**":
             parts.append("/")
         parts.append(re.sub(r"\*+|\?|[^*?]+", _translate_glob_token, seg))
-
     parts.append("$")
     return re.compile("".join(parts))
 
@@ -483,111 +474,84 @@ def _pick_exclusive(has_first: bool, has_second: bool, first: str, second: str) 
     return ""
 
 
-def parse_pr_contract(text: str, *, title: str | None = None) -> ParsedPRContract:
-    """Parse PR delivery scope, draft state, staged title marker, and tracking issues."""
-    cleaned = strip_html_comments(text)
-    extracted_h1, _ = extract_leading_h1_title(cleaned)
+def _is_wip_title(title: str) -> bool:
+    """Return True only when title or its description body carries an explicit WIP/Draft marker."""
+    stripped = title.strip()
+    if not stripped:
+        return False
+    if _WIP_TITLE_RE.match(stripped) or _WIP_TITLE_SUFFIX_RE.search(stripped):
+        return True
+    if body_match := _TITLE_BODY_PREFIX_RE.match(stripped):
+        body = body_match.group(1)
+        if _WIP_TITLE_RE.match(body) or _WIP_TITLE_SUFFIX_RE.search(body):
+            return True
+    return False
+
+
+def parse_pr_contract(
+    text: str, *, title: str | None = None, is_draft: bool = False
+) -> ParsedPRContract:
+    """Parse PR delivery scope, explicit draft state, staged markers, and tracking issues."""
+    extracted_h1, _ = extract_leading_h1_title(text)
     resolved_title = title if title is not None else (extracted_h1 or "")
     stage_marker = parse_staged_suffix(resolved_title.strip())
-
-    _, raw_scope = extract_contract_field(cleaned, "交付范围")
+    _, raw_scope = extract_contract_field(text, "交付范围")
     delivery_scope = _pick_exclusive(
         "分阶段" in raw_scope, "完整交付" in raw_scope or "全量交付" in raw_scope, "staged", "full"
     )
-    _, raw_status = extract_contract_field(cleaned, "PR 状态")
-    lower_status = raw_status.lower()
-    pr_status = _pick_exclusive(
-        "draft" in lower_status or "草稿" in raw_status,
-        "ready" in lower_status or "可合并" in raw_status or "就绪" in raw_status,
-        "draft",
-        "ready",
-    )
+    delivery_stage_marker: tuple[int, int] | None = None
+    if delivery_scope == "staged":
+        if stage_match := _DELIVERY_STAGE_RE.search(raw_scope):
+            delivery_stage_marker = (int(stage_match.group(1)), int(stage_match.group(2)))
     is_wip = bool(
-        _WIP_TITLE_RE.search(resolved_title)
+        _is_wip_title(resolved_title)
         or _WIP_WORD_RE.search(raw_scope)
-        or _WIP_WORD_RE.search(raw_status)
         or any(k in raw_scope for k in ("未完成草稿", "在途草稿"))
-        or any(k in raw_status for k in ("未完成草稿", "在途草稿"))
     )
-    has_uncovered, raw_uncovered = extract_contract_field(cleaned, "未覆盖项与保留分支")
+    has_uncovered, raw_uncovered = extract_contract_field(text, "未覆盖项与保留分支")
     tracking_issues = tuple(
         dict.fromkeys(f"#{m.group(1)}" for m in _TRACKING_ISSUE_RE.finditer(raw_uncovered))
     )
     return ParsedPRContract(
         title=resolved_title, delivery_scope=delivery_scope, stage_marker=stage_marker,
-        pr_status=pr_status, is_wip=is_wip, has_uncovered_field=has_uncovered,
-        uncovered_raw=raw_uncovered, tracking_issues=tracking_issues,
+        delivery_stage_marker=delivery_stage_marker, pr_status="draft" if is_draft else "",
+        is_wip=is_wip, has_uncovered_field=has_uncovered, uncovered_raw=raw_uncovered,
+        tracking_issues=tracking_issues,
     )
 
 
-def _split_markdown_row(line: str) -> list[str]:
-    """Split a Markdown table row into trimmed cells respecting inline code spans and '\\|'."""
-    row = line.strip()
-    if row.startswith("|"):
-        row = row[1:]
-    if row.endswith("|") and (len(row) - 1 - len(row[:-1].rstrip("\\"))) % 2 == 0:
-        row = row[:-1]
-
-    cells, buf = [], []
-    tick_len = idx = 0
-    total = len(row)
-    while idx < total:
-        ch = row[idx]
-        if ch == "`":
-            run_end = idx
-            while run_end < total and row[run_end] == "`":
-                run_end += 1
-            run = run_end - idx
-            if tick_len == 0 and row.find("`" * run, run_end) != -1:
-                tick_len = run
-            elif run == tick_len:
-                tick_len = 0
-            buf.append(row[idx:run_end])
-            idx = run_end
-            continue
-        if tick_len == 0 and ch == "\\" and idx + 1 < total:
-            buf.append(row[idx + 1])
-            idx += 2
-            continue
-        if tick_len == 0 and ch == "|":
-            cells.append("".join(buf).strip())
-            buf = []
-            idx += 1
-            continue
-        buf.append(ch)
-        idx += 1
-    cells.append("".join(buf).strip())
-    return cells
-
-
 def extract_comparison_rows(text: str) -> list[tuple[str, str, str]]:
-    """Extract 3-column scenario comparison rows from Issue §3 or PR §2 tables."""
+    """Extract 3-column scenario comparison rows from non-fenced Issue/PR tables."""
     rows: list[tuple[str, str, str]] = []
     in_table = divider_seen = False
-    for line in strip_html_comments(text).splitlines():
-        stripped = line.strip()
+    for sline in scan_markdown_document(text):
+        if sline.in_fence or sline.in_html_comment:
+            if in_table and divider_seen:
+                in_table = divider_seen = False
+            continue
+        stripped = sline.text_no_comment.strip()
         if not stripped.startswith("|"):
             if in_table and divider_seen:
                 in_table = divider_seen = False
             continue
-        cells = _split_markdown_row(stripped)
+        raw_cells = split_markdown_table_row_raw(stripped)
         if not in_table:
-            header_cells = tuple(c.strip("*` \t") for c in cells)
+            header_cells = tuple(unescape_markdown_table_cell(c).strip("*` \t") for c in raw_cells)
             if len(header_cells) == 3 and header_cells in _COMPARISON_HEADERS:
                 in_table, divider_seen = True, False
             continue
         if not divider_seen:
-            if len(cells) == 3 and all(re.match(r"^[\s\-:]+$", c) for c in cells):
+            if len(raw_cells) == 3 and all(re.match(r"^[\s\-:]+$", c) for c in raw_cells):
                 divider_seen = True
             else:
                 in_table = False
             continue
-        if len(cells) == 3 and all(cells) and not any(
-            is_template_placeholder(strip_inline_code_spans(c))
-            or is_template_placeholder(c, allow_standalone_backtick=True)
-            and c.strip().startswith("`")
-            and c.strip().endswith("`")
-            for c in cells
+        if (
+            len(raw_cells) == 3
+            and all(raw_cells)
+            and not any(is_template_placeholder(c) for c in raw_cells)
         ):
-            rows.append((cells[0], cells[1], cells[2]))
+            unescaped = tuple(unescape_markdown_table_cell(c) for c in raw_cells)
+            if all(unescaped):
+                rows.append((unescaped[0], unescaped[1], unescaped[2]))
     return rows

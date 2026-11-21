@@ -341,16 +341,22 @@ Fix core bug
     diff = """diff --git a/harness/outside/evil.py b/harness/outside/evil.py
 +x = 1
 """
+    from harness.adjudication.contract_validator import validate_review_contract
+
     engine = AdjudicationEngine()
     report = engine.adjudicate(task_spec, diff)
     assert report.verdict == Verdict.REJECT_REFACTOR
     assert "[P0] 修改超出已对齐的作用域范围" in report.markdown_output
     assert "- **宏观驳回证据**：" in report.markdown_output
+    assert "- **更简等价方案草图**：" in report.markdown_output
+    assert "- **原方案代价对比**：" in report.markdown_output
     assert "- **涉及路径**：`harness/outside/evil.py`" in report.markdown_output
     assert "## 2. 阻断问题清单" not in report.markdown_output
     assert "待整改模块核心变更点" not in report.markdown_output
     assert "file:///" not in report.markdown_output
-    assert "## 3. 复审验收标准" in report.markdown_output
+    assert "## 2. 复审验收标准" in report.markdown_output
+    assert "## 3. 复审验收标准" not in report.markdown_output
+    assert validate_review_contract(report.markdown_output).valid is True
 
 
 def test_t5_emit_prompt_dynamically_mounts_tech_stack_packs(tmp_path: Path) -> None:

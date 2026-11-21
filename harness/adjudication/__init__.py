@@ -23,8 +23,10 @@ from harness.adjudication.contract_parser import (
 from harness.adjudication.contract_validator import (
     ContractValidationIssue,
     ContractValidationResult,
+    is_lightweight_eligible_paths,
     validate_issue_contract,
     validate_pr_contract,
+    validate_review_contract,
 )
 from harness.adjudication.formatter import InvertedPyramidFormatter
 from harness.adjudication.llm_client import (
@@ -78,6 +80,7 @@ __all__ = [
     "extract_contract_items",
     "extract_scope_paths",
     "is_explicit_test_scope",
+    "is_lightweight_eligible_paths",
     "is_none_declaration",
     "merge_blade_evaluations",
     "parse_pr_contract",
@@ -88,4 +91,5 @@ __all__ = [
     "validate_issue_title",
     "validate_pr_contract",
     "validate_pr_title",
+    "validate_review_contract",
 ]

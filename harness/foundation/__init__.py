@@ -16,6 +16,18 @@ from harness.foundation.exceptions import (
     GateViolationError,
     HarnessError,
 )
+from harness.foundation.markdown_scan import (
+    ScannedMarkdownLine,
+    extract_single_backtick_spans,
+    has_fenced_details_block,
+    is_fence_close,
+    match_fence_open,
+    scan_markdown_document,
+    split_markdown_table_row_raw,
+    strip_inline_code_spans,
+    strip_markdown_html_comments,
+    unescape_markdown_table_cell,
+)
 from harness.foundation.types import (
     VERSION,
     AdjudicationReport,
@@ -66,4 +78,14 @@ __all__ = [
     "atomic_read_text",
     "atomic_write_json",
     "atomic_read_json",
+    "ScannedMarkdownLine",
+    "match_fence_open",
+    "is_fence_close",
+    "strip_inline_code_spans",
+    "extract_single_backtick_spans",
+    "strip_markdown_html_comments",
+    "scan_markdown_document",
+    "split_markdown_table_row_raw",
+    "unescape_markdown_table_cell",
+    "has_fenced_details_block",
 ]

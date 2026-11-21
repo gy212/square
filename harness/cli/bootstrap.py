@@ -6,17 +6,15 @@ from collections.abc import Sequence
 from dataclasses import asdict
 import os
 from pathlib import Path
-import re
 import shlex
 import sys
 from typing import Any
 
 from harness.config.loader import load_config
 from harness.config.schema import CaseConfig, GateConfig, ReviewConfig, RuleConfig
-from harness.foundation.atomic_io import (
-    atomic_read_json, atomic_read_text, atomic_write_json, atomic_write_text,
-)
+from harness.foundation.atomic_io import atomic_read_json, atomic_read_text, atomic_write_json, atomic_write_text
 from harness.foundation.exceptions import ArchitectureViolationError, ConfigurationError
+from harness.foundation.markdown_scan import scan_markdown_document, strip_inline_code_spans
 from harness.rules.engine import RuleEngine, build_project_context
 from harness.rules.ratchet import build_baseline, load_baseline, save_baseline
 
@@ -31,9 +29,7 @@ SQUARE_MARKER_END = "<!-- square:end -->"
 PRE_COMMIT_TAG = "# square-managed"
 
 
-def build_hook_command(
-    subcommand_args: str, *, portable: bool = True, python_bin: str | None = None
-) -> str:
+def build_hook_command(subcommand_args: str, *, portable: bool = True, python_bin: str | None = None) -> str:
     """Build a hook command string using portable square CLI or explicit python interpreter."""
     if python_bin is not None:
         stripped = python_bin.strip()
@@ -42,7 +38,6 @@ def build_hook_command(
         has_sep = os.sep in stripped or "/" in stripped or (os.altsep is not None and os.altsep in stripped)
         resolved_bin = os.path.abspath(stripped) if has_sep else stripped
         return f"{shlex.quote(resolved_bin)} -m harness.cli.entrypoint {subcommand_args}"
-
     if portable:
         return f"square {subcommand_args}"
     return f"{shlex.quote(os.path.abspath(sys.executable))} -m harness.cli.entrypoint {subcommand_args}"
@@ -54,11 +49,7 @@ def _scan_packages_in_dir(scan_root: Path) -> list[str]:
     for entry in sorted(scan_root.iterdir(), key=lambda p: p.name):
         if not entry.is_dir():
             continue
-        if (
-            entry.name.startswith(".")
-            or entry.name in EXCLUDED_PACKAGE_DIRS
-            or entry.name.endswith(".egg-info")
-        ):
+        if entry.name.startswith(".") or entry.name in EXCLUDED_PACKAGE_DIRS or entry.name.endswith(".egg-info"):
             continue
         if (entry / "__init__.py").is_file():
             found.append(entry.name)
@@ -85,9 +76,7 @@ def _dataclass_to_json_dict(obj: Any) -> dict[str, Any]:
     return out
 
 
-def _build_default_harness_payload(
-    project_name: str, allowed_layers: list[str], *, is_square_repo: bool = False
-) -> dict[str, Any]:
+def _build_default_harness_payload(project_name: str, allowed_layers: list[str], *, is_square_repo: bool = False) -> dict[str, Any]:
     """Construct validated default .harness.json structure for a project."""
     rules_dict = _dataclass_to_json_dict(RuleConfig())
     rules_dict["allowed_layers"] = list(allowed_layers)
@@ -95,7 +84,6 @@ def _build_default_harness_payload(
     rules_dict["subprocess_allowed_paths"] = ["harness/cli/", "tests/"] if is_square_repo else []
     if is_square_repo:
         rules_dict["ratchet_ceiling"] = 0
-
     return {
         "version": "1.0.0",
         "project_name": project_name,
@@ -106,23 +94,13 @@ def _build_default_harness_payload(
     }
 
 
-def _write_harness_config(
-    target_dir: Path,
-    project_name: str,
-    allowed_layers: list[str],
-    force: bool,
-    *,
-    is_square_repo: bool,
-) -> str:
+def _write_harness_config(target_dir: Path, project_name: str, allowed_layers: list[str], force: bool, *, is_square_repo: bool) -> str:
     """Create or overwrite .harness.json according to force flag."""
     config_path = target_dir / ".harness.json"
     existed = config_path.exists()
     if existed and not force:
         return "skipped"
-
-    payload = _build_default_harness_payload(
-        project_name, allowed_layers, is_square_repo=is_square_repo
-    )
+    payload = _build_default_harness_payload(project_name, allowed_layers, is_square_repo=is_square_repo)
     atomic_write_json(config_path, payload)
     return "updated" if existed else "created"
 
@@ -163,51 +141,29 @@ def _render_claude_pointer_block() -> str:
     return "\n".join(lines)
 
 
-_INLINE_CODE_RE = re.compile(r"`+[^`]*`+")
-
-
 def _find_managed_block_span(existing: str, file_path: Path) -> tuple[int, int] | None:
     """Locate standalone Square start/end markers outside fenced code blocks."""
     starts: list[int] = []
     ends: list[tuple[int, int]] = []
-    fence_char = ""
-    fence_len = 0
     offset = 0
 
-    for line in existing.splitlines(keepends=True):
-        stripped = line.strip()
-        line_body_len = len(line.rstrip("\r\n"))
-        if fence_char:
-            if (
-                stripped.startswith(fence_char * fence_len)
-                and not stripped.lstrip(fence_char).strip()
-            ):
-                fence_char = ""
-                fence_len = 0
-            offset += len(line)
-            continue
-
-        if stripped.startswith(("```", "~~~")):
-            ch = stripped[0]
-            run = len(stripped) - len(stripped.lstrip(ch))
-            if ch != "`" or "`" not in stripped[run:]:
-                fence_char = ch
-                fence_len = run
-                offset += len(line)
-                continue
-
-        if stripped == SQUARE_MARKER_START:
-            starts.append(offset)
-        elif stripped == SQUARE_MARKER_END:
-            ends.append((offset, offset + line_body_len))
-        else:
-            unquoted = _INLINE_CODE_RE.sub("", stripped)
-            if SQUARE_MARKER_START in unquoted or SQUARE_MARKER_END in unquoted:
-                raise ConfigurationError(
-                    f"Inline Square guidance marker is not on its own line in {file_path}",
-                    path=str(file_path),
-                )
-        offset += len(line)
+    for raw_with_eol, scanned in zip(
+        existing.splitlines(keepends=True), scan_markdown_document(existing)
+    ):
+        if not scanned.in_fence:
+            stripped = scanned.raw.strip()
+            if stripped == SQUARE_MARKER_START:
+                starts.append(offset)
+            elif stripped == SQUARE_MARKER_END:
+                ends.append((offset, offset + len(raw_with_eol.rstrip("\r\n"))))
+            else:
+                unquoted = strip_inline_code_spans(stripped)
+                if SQUARE_MARKER_START in unquoted or SQUARE_MARKER_END in unquoted:
+                    raise ConfigurationError(
+                        f"Inline Square guidance marker is not on its own line in {file_path}",
+                        path=str(file_path),
+                    )
+        offset += len(raw_with_eol)
 
     if not starts and not ends:
         return None
@@ -219,8 +175,52 @@ def _find_managed_block_span(existing: str, file_path: Path) -> tuple[int, int] 
     return starts[0], ends[0][1]
 
 
-def _inject_markdown_guidance(file_path: Path, *, block: str | None = None) -> str:
+def _validate_managed_doc_path(
+    file_path: Path,
+    repo_root: Path,
+    *,
+    ssot_alias_target: Path | None = None,
+    forbidden_alias_target: Path | None = None,
+) -> str | None:
+    """Enforce symlink and repository boundary checks; return 'unchanged' for valid SSOT alias."""
+    resolved_root = repo_root.resolve()
+    if file_path.is_symlink():
+        try:
+            resolved = file_path.resolve(strict=True)
+        except (OSError, RuntimeError) as err:
+            raise ConfigurationError(f"Broken or cyclic symlink for managed doc: {file_path}", path=str(file_path)) from err
+        if not resolved.is_relative_to(resolved_root):
+            raise ConfigurationError(f"Refusing symlink escaping repository root: {file_path} -> {resolved}", path=str(file_path))
+        if not resolved.is_file():
+            raise ConfigurationError(f"Managed doc symlink target is not a file: {file_path} -> {resolved}", path=str(file_path))
+        if forbidden_alias_target is not None and resolved == forbidden_alias_target.resolve():
+            raise ConfigurationError(f"Refusing reverse symlink from {file_path.name} to {forbidden_alias_target.name}", path=str(file_path))
+        if ssot_alias_target is not None and resolved == ssot_alias_target.resolve():
+            return "unchanged"
+    elif file_path.exists() and not file_path.is_file():
+        raise ConfigurationError(f"Managed doc path is not a regular file: {file_path}", path=str(file_path))
+    return None
+
+
+def _inject_markdown_guidance(
+    file_path: Path,
+    *,
+    block: str | None = None,
+    repo_root: Path | None = None,
+    ssot_alias_target: Path | None = None,
+    forbidden_alias_target: Path | None = None,
+) -> str:
     """Idempotently inject or update a Square guidance block in a markdown file."""
+    boundary_root = repo_root if repo_root is not None else file_path.parent
+    alias_status = _validate_managed_doc_path(
+        file_path,
+        boundary_root,
+        ssot_alias_target=ssot_alias_target,
+        forbidden_alias_target=forbidden_alias_target,
+    )
+    if alias_status is not None:
+        return alias_status
+
     rendered = _render_square_markdown_block() if block is None else block
     if not file_path.exists():
         atomic_write_text(file_path, f"{rendered}\n")
@@ -560,9 +560,14 @@ def init_project(
         ".harness.json": _write_harness_config(
             root, project_name, allowed_layers, force, is_square_repo=is_square
         ),
-        "AGENTS.md": _inject_markdown_guidance(root / "AGENTS.md"),
+        "AGENTS.md": _inject_markdown_guidance(
+            root / "AGENTS.md", repo_root=root, forbidden_alias_target=root / "CLAUDE.md"
+        ),
         "CLAUDE.md": _inject_markdown_guidance(
-            root / "CLAUDE.md", block=_render_claude_pointer_block()
+            root / "CLAUDE.md",
+            block=_render_claude_pointer_block(),
+            repo_root=root,
+            ssot_alias_target=root / "AGENTS.md",
         ),
         ".agents/hooks.json": _merge_antigravity_hooks(root, portable=True, python_bin=python_bin),
         ".claude/settings.json": _merge_claude_settings(root, portable=True, python_bin=python_bin),

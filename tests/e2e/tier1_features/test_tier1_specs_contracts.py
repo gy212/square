@@ -564,7 +564,7 @@ def test_t1_f9_bans_metric_inflation_claims(
     assert len(extract_comparison_rows(valid_pr)) == 3
 
     inflated_pr = valid_pr.replace(
-        "- **未覆盖项与保留分支**：远程 URL 配置拉取维持独立下载器职责，不在本地加载器覆盖",
+        "- **未覆盖项与保留分支**：无（本地加载入口已全部闭环，远程 URL 配置拉取维持独立下载器职责）",
         "- **未覆盖项与保留分支**：已补跑 999 条全量测试，部分场景待后续补充",
     )
     baseline_bad = BaselineModeler().model_baseline(inflated_pr)

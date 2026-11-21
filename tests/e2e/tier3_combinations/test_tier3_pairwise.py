@@ -147,10 +147,10 @@ def test_t3_p02_f2_domain_ontology_x_f16_surgical_blade2(
     assert blade_2.passed is False
     assert report_bad.verdict == Verdict.REJECT_REFACTOR
 
-    # 3. Assert inverted pyramid output format
+    # 3. Assert inverted pyramid output format (H1 + 3 top-of-screen items)
     assertions.assert_inverted_pyramid(report_bad.markdown_output)
-    top_3 = "\n".join(report_bad.markdown_output.strip().splitlines()[:3])
-    assert "模块" in top_3 or "结构" in top_3 or "junk_drawer" in top_3
+    top_4 = "\n".join(report_bad.markdown_output.strip().splitlines()[:4])
+    assert "模块" in top_4 or "结构" in top_4 or "junk_drawer" in top_4
 
     # 4. Remove junk drawer and adjudicate clean domain-named module
     (sandbox_env.root_dir / "harness/utils.py").unlink()
@@ -435,8 +435,8 @@ def test_t3_p07_f7_explicit_assumptions_x_f16_unanchored_review(
     assert report.verdict == Verdict.REJECT_REFACTOR
     assertions.assert_inverted_pyramid(report.markdown_output)
 
-    # 4. Verify candid pushback in top lines and blade failures
-    top_lines = report.markdown_output.strip().splitlines()[:3]
+    # 4. Verify candid pushback in top lines (H1 + 3 top-of-screen items) and blade failures
+    top_lines = report.markdown_output.strip().splitlines()[:4]
     top_text = "\n".join(top_lines)
     assert (
         "分层" in top_text

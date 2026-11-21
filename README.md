@@ -7,7 +7,8 @@
 - **一键初始化与生命周期钩子 (`init` / `hook`)**：一条命令把规则配置、Agent 指令和命令拦截钩子接入现有仓库，在 Agent 执行终端命令前自动拦截低效或风险操作。
 - **静态架构检查 (`check`)**：基于 Python AST 与词法解析执行 13 条静态规则（单向分层 L0–L6 含 L1 `config`/`ast` 双向隔离、循环依赖、生产侧跨模块私有符号拦截、原子 IO 与子进程单一入口 `PrimitivesRule`、模块与函数行数预算、反作弊压缩写法、纯导出 `__init__.py`、非空模块首句 docstring 声明、内部 Fail-Fast 与测试契约规则 `TestContractRule`）及存量迁移棘轮（`RatchetEngine`）。
 - **动态命令感知与拦截 (`intercept`)**：对运行期命令做分级路由（快速放行或严格门禁），识别无意义重复自检、无范围全量扫跑或哈希校验等低效行为并给出启发式追问。
-- **独立代码审查 (`review`)**：基于反锚定独立建模与五维手术刀对任务说明和代码改动做客观评审，支持 `--emit-prompt` 离线导出统一审查提示包或按需启用 LLM 语义审查，输出先结论后细节的评审报告。
+- **独立代码审查 (`review`)**：基于反锚定独立建模与五维手术刀对任务说明和代码改动做客观评审，支持 `--emit-prompt` 离线导出统一审查提示包、`--draft` 预审模式或按需启用 LLM 语义审查，输出先结论后细节的评审报告。
+- **契约文档校验 (`contract-check`)**：校验 Issue、PR 与 Review 契约 Markdown 文档（`--type issue|pr|review`）的标题、必填章节与字段、残留占位符、HTML 注释、`file://` 本地链接、轻量版客观 Diff 路径准入（`--diff` / `--changed-file`）及 Draft 状态一致性（`--draft`）。
 - **反模式案例库 (`case`)**：将典型不良动机或坏代码片段沉淀到持久化 JSONL 案例库，支持按动机类型或关键词检索复用。
 
 ## 一键安装与项目接入
@@ -63,14 +64,14 @@ square init
 ```text
 square/
 ├── harness/
-│   ├── foundation/     # L0：基础类型、异常体系与原子读写
+│   ├── foundation/     # L0：基础类型、异常体系、原子读写与 Markdown 词法扫描
 │   ├── config/         # L1：配置模型、YAML/JSON 加载与校验（与 ast 双向隔离）
 │   ├── ast/            # L1：标准 ast 与 Tree-sitter 双引擎解析适配（与 config 双向隔离）
 │   ├── rules/          # L2：13 条静态架构与测试契约规则引擎、原语单一入口与棘轮基线
 │   ├── perception/     # L3：命令分类、启发式追问与分级路由
-│   ├── adjudication/   # L4：反锚定基线建模、五维手术刀评估、提示包导出与报告格式化
+│   ├── adjudication/   # L4：反锚定基线建模、五维手术刀评估、契约校验、提示包导出与报告格式化
 │   ├── cases/          # L5：反模式案例模型与 JSONL 持久化存储
-│   └── cli/            # L6：CLI 入口分发、项目初始化与 Agent 生命周期钩子
+│   └── cli/            # L6：CLI 入口分发、契约校验执行、项目初始化与 Agent 生命周期钩子
 ├── specs/              # 源头工程契约（2 常驻 + 1 技术栈样例包 + 3 按需）
 │   ├── engineering_contract.md   # 常驻：通用工程与测试契约内核 + 静态门禁索引
 │   ├── communication_contract.md # 常驻：清晰表达、诚实边界与反谄媚沟通契约
@@ -119,8 +120,12 @@ square case add \
 
 square case list
 
-# 8. 校验 Issue / PR 契约文档格式、必填章节与残留占位符（支持文件或 - 从 stdin 读取）
-square contract-check --type pr <PR文档路径或->
+# 8. 校验 Issue / PR / Review 契约文档（支持 --type issue|pr|review，PR 支持 --draft / --diff / --changed-file）
+#    注：合规 Issue/PR 正文禁止重复 # H1，须通过 --title 传入标题
+square contract-check --type pr "pr.md" --title "feat(cli): 简明中文描述" --changed-file README.md
+cat "pr.md" | square contract-check --type pr - --title "feat(cli): 简明中文描述"
+square contract-check --type pr "pr.md" --title "feat(cli): 简明中文描述" --draft --diff "changes.diff"
+square contract-check --type review "review.md"
 ```
 
 运行测试（日常开发优先定向运行受影响的最小测试集）：

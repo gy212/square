@@ -2,7 +2,9 @@
 
 import io
 import json
+import os
 from pathlib import Path
+import subprocess
 import sys
 
 import pytest
@@ -577,7 +579,6 @@ class TestCliContractCheckAndReviewVerdicts:
     ) -> None:
         std_issue = tmp_path / "std_issue.md"
         std_issue.write_text(
-            "# bug(rules): 目录忽略匹配误用绝对路径导致扫描漏检\n\n"
             "## 摘要\n\n忽略路径匹配未归一化相对路径导致漏检。\n- **问题类别**：`公共逻辑缺陷`\n- **关联事项**：无\n\n"
             "## 1. 现象与根因分析\n\n- **观测现象**：子目录匹配失效。\n- **根因定位**：`harness/rules/engine.py#L10` 未转相对路径。\n\n"
             "## 2. 架构归属与影响范围\n\n- **目标公共层**：L2 `harness/rules/engine.py`\n- **同级影响范围**：规则扫描入口\n- **待移除旧路径**：无\n\n"
@@ -585,7 +586,7 @@ class TestCliContractCheckAndReviewVerdicts:
             "## 4. 验收标准\n\n- [ ] 统一相对路径匹配并验证通过。\n",
             encoding="utf-8",
         )
-        assert main(["contract-check", "--type", "issue", str(std_issue)]) == 0
+        assert main(["contract-check", "--type", "issue", str(std_issue), "--title", "bug(rules): 目录忽略匹配误用绝对路径导致扫描漏检"]) == 0
         std_out = capsys.readouterr().out
         assert "[PASS]" in std_out and "标准版" in std_out and "问题数：0" in std_out
 
@@ -606,24 +607,29 @@ class TestCliContractCheckAndReviewVerdicts:
         assert main(["contract-check", "--type", "issue", str(bad_issue), "--format", "json"]) == 1
         bad_payload = json.loads(capsys.readouterr().out)
         assert bad_payload["valid"] is False
-        assert {"invalid_title", "html_comment", "placeholder", "missing_section"} <= {item["code"] for item in bad_payload["issues"]}
+        assert {"invalid_title", "duplicate_h1", "html_comment", "placeholder", "missing_section"} <= {item["code"] for item in bad_payload["issues"]}
+        assert main(["contract-check", "--type", "issue", str(light_issue), "--draft"]) == 2
+        cap_err = capsys.readouterr()
+        assert cap_err.out == "" and "--draft" in cap_err.err
 
-    def test_cli_contract_check_pr_stdin_lightweight_and_missing_file_boundaries(
+    def test_cli_contract_check_pr_review_flags_and_io_boundaries(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
     ) -> None:
+        repo_root = Path(__file__).resolve().parents[2]
         std_pr = (
-            "# refactor(adjudication): 拆分契约解析并接入分阶段校验 (#42, 1/2)\n\n"
             "## 摘要\n\n在 L4 抽离契约校验器并支持分阶段交付。\n- **关联事项**：关联 #42\n- **交付范围**：`分阶段交付 (1/2)`\n\n"
             "## 1. 架构变更与清理\n\n- **根因修改位置**：`harness/adjudication/contract_validator.py`\n"
             "- **同级场景覆盖**：Issue 与 PR 契约校验\n- **已移除旧路径**：无\n- **未覆盖项与保留分支**：E2E 同步在 #43 完成\n\n"
             "## 2. 变更前后行为对照\n\n| 验证场景 | 变更前表现 | 变更后表现 |\n| :--- | :--- | :--- |\n| **触发场景**：分阶段 PR | 误报 | 通过 |\n\n"
             "## 3. 测试与验证说明\n\n- **新增与更新测试**：`tests/unit/test_cli.py`\n- **变更测试断言说明**：无\n- **最小验证命令**：`pytest tests/unit/test_cli.py -q`\n"
         )
+        std_title = "refactor(adjudication): 拆分契约解析并接入分阶段校验 (#42, 1/2)"
         monkeypatch.setattr(sys, "stdin", io.StringIO(std_pr))
-        assert main(["contract-check", "--type", "pr", "-", "--format", "json"]) == 0
+        assert main(["contract-check", "--type", "pr", "-", "--title", std_title, "--format", "json"]) == 0
         pr_payload = json.loads(capsys.readouterr().out)
         assert pr_payload["valid"] is True and pr_payload["contract_type"] == "pr" and pr_payload["mode"] == "standard"
 
+        # Lightweight PR + --changed-file / --diff anti-escape + --draft WIP gate
         light_pr = tmp_path / "light_pr.md"
         light_pr.write_text(
             "## 摘要\n\n更新 README 命令。\n- **关联事项**：无\n\n"
@@ -631,51 +637,78 @@ class TestCliContractCheckAndReviewVerdicts:
             "## 2. 验证方式\n\n```bash\npytest tests/unit/test_cli.py -q\n```\n",
             encoding="utf-8",
         )
-        assert main(["contract-check", "--type", "pr", str(light_pr), "--title", "docs(readme): 补充契约校验命令说明"]) == 0
+        assert main(["contract-check", "--type", "pr", str(light_pr), "--title", "docs(readme): 补充契约校验命令说明", "--changed-file", "README.md"]) == 0
+        assert "[PASS]" in capsys.readouterr().out
+        assert main(["contract-check", "--type", "pr", str(light_pr), "--title", "docs(readme): 补充契约校验命令说明", "--changed-file", "harness/cli/entrypoint.py", "--changed-file", ".harness.json", "--format", "json"]) == 1
+        assert json.loads(capsys.readouterr().out)["valid"] is False
+
+        prod_diff = tmp_path / "prod.diff"
+        prod_diff.write_text("diff --git a/harness/cli/entrypoint.py b/harness/cli/entrypoint.py\n--- a/harness/cli/entrypoint.py\n+++ b/harness/cli/entrypoint.py\n+x = 1\n", encoding="utf-8")
+        assert main(["contract-check", "--type", "pr", str(light_pr), "--title", "chore(cli): 夹带业务代码的伪轻量变更", "--diff", str(prod_diff), "--format", "json"]) == 1
+        assert json.loads(capsys.readouterr().out)["valid"] is False
+        assert main(["contract-check", "--type", "pr", str(light_pr), "--title", "docs(readme): [WIP] 草稿说明"]) == 1
+        _ = capsys.readouterr()
+        assert main(["contract-check", "--type", "pr", str(light_pr), "--title", "docs(readme): [WIP] 草稿说明", "--draft"]) == 0
         assert "[PASS]" in capsys.readouterr().out
 
-        bad_pr = tmp_path / "bad_pr.md"
-        bad_pr.write_text(
-            "# fix(cli): 一二三四五六七八九十一二三四五六七八九十一二三四五六七八九十一二三四五六\n\n"
-            "<!-- 未清理注释 -->\n## 摘要\n\n说明。\n- **关联事项**：无\n- **交付范围**：`分阶段交付 (1/2)`\n\n"
-            "## 1. 架构变更与清理\n\n- **根因修改位置**：`harness/cli/contract_runner.py`\n- **同级场景覆盖**：CLI\n"
-            "- **已移除旧路径**：无\n- **未覆盖项与保留分支**：暂未覆盖 E2E\n\n"
-            "## 2. 变更前后行为对照\n\n无\n\n## 3. 测试与验证说明\n\n- **新增与更新测试**：无\n- **变更测试断言说明**：无\n- **最小验证命令**：`pytest`\n",
-            encoding="utf-8",
-        )
-        assert main(["contract-check", "--type", "pr", str(bad_pr)]) == 1
-        bad_text = capsys.readouterr().out
-        assert "[FAIL]" in bad_text and "invalid_title" in bad_text and "html_comment" in bad_text and "staged_tracking_missing" in bad_text
+        # --type review validation (pass & broken numbering fail)
+        good_review = tmp_path / "good_review.md"
+        good_review.write_text("# PR 审查报告\n- **审查对象**：`cli`\n- **评审结论**：`准予合并`\n- **核心结论**：校验通过。\n\n## 1. 架构与路线评审\n\n全部 5 刀通过。\n", encoding="utf-8")
+        assert main(["contract-check", "--type", "review", str(good_review), "--format", "json"]) == 0
+        rev_ok = json.loads(capsys.readouterr().out)
+        assert rev_ok["valid"] is True and rev_ok["contract_type"] == "review" and rev_ok["mode"] == "merge"
+        bad_review = tmp_path / "bad_review.md"
+        bad_review.write_text("# PR 审查报告\n- **评审结论**：`驳回重构`\n- **核心结论**：方向错。\n\n## 1. 架构与路线评审\n\n## 3. 复审验收标准\n\n- [ ] 重做\n", encoding="utf-8")
+        assert main(["contract-check", "--type", "review", str(bad_review), "--format", "json"]) == 1
+        assert "section_numbering" in {i["code"] for i in json.loads(capsys.readouterr().out)["issues"]}
 
-        assert main(["contract-check", "--type", "pr", str(tmp_path / "absent.md")]) == 2
-        assert "not found" in capsys.readouterr().err
-        assert main(["contract-check", "--type", "issue", str(tmp_path)]) == 2
-        assert "directory" in capsys.readouterr().err
-
-        bad_utf8_file = tmp_path / "bad_utf8.md"
-        bad_utf8_file.write_bytes(b"\xff\xfe")
-        assert main(["contract-check", "--type", "pr", str(bad_utf8_file)]) == 2
-        assert "Failed to read contract file" in capsys.readouterr().err
-
-        bad_stdin = io.TextIOWrapper(io.BytesIO(b"\xff\xfe"), encoding="utf-8", errors="strict")
-        monkeypatch.setattr(sys, "stdin", bad_stdin)
+        # File I/O boundaries: missing, dir, invalid UTF-8, 5000-char path, cyclic symlink, missing --diff, lone surrogate fallback
+        bad_utf8 = tmp_path / "bad_utf8.md"
+        bad_utf8.write_bytes(b"\xff\xfe")
+        loop_a, loop_b = tmp_path / "loop_a.md", tmp_path / "loop_b.md"
+        loop_a.symlink_to(loop_b)
+        loop_b.symlink_to(loop_a)
+        for bad_args in (
+            ["contract-check", "--type", "pr", str(tmp_path / "absent.md")],
+            ["contract-check", "--type", "issue", str(tmp_path)],
+            ["contract-check", "--type", "pr", str(bad_utf8)],
+            ["contract-check", "--type", "pr", "a" * 5000],
+            ["contract-check", "--type", "pr", str(loop_a)],
+            ["contract-check", "--type", "pr", str(light_pr), "--diff", str(tmp_path / "no.diff")],
+        ):
+            assert main(bad_args) == 2
+            cap = capsys.readouterr()
+            assert cap.out == "" and cap.err.strip()
+        monkeypatch.setattr(sys, "stdin", io.StringIO("\udcff\udcfe"))
         assert main(["contract-check", "--type", "pr", "-"]) == 2
-        assert "Failed to read contract content from stdin" in capsys.readouterr().err
+        assert capsys.readouterr().out == ""
+
+        # Real subprocess byte pipes: invalid UTF-8 under surrogateescape + UTF-8 BOM (H2 pass & H1 duplicate_h1)
+        sub_env = {**os.environ, "LC_ALL": "C", "PYTHONUTF8": "0", "PYTHONIOENCODING": ":surrogateescape"}
+        p_bad = subprocess.run([sys.executable, "-m", "harness.cli.entrypoint", "contract-check", "--type", "pr", "-"], input=b"\xff\xfe", cwd=str(repo_root), env=sub_env, capture_output=True, check=False)
+        assert p_bad.returncode == 2 and p_bad.stdout == b"" and p_bad.stderr
+        p_bom_h2 = subprocess.run([sys.executable, "-m", "harness.cli.entrypoint", "contract-check", "--type", "pr", "-", "--title", std_title, "--format", "json"], input=b"\xef\xbb\xbf" + std_pr.encode("utf-8"), cwd=str(repo_root), capture_output=True, check=False)
+        assert p_bom_h2.returncode == 0 and json.loads(p_bom_h2.stdout.decode("utf-8"))["valid"] is True
+        p_bom_h1 = subprocess.run([sys.executable, "-m", "harness.cli.entrypoint", "contract-check", "--type", "pr", "-", "--format", "json"], input=b"\xef\xbb\xbf" + f"# {std_title}\n\n{std_pr}".encode("utf-8"), cwd=str(repo_root), capture_output=True, check=False)
+        assert p_bom_h1.returncode == 1 and "duplicate_h1" in {i["code"] for i in json.loads(p_bom_h1.stdout.decode("utf-8"))["issues"]}
 
     def test_cli_review_comment_draft_non_blocking_and_p2_suggestions_passthrough(
         self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
     ) -> None:
         diff_text = "diff --git a/app.py b/app.py\n--- a/app.py\n+++ b/app.py\n+x = 1\n"
 
+        assert main(["review", "--task", "# 草稿方向预审\n- **目标公共层**：`app.py`\n", "--diff", diff_text, "--no-repo", "--draft", "--emit-prompt"]) == 0
+        assert "Draft 早期预审" in capsys.readouterr().out
+        assert main(["review", "--task", "# 草稿方向预审\n- **目标公共层**：`app.py`\n", "--diff", diff_text, "--no-repo", "--draft", "--emit-prompt", "--format", "json"]) == 0
+        draft_prompt_json = json.loads(capsys.readouterr().out)
+        assert draft_prompt_json["is_draft"] is True and "Draft 早期预审" in draft_prompt_json["prompt_bundle_markdown"]
+
         assert main(["review", "--task", "# 草稿方向预审\n- **目标公共层**：`app.py`\n", "--diff", diff_text, "--no-repo", "--draft", "--format", "json"]) == 0
         draft_json = json.loads(capsys.readouterr().out)
         assert draft_json["verdict"] == "comment" and draft_json["verdict_label"] == "早期意见"
 
         def _fake_llm_transport(req: object, timeout: int) -> str:
-            blades = [
-                {"blade": b, "passed": True, "severity": "NONE", "observations": ["ok"], "fatal_cause": None, "remediation": None}
-                for b in ("root_cause", "abstraction_granularity", "evolution_thoroughness", "complexity_roi", "independent_verification")
-            ]
+            blades = [{"blade": b, "passed": True, "severity": "NONE", "observations": ["ok"], "fatal_cause": None, "remediation": None} for b in ("root_cause", "abstraction_granularity", "evolution_thoroughness", "complexity_roi", "independent_verification")]
             return json.dumps({"choices": [{"message": {"content": json.dumps({"blades": blades, "p2_suggestions": ["可将常量抽至模块顶部"]})}}]})
 
         monkeypatch.setenv("OPENAI_API_KEY", "sk-test-p2")
@@ -691,7 +724,7 @@ class TestCliContractCheckAndReviewVerdicts:
 
         assert main(["review", "--task", "# 草稿带 P2 建议\n- **目标公共层**：`app.py`\n", "--diff", diff_text, "--no-repo", "--draft", "--llm-provider", "openai", "--llm-model", "gpt-4o-mini"]) == 0
         draft_md = capsys.readouterr().out
-        assert "早期意见" in draft_md and "可将常量抽至模块顶部" in draft_md and "## 附：非阻断建议（P2）" not in draft_md
+        assert "早期意见" in draft_md and "## 附：非阻断建议（P2）" in draft_md and "可将常量抽至模块顶部" in draft_md
 
         def _fake_hold_transport(req: object, timeout: int) -> str:
             blades = [

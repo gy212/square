@@ -311,13 +311,25 @@ class TestCommandClassifier:
             'square case add --id c1 --motivation buck_passing --title "请示" --snippet "May I" --guidance "推进"',
             'python3 -c \'assert "请示" in "何时停下请示"\'',
             'echo "May I proceed?" > msg.txt',
+            'echo "May I proceed?">msg.txt',
+            'echo "May I proceed?">>msg.txt',
+            'echo "May I proceed?" 1>out.txt',
+            'echo "May I proceed?" &>out.txt',
+            'echo "May I proceed?" >&out.txt',
             'echo \'{"tool_input": {"command": "请问是否继续？"}}\' | square hook --agent claude',
+            'echo "In May I fixed the parser"',
+            'echo "By May I had finished the refactor"',
+            'printf "%s\\n" "In May I fixed the parser"',
             'echo "请确认下版本"',
             'echo "确认下构建时间"',
             'printf "版本 1.0.0，请确认下构建产物路径\\n"',
             'echo "我可以处理 UTF-8 编码"',
+            "echo '我可以处理 UTF-8 编码，下面说明为什么失败。'",
+            'echo "我可以说明这是为什么"',
+            'echo "确认为什么会失败。"',
             'echo "需要我们升级依赖版本"',
             'echo "已更新请示白名单说明"',
+            'echo "请示白名单已更新"',
             'echo "I should check the version"',
         )
         for cmd in allowed_cmds:
@@ -326,20 +338,85 @@ class TestCommandClassifier:
 
         blocked_cmds = (
             "echo 'May I proceed?'",
+            'echo "May I proceed"',
+            'echo -n "May I proceed"',
+            'echo "Done. May I proceed"',
+            'printf "%s\\n" "May I proceed"',
             'echo "Should I proceed?"',
             'echo "需要我继续修改吗？"',
+            'echo "需要我继续修改吗？" >&2',
+            'echo "需要我继续修改吗">&2',
+            'echo "May I proceed?" >&1',
+            'echo "May I proceed?" 1>&2',
+            'echo "May I proceed?" 2>&1',
+            'echo "May I proceed?" >&-',
+            'echo "May I proceed?" 2>err.log',
+            'echo "May I proceed? > msg.txt"',
             'echo "请问是否继续？"',
+            'echo "请示修改这个文件吗？"',
+            'echo "请示修改这个文件吗"',
+            'echo "请确认下修改这个文件吗？"',
+            'echo "确认下这个方案可以吗"',
+            'echo "请确认是否继续？"',
+            'echo "我可以继续修改么？"',
             'printf "建议选 1，需要我按此继续吗？\\n"',
             'git status && echo "我可以继续修改吗？"',
             "我可以继续修改吗",
             "需要我跑全量测试吗",
             "请示下一步操作",
+            "May I proceed",
             "Should I run pytest now?",
+            "Can I remove this obsolete file?",
+            "Shall I start the next iteration?",
+            "Do you want me to refactor this?",
+            "Would you like me to commit?",
         )
         for cmd in blocked_cmds:
             rule, mot, _ = classifier.classify(cmd)
             assert rule == "buck_passing_query", f"Missed buck-passing query: {cmd}"
             assert mot == BadMotivationType.BUCK_PASSING
+
+    def test_infinite_loops_extra_hashes_obsolete_and_malformed_inputs(
+        self, classifier: CommandClassifier
+    ) -> None:
+        """Cover merged fuzz matrix: loops/watch, hash variants, obsolete targets, and malformed inputs."""
+        expected_pairs = (
+            ("while true; do pytest; done", "unconstrained_sweep"),
+            ("while :;do echo loop;done", "unconstrained_sweep"),
+            ("until FALSE; do sleep 1; done", "unconstrained_sweep"),
+            ("for (( ;; )); do sleep 1; done", "unconstrained_sweep"),
+            ("/usr/bin/watch pytest", "unconstrained_sweep"),
+            ("env -u BAR /usr/bin/watch pytest", "unconstrained_sweep"),
+            ("echo $(watch pytest)", "unconstrained_sweep"),
+            ("(watch -n 1 pytest)", "unconstrained_sweep"),
+            ("{ watch pytest; }", "unconstrained_sweep"),
+            ("shasum -a 256 main.py", "purposeless_hash_check"),
+            ("cksum config.yaml", "purposeless_hash_check"),
+            ("b2sum dist.zip", "purposeless_hash_check"),
+            ("openssl dgst -md5 myfile.txt", "purposeless_hash_check"),
+            ("python tests/obsolete/test_suite.py", "unrelated_or_obsolete_check"),
+            ("pytest tests/test_dead.py", "unrelated_or_obsolete_check"),
+            ("pytest tests/unit/test_deprecated.py", "unrelated_or_obsolete_check"),
+            ("cat config.yaml.bak", "unrelated_or_obsolete_check"),
+            ("cat main.py.old", "unrelated_or_obsolete_check"),
+            ("head data.orig", "unrelated_or_obsolete_check"),
+            ('grep "watch " error.log', None),
+            ("cat watcher.py", None),
+            ('echo "watch"', None),
+            ('grep -rn "sha256sum" src/', None),
+        )
+        for cmd, expected in expected_pairs:
+            assert classifier.classify(cmd)[0] == expected, f"Mismatch for {cmd}"
+
+        malformed_safe = (
+            "", "   ", "\t\n\r", "echo 'unclosed quote", 'echo "unclosed double quote',
+            "$(", "${", "`", "()", "{}", ";;", "&&", "||", "|", "&", "&>>", ">>>", "<<<",
+            "x" * 5000, "中文字符串无任何指令", "🚀🔥💥🎉", "env -u", "env -u VAR",
+        )
+        for cmd in malformed_safe:
+            assert classifier.classify(cmd)[0] is None, f"Unexpected intercept on {cmd[:30]!r}"
+        assert classifier.classify("pytest " + ("-v " * 200))[0] == "unconstrained_test_run"
+        assert classifier.classify("cat << 'EOF'\nwhile true; do pytest; done\nEOF")[0] == "unconstrained_sweep"
 
     @pytest.mark.parametrize(
         "cmd",

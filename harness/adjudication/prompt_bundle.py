@@ -58,13 +58,19 @@ def _truncate_diff(pr_diff: str, max_diff_chars: int) -> tuple[str, bool]:
     return pr_diff[:cut] + notice, True
 
 
-def _build_system_prompt(config: ReviewConfig) -> str:
+def _build_system_prompt(config: ReviewConfig, *, is_draft: bool = False) -> str:
     """Construct review system discipline prompt aligned with specs/review_contract.md."""
     lines: list[str] = [
         "你是独立代码审查者（独立基线建模者与代码证伪者，非顺从型复核者）。必须坚持证据驱动的客观证伪，严禁凭代码表面工整或测试全绿推定方案正确。",
         "",
         "## 审查工作流（严格按顺序执行）",
     ]
+    if is_draft:
+        lines.insert(
+            1,
+            "当前为 **Draft 早期预审模式**（对应 `早期意见` / `Comment`）：重点核查核心架构方向、分层归属与明显 P0 路线偏差；"
+            "在途未补齐的软契约项与细节完善仅作早期风险提示（P1/P2），不作 Ready 合并态阻断裁决。",
+        )
     if config.enforce_unanchored_baseline:
         lines.append(
             "1. **反锚定独立建模（必做）**：在细看 PR Diff 之前，先仅依据任务目标与领域规律推演理想基线"
@@ -279,9 +285,13 @@ def build_review_prompt_bundle(
     repo_facts: RepoAuditFacts | None = None,
     repo_root: str | Path | None = None,
     max_diff_chars: int = 32000,
+    is_draft: bool | None = None,
 ) -> ReviewPromptBundle:
     """Build the canonical review prompt bundle for CLI export and LLM semantic adjudication."""
-    system_prompt = _build_system_prompt(config)
+    effective_is_draft = bool(
+        is_draft if is_draft is not None else (context is not None and context.is_draft)
+    )
+    system_prompt = _build_system_prompt(config, is_draft=effective_is_draft)
     clipped_diff, truncated = _truncate_diff(pr_diff, max_diff_chars)
 
     effective_repo_root: str | Path | None = repo_root
@@ -299,11 +309,17 @@ def build_review_prompt_bundle(
         f"- **同级场景**：{', '.join(baseline.sibling_scenarios) or '未声明'}",
         f"- **待移除旧路径**：{', '.join(baseline.expected_removals) or '无'}",
         f"- **契约结构缺陷**：{', '.join(baseline.contract_defects) or '无'}",
-        "",
-        "## 原始任务/PR 契约说明",
-        task_spec.strip(),
-        "",
     ]
+    if effective_is_draft:
+        user_lines.append("- **评审模式**：Draft 早期预审（早期意见，聚焦架构方向与 P0 路线偏差）")
+    user_lines.extend(
+        [
+            "",
+            "## 原始任务/PR 契约说明",
+            task_spec.strip(),
+            "",
+        ]
+    )
     user_lines.extend(_format_repo_facts_section(repo_facts))
     user_lines.extend(_format_det_blades_section(det_blades))
     user_lines.extend(_format_cases_section(context))

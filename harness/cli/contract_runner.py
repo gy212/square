@@ -1,9 +1,11 @@
-"""CLI runner and output formatter for Issue and PR contract validation."""
+"""CLI runner and output formatter for Issue, PR, and Review contract validation."""
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 import json
 from pathlib import Path
+import stat
 import sys
 
 from harness.adjudication import (
@@ -11,17 +13,23 @@ from harness.adjudication import (
     ContractValidationResult,
     validate_issue_contract,
     validate_pr_contract,
+    validate_review_contract,
 )
 from harness.foundation.types import Severity
 
-_CONTRACT_TYPES: frozenset[str] = frozenset({"issue", "pr"})
+_CONTRACT_TYPES: frozenset[str] = frozenset({"issue", "pr", "review"})
 _CONTRACT_MODES: frozenset[str] = frozenset({"auto", "standard", "lightweight"})
 _OUTPUT_FORMATS: frozenset[str] = frozenset({"text", "json"})
-_TYPE_LABELS: dict[str, str] = {"issue": "Issue", "pr": "PR"}
+_TYPE_LABELS: dict[str, str] = {"issue": "Issue", "pr": "PR", "review": "Review"}
 _MODE_LABELS: dict[str, str] = {
     "standard": "标准版",
     "lightweight": "轻量版",
     "auto": "自动",
+    "reject_refactor": "驳回重构",
+    "hold": "暂缓合并",
+    "merge": "准予合并",
+    "comment": "早期意见",
+    "unknown": "未识别",
 }
 
 
@@ -83,32 +91,51 @@ def format_contract_result_json(result: ContractValidationResult) -> str:
     return json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
 
 
+def _read_stdin_strict() -> str | int:
+    """Read contract text from stdin with strict UTF-8 decoding and single-BOM stripping."""
+    try:
+        buf = getattr(sys.stdin, "buffer", None)
+        if buf is not None:
+            return buf.read().decode("utf-8-sig", errors="strict")
+        raw_text = sys.stdin.read()
+        for idx, ch in enumerate(raw_text):
+            if 0xD800 <= ord(ch) <= 0xDFFF:
+                raise UnicodeDecodeError(
+                    "utf-8", b"", idx, idx + 1, "surrogates not allowed in contract input"
+                )
+        return raw_text[1:] if raw_text.startswith("\ufeff") else raw_text
+    except (OSError, UnicodeDecodeError) as err:
+        sys.stderr.write(f"Error: Failed to read contract content from stdin: {err}\n")
+        return 2
+
+
+def _read_text_file(raw_target: str, *, label: str) -> str | int:
+    """Read UTF-8 (optional BOM) text file safely, returning exit code 2 on I/O or decode errors."""
+    target = Path(raw_target)
+    try:
+        st = target.stat()
+        if stat.S_ISDIR(st.st_mode):
+            sys.stderr.write(
+                f"Error: {label} path is a directory, expected a file: {raw_target}\n"
+            )
+            return 2
+        return target.read_text(encoding="utf-8-sig")
+    except FileNotFoundError:
+        sys.stderr.write(f"Error: {label} file not found: {raw_target}\n")
+        return 2
+    except (OSError, UnicodeDecodeError, ValueError) as err:
+        sys.stderr.write(
+            f"Error: Failed to read {label.lower()} file '{raw_target}': {err}\n"
+        )
+        return 2
+
+
 def _read_contract_input(file_path: str | Path) -> str | int:
     """Read contract Markdown text from file path or stdin ('-'), failing fast on errors."""
     raw_target = str(file_path)
     if raw_target == "-":
-        try:
-            return sys.stdin.read()
-        except (OSError, UnicodeDecodeError) as err:
-            sys.stderr.write(
-                f"Error: Failed to read contract content from stdin: {err}\n"
-            )
-            return 2
-
-    target = Path(raw_target)
-    if not target.exists():
-        sys.stderr.write(f"Error: Contract file not found: {raw_target}\n")
-        return 2
-    if target.is_dir():
-        sys.stderr.write(
-            f"Error: Contract path is a directory, expected a file: {raw_target}\n"
-        )
-        return 2
-    try:
-        return target.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError) as err:
-        sys.stderr.write(f"Error: Failed to read contract file '{raw_target}': {err}\n")
-        return 2
+        return _read_stdin_strict()
+    return _read_text_file(raw_target, label="Contract")
 
 
 def run_contract_check(
@@ -118,11 +145,14 @@ def run_contract_check(
     title: str | None = None,
     mode: str = "auto",
     output_format: str = "text",
+    diff_path: str | Path | None = None,
+    changed_files: Sequence[str] | None = None,
+    is_draft: bool = False,
 ) -> int:
-    """Validate an Issue or PR contract document and emit formatted output."""
+    """Validate an Issue, PR, or Review contract document and emit formatted output."""
     if contract_type not in _CONTRACT_TYPES:
         sys.stderr.write(
-            f"Error: Unsupported contract type '{contract_type}'. Must be 'issue' or 'pr'.\n"
+            f"Error: Unsupported contract type '{contract_type}'. Must be 'issue', 'pr', or 'review'.\n"
         )
         return 2
     if mode not in _CONTRACT_MODES:
@@ -136,16 +166,38 @@ def run_contract_check(
             f"Error: Unsupported output format '{output_format}'. Must be 'text' or 'json'.\n"
         )
         return 2
+    if contract_type != "pr" and (diff_path is not None or changed_files or is_draft):
+        sys.stderr.write(
+            "Error: --diff, --changed-file, and --draft are only supported with --type pr "
+            f"(got '{contract_type}').\n"
+        )
+        return 2
 
     loaded = _read_contract_input(file_path)
     if isinstance(loaded, int):
         return loaded
 
+    diff_text: str | None = None
+    if diff_path is not None:
+        loaded_diff = _read_text_file(str(diff_path), label="Diff")
+        if isinstance(loaded_diff, int):
+            return loaded_diff
+        diff_text = loaded_diff
+
     try:
         if contract_type == "issue":
             result = validate_issue_contract(loaded, title=title, mode=mode)
+        elif contract_type == "pr":
+            result = validate_pr_contract(
+                loaded,
+                title=title,
+                mode=mode,
+                is_draft=is_draft,
+                changed_files=tuple(changed_files) if changed_files is not None else None,
+                diff_text=diff_text,
+            )
         else:
-            result = validate_pr_contract(loaded, title=title, mode=mode)
+            result = validate_review_contract(loaded)
     except ValueError as err:
         sys.stderr.write(f"Error: {err}\n")
         return 2

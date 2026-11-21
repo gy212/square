@@ -945,6 +945,36 @@ class TestScanBudgetAndNestedClosure:
         assert len(vacuous) == 1
         assert "test_uncalled_nested_closure" in vacuous[0].message
 
+    @pytest.mark.parametrize(
+        "doc_expr,expected_warn",
+        [
+            ('Path("specs/packs/python_cli.md").read_text()', True),
+            ('(Path("specs") / "packs" / "python_cli.md").read_text()', True),
+            ('Path("specs/packs/nested/rules.md").read_text()', True),
+            ('Path("CLAUDE.md").read_text()', True),
+            ('Path("PROJECT.md").read_text()', True),
+            ('Path("specs/packs/python_cli.py").read_text()', False),
+            ('(tmp_path / "specs" / "packs" / "python_cli.md").read_text()', False),
+        ],
+    )
+    def test_raw_doc_assertion_nested_specs_claude_and_project_md(
+        self, doc_expr: str, expected_warn: bool
+    ) -> None:
+        """Direct reads of nested specs/**/*.md, CLAUDE.md, and PROJECT.md emit test_raw_doc_assertion."""
+        code = (
+            "from pathlib import Path\n"
+            "from app import run\n\n"
+            "def test_doc_read(tmp_path):\n"
+            f"    text = {doc_expr}\n"
+            "    assert run(text)\n"
+        )
+        mod = _create_module_context("tests/test_doc_check.py", "tests.test_doc_check", code)
+        ctx = ProjectContext(root_path=Path("."), modules={}, test_modules={"tests/test_doc_check.py": mod})
+        warns = [v for v in TestContractRule().check(ctx) if v.rule_name == "test_raw_doc_assertion"]
+        assert bool(warns) is expected_warn
+        if expected_warn:
+            assert warns[0].severity == Severity.WARNING
+
 
 class TestRuleConfigTogglesAndExternalBoundaries:
     """Verify RuleConfig boolean switches, external scanning boundaries, and false-positive fixes."""

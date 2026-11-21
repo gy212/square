@@ -773,3 +773,20 @@ class TestFailClosedMergeAndErrors:
         assert rep.p2_suggestions == ("`app/core.py#L1`：可提取公共常量",)
         assert "## 附：非阻断建议（P2）" in rep.markdown_output
         assert json.loads(rep.structured_payload_json)["p2_suggestions"] == ["`app/core.py#L1`：可提取公共常量"]
+
+    def test_llm_client_subclass_overriding_review_only_dispatches_to_review(self) -> None:
+        cfg = ReviewConfig(active_blades=(BladeType.ROOT_CAUSE,))
+        called: list[str] = []
+
+        class _ReviewOnlySubclass(LlmReviewClient):
+            def review(self, bundle: object) -> list[BladeResult]:
+                called.append("review")
+                return [BladeResult(BladeType.ROOT_CAUSE, True, 1.0, ("subclass review ok",), severity="NONE")]
+
+        rep = AdjudicationEngine(cfg, llm_client=_ReviewOnlySubclass(cfg)).adjudicate(
+            "常规优化", "diff --git a/app/core.py b/app/core.py\n+x = 1\n"
+        )
+        assert called == ["review"]
+        assert rep.verdict == Verdict.MERGE
+        assert rep.p2_suggestions == ()
+        assert rep.semantic_review_used is True
