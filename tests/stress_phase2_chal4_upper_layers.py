@@ -54,7 +54,9 @@ diff --git a/harness/rules/engine.py b/harness/rules/engine.py
 """
     report = engine.adjudicate(task_spec_1, diff_mixed)
     assert report.verdict == Verdict.REJECT_REFACTOR, f"Expected REJECT_REFACTOR, got {report.verdict}"
-    assert "### [P0-1] 修改超出已对齐的作用域范围" in report.markdown_output
+    assert "[P0] 修改超出已对齐的作用域范围" in report.markdown_output
+    assert "- **宏观驳回证据**：" in report.markdown_output
+    assert "## 2. 阻断问题清单" not in report.markdown_output
     assert any(b.blade == BladeType.ROOT_CAUSE and b.score == 0.0 for b in report.blade_evaluations)
     passed += 1
 
@@ -83,7 +85,8 @@ Task
 """
     report_out = engine.adjudicate(task_spec_1, diff_out_of_scope)
     assert report_out.verdict == Verdict.REJECT_REFACTOR
-    assert "### [P0-1]" in report_out.markdown_output
+    assert "- **宏观驳回证据**：" in report_out.markdown_output
+    assert "[P0]" in report_out.markdown_output
     passed += 1
 
     print(f"  Passed {passed}/3 Blade 1 scope scenarios.")

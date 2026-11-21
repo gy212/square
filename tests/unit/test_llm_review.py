@@ -18,6 +18,7 @@ import harness.adjudication.llm_client as llm_client_mod
 from harness.adjudication.llm_client import (
     LlmReviewClient,
     merge_blade_evaluations,
+    parse_semantic_review_payload,
     parse_semantic_review_response,
 )
 from harness.adjudication.prompt_bundle import build_review_prompt_bundle
@@ -727,3 +728,48 @@ class TestFailClosedMergeAndErrors:
             parse_semantic_review_response(
                 json.dumps({"blades": [{"blade": "root_cause", "passed": False}]})
             )
+
+    def test_llm_p2_suggestions_and_generic_system_prompt(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("OPENAI_API_KEY", "sk-p2-test-key")
+        cfg = ReviewConfig(
+            active_blades=(BladeType.ROOT_CAUSE, BladeType.EVOLUTION_THOROUGHNESS),
+            llm_provider="openai",
+            llm_model="gpt-4o",
+        )
+        bundle = build_review_prompt_bundle(
+            task_spec="常规优化",
+            pr_diff="diff --git a/app/core.py b/app/core.py\n+x = 1\n",
+            baseline=BaselineModeler(cfg).model_baseline("常规优化"),
+            det_blades=(),
+            config=cfg,
+        )
+        assert "逐变更风险单元六维通用证伪" in bundle.system_prompt
+        assert "分阶段交付" in bundle.system_prompt and "p2_suggestions" in bundle.system_prompt
+        assert "shlex" not in bundle.system_prompt and "import/from/相对导入" not in bundle.system_prompt
+
+        blades_ok = [
+            {"blade": "root_cause", "passed": True, "severity": "NONE"},
+            {"blade": "evolution_thoroughness", "passed": True, "severity": "NONE"},
+        ]
+        parsed = parse_semantic_review_payload(
+            json.dumps({"blades": blades_ok, "p2_suggestions": ["`app/core.py#L1`：可改为具名常量", "  "]}),
+            active_blades=cfg.active_blades,
+        )
+        assert parsed.p2_suggestions == ("`app/core.py#L1`：可改为具名常量",)
+        with pytest.raises(AdjudicationError, match="p2_suggestions"):
+            parse_semantic_review_payload(json.dumps({"blades": [], "p2_suggestions": "bad"}))
+
+        body = json.dumps({"blades": blades_ok, "p2_suggestions": ["`app/core.py#L1`：可提取公共常量"]})
+        client = LlmReviewClient(
+            cfg,
+            transport=lambda req, timeout: json.dumps({"choices": [{"message": {"content": body}}]}),
+        )
+        rep = AdjudicationEngine(cfg, llm_client=client).adjudicate(
+            "常规优化", "diff --git a/app/core.py b/app/core.py\n+x = 1\n"
+        )
+        assert rep.verdict == Verdict.MERGE
+        assert rep.p2_suggestions == ("`app/core.py#L1`：可提取公共常量",)
+        assert "## 附：非阻断建议（P2）" in rep.markdown_output
+        assert json.loads(rep.structured_payload_json)["p2_suggestions"] == ["`app/core.py#L1`：可提取公共常量"]

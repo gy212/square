@@ -44,8 +44,12 @@ Fix core bug
 """
     engine = AdjudicationEngine()
     report = engine.adjudicate(task_spec, diff)
-    assert "### [P0-1] 修改超出已对齐的作用域范围" in report.markdown_output
     assert report.verdict == Verdict.REJECT_REFACTOR
+    assert "[P0] 修改超出已对齐的作用域范围" in report.markdown_output
+    assert "- **宏观驳回证据**：" in report.markdown_output
+    assert "`harness/outside/evil.py`" in report.markdown_output
+    assert "## 2. 阻断问题清单" not in report.markdown_output
+    assert "## 3. 复审验收标准" in report.markdown_output
 
 
 def test_match_case_hardcoding_evasion(tmp_path: Path) -> None:

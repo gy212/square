@@ -64,9 +64,10 @@ class TestDomainEnums:
         expected = {
             "REJECT_REFACTOR": "reject_refactor",
             "HOLD": "hold",
+            "COMMENT": "comment",
             "MERGE": "merge",
         }
-        assert len(Verdict) == 3
+        assert len(Verdict) == 4
         for name, value in expected.items():
             assert Verdict[name].value == value
 

@@ -708,17 +708,26 @@ def test_t2_f5_bva_command_with_no_decision_value(
 def test_t2_f5_bva_post_verification_extra_read(
     harness_api: Any,
 ) -> None:
-    """F5.BVA.4: Intercepts unprompted file re-read immediately following a passing targeted test."""
-    interceptor_cls = harness_api.command_interceptor_cls
-    interceptor = interceptor_cls()
-    ctx = ExecutionContext(
+    """F5.BVA.4: Allows legitimate post-test source reads while still blocking duplicate reruns & hashes."""
+    interceptor = harness_api.command_interceptor_cls()
+    read_ctx = ExecutionContext(
         command="cat harness/config/loader.py",
         working_dir=str(_REPO_ROOT),
         modified_files=(),
         history_commands=("pytest tests/unit/test_config.py",),
     )
-    res = interceptor.intercept(ctx.command, ctx)
-    assert res.status in (GateStatus.INTERCEPT_WITH_QUESTION, GateStatus.BLOCK)
+    read_res = interceptor.intercept(read_ctx.command, read_ctx)
+    assert read_res.status in (GateStatus.ALLOW, GateStatus.FAST_PATH)
+
+    dup_ctx = ExecutionContext(
+        command="pytest tests/unit/test_config.py",
+        working_dir=str(_REPO_ROOT),
+        modified_files=(),
+        history_commands=("pytest tests/unit/test_config.py",),
+    )
+    dup_res = interceptor.intercept(dup_ctx.command, dup_ctx)
+    assert dup_res.status == GateStatus.INTERCEPT_WITH_QUESTION
+    assert dup_res.matched_rule == "duplicate_verification_check"
 
 
 def test_t2_f5_bva_boundary_between_real_and_hypothetical(
@@ -766,13 +775,21 @@ def test_t2_f5_bva_boundary_between_real_and_hypothetical(
     assert focused_res.status in (GateStatus.ALLOW, GateStatus.FAST_PATH)
     assert focused_res.question is None
 
-    blind_read_ctx = ExecutionContext(
+    source_read_ctx = ExecutionContext(
         command="cat harness/config/loader.py",
         working_dir=str(_REPO_ROOT),
         modified_files=(),
         history_commands=("pytest tests/unit/test_config.py -k test_empty",),
     )
-    blind_res = interceptor.intercept(blind_read_ctx.command, blind_read_ctx)
-    assert blind_res.status == GateStatus.INTERCEPT_WITH_QUESTION
-    assert blind_res.matched_rule == "post_verification_extra_read"
-    assert blind_res.motivation == BadMotivationType.DEFENSIVE_ANXIETY
+    assert interceptor.intercept(source_read_ctx.command, source_read_ctx).status == GateStatus.ALLOW
+
+    hash_ctx = ExecutionContext(
+        command="sha256sum harness/config/loader.py",
+        working_dir=str(_REPO_ROOT),
+        modified_files=(),
+        history_commands=("pytest tests/unit/test_config.py -k test_empty",),
+    )
+    hash_res = interceptor.intercept(hash_ctx.command, hash_ctx)
+    assert hash_res.status == GateStatus.INTERCEPT_WITH_QUESTION
+    assert hash_res.matched_rule == "purposeless_hash_check"
+    assert hash_res.motivation == BadMotivationType.DEFENSIVE_ANXIETY

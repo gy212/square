@@ -11,6 +11,7 @@ This module implements boundary value analysis (BVA) and corner case tests for:
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any, Dict
 
@@ -21,7 +22,13 @@ from harness.adjudication.contract_parser import (
     extract_comparison_rows,
     extract_contract_field,
     validate_issue_title,
+    validate_pr_title,
 )
+from harness.adjudication.contract_validator import (
+    validate_issue_contract,
+    validate_pr_contract,
+)
+from harness.cli.entrypoint import main as cli_main
 from harness.foundation.types import (
     BadMotivationType,
     ExecutionContext,
@@ -507,17 +514,19 @@ def test_t2_f9_bva_replaced_test_omits_reason(
 
 
 def test_t2_f10_bva_issue_title_exactly_35_chars() -> None:
-    """F10.BVA.1: Issue title format validation accepts title with length exactly 35 characters."""
-    title_35 = "bug(rules): 修复直拳肘角判定标准未统一导致同级动作误报问题"
-    assert len(title_35) == 35
-    assert validate_issue_title(title_35) is True
+    """F10.BVA.1: Issue and PR title validators accept description body of exactly 35 characters."""
+    body_35 = "甲" * 35
+    assert len(body_35) == 35
+    assert validate_issue_title(f"bug(adjudication/contract_validator): {body_35}") is True
+    assert validate_pr_title(f"refactor(adjudication/contract_validator): {body_35} (#123, 1/2)") is True
 
 
 def test_t2_f10_bva_issue_title_36_chars() -> None:
-    """F10.BVA.2: Issue title format validation rejects title with length exactly 36 characters."""
-    title_36 = "bug(rules): 修复直拳肘角判定标准未统一导致同级动作误报与漏判"
-    assert len(title_36) == 36
-    assert validate_issue_title(title_36) is False
+    """F10.BVA.2: Issue and PR title validators reject description body of 36 characters."""
+    body_36 = "甲" * 36
+    assert len(body_36) == 36
+    assert validate_issue_title(f"bug(rules): {body_36}") is False
+    assert validate_pr_title(f"refactor(rules): {body_36} (#123, 1/2)") is False
 
 
 def test_t2_f10_bva_missing_single_table_cell() -> None:
@@ -606,3 +615,65 @@ def test_t2_f10_bva_review_verdict_on_line_4(
     assert "前 3 行未包含明确的评审结论标识" in str(exc_info.value) or "评审结论" in str(
         exc_info.value
     )
+
+
+def test_t2_f10_bva_staged_delivery_and_contract_check_cli(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """F10.BVA.6: Staged PR with tracking Issue passes adjudication & contract-check; missing tracking/Draft fails."""
+    staged_pr = (
+        "# refactor(config): 分阶段收口配置解析 (#12, 1/2)\n\n"
+        "## 摘要\n\n完成配置解析第一阶段闭环。\n\n"
+        "- **关联事项**：关联 #12\n"
+        "- **交付范围**：`分阶段交付 (1/2)`\n"
+        "- **PR 状态**：`Ready`\n\n"
+        "## 1. 架构变更与清理\n\n"
+        "- **根因修改位置**：`harness/config/loader.py`\n"
+        "- **同级场景覆盖**：YAML、JSON\n"
+        "- **已移除旧路径**：无\n"
+        "- **未覆盖项与保留分支**：暂未覆盖 TOML 入口，后续跟踪 #43。\n\n"
+        "## 2. 变更前后行为对照\n\n"
+        "| 验证场景 | 变更前表现 | 变更后表现 |\n"
+        "| :--- | :--- | :--- |\n"
+        "| **触发场景**：空 YAML | 抛错 | 返回默认配置 |\n\n"
+        "## 3. 测试与验证说明\n\n"
+        "- **新增与更新测试**：`tests/unit/test_config.py`\n"
+        "- **变更测试断言说明**：无\n"
+        "- **最小验证命令**：`pytest tests/unit/test_config.py -q`\n"
+    )
+    diff = "diff --git a/harness/config/loader.py b/harness/config/loader.py\n+def ok(): return 1\n"
+    engine = AdjudicationEngine()
+    assert engine.adjudicate(staged_pr, diff).verdict == Verdict.MERGE
+    assert validate_pr_contract(staged_pr).valid is True
+
+    no_track_pr = staged_pr.replace("后续跟踪 #43", "后续再补")
+    assert engine.adjudicate(no_track_pr, diff).verdict == Verdict.REJECT_REFACTOR
+    assert "staged_tracking_missing" in {i.code for i in validate_pr_contract(no_track_pr).issues}
+
+    full_evasive_pr = staged_pr.replace("`分阶段交付 (1/2)`", "`全量交付`")
+    assert engine.adjudicate(full_evasive_pr, diff).verdict == Verdict.REJECT_REFACTOR
+
+    wip_bad_pr = staged_pr.replace("`分阶段交付 (1/2)`", "WIP 草稿")
+    assert "draft_mismatch" in {i.code for i in validate_pr_contract(wip_bad_pr).issues}
+    assert validate_pr_contract(wip_bad_pr.replace("`Ready`", "`Draft`")).valid is True
+
+    pr_file = tmp_path / "pr_staged.md"
+    pr_file.write_text(staged_pr, encoding="utf-8")
+    assert cli_main(["contract-check", "--type", "pr", str(pr_file), "--format", "json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["valid"] is True and payload["mode"] == "standard"
+
+    bad_issue_file = tmp_path / "bad_issue.md"
+    bad_issue_file.write_text(
+        "# bug(cli): 残留注释\n\n<!-- 未移除注释 -->\n## 摘要\n\n<待填写>\n",
+        encoding="utf-8",
+    )
+    assert cli_main(["contract-check", "--type", "issue", str(bad_issue_file), "--format", "json"]) == 1
+    bad_payload = json.loads(capsys.readouterr().out)
+    assert bad_payload["valid"] is False
+    assert {"html_comment", "placeholder", "missing_section"} <= {
+        item["code"] for item in bad_payload["issues"]
+    }
+    assert validate_issue_contract(bad_issue_file.read_text(encoding="utf-8")).valid is False
+    assert cli_main(["contract-check", "--type", "pr", str(tmp_path / "missing.md")]) == 2

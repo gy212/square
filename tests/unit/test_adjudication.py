@@ -17,6 +17,7 @@ from harness.adjudication.contract_parser import (
     is_none_declaration,
     path_matches_scope,
     strip_contract_field,
+    validate_issue_title,
     validate_pr_title,
 )
 from harness.adjudication.diff_inspector import (
@@ -33,7 +34,7 @@ from harness.adjudication.surgical_blades import (
 )
 from harness.config.schema import ReviewConfig
 from harness.foundation.exceptions import AdjudicationError
-from harness.foundation.types import Verdict
+from harness.foundation.types import ReviewContext, Verdict
 
 
 def _blade_by_type(results: list[BladeResult], blade: BladeType) -> BladeResult:
@@ -296,17 +297,54 @@ class TestInvertedPyramidFormatter:
             fatal_cause="[P0] 在消费端打补丁掩盖缺陷",
         )
         lines = [line.strip() for line in report.strip().splitlines() if line.strip()]
-        assert len(lines) >= 3
+        assert len(lines) >= 4
         assert lines[0] == "# PR 审查报告"
         assert lines[1] == "- **评审结论**：`驳回重构`"
         assert lines[2] == "- **核心结论**：[P0] 在消费端打补丁掩盖缺陷"
+        assert lines[3] == "- **核心整改方向**：回到数据源头根治"
         assert "## 1. 架构与路线评审" in report
         assert "| 评审维度 | 当前方案缺陷 | 建议重构方案 |" in report
-        assert "## 2. 阻断问题清单" in report
-        assert "### [P0-1]" in report
-        assert "- **代码位置**：`ui/view.py`" in report
+        assert "- **宏观驳回证据**：" in report
+        assert "- **更简等价方案**：" in report
+        assert "- **原方案演进与缺陷代价**：Downstream fix" in report
+        assert "- **涉及路径**：`ui/view.py`" in report
+        assert "## 2. 阻断问题清单" not in report
+        assert "待整改模块核心变更点" not in report
+        assert "复现对比" not in report
+        assert "测试缺口" not in report
         assert "## 3. 复审验收标准" in report
         assert "- [ ] **" in report
+
+    def test_formatter_comment_and_merge_p2_suggestions(self) -> None:
+        formatter = InvertedPyramidFormatter()
+        pass_blades = [BladeResult(blade=BladeType.ROOT_CAUSE, passed=True, score=1.0)]
+
+        merge_no_p2 = formatter.format(
+            task_spec="任务", pr_diff="diff --git a/a.py b/a.py\n+x=1\n",
+            baseline=None, blade_evaluations=pass_blades,
+            verdict=Verdict.MERGE, fatal_cause="全部通过",
+        )
+        assert "## 附：非阻断建议（P2）" not in merge_no_p2
+
+        merge_with_p2 = formatter.format(
+            task_spec="任务", pr_diff="diff --git a/a.py b/a.py\n+x=1\n",
+            baseline=None, blade_evaluations=pass_blades,
+            verdict=Verdict.MERGE, fatal_cause="全部通过",
+            p2_suggestions=("`harness/a.py#L10`：可抽离重复常量",),
+        )
+        assert "## 附：非阻断建议（P2）" in merge_with_p2
+        assert "`harness/a.py#L10`：可抽离重复常量" in merge_with_p2
+        assert "file:///" not in merge_with_p2
+
+        comment_rep = formatter.format(
+            task_spec="任务", pr_diff="diff --git a/a.py b/a.py\n+x=1\n",
+            baseline=None, blade_evaluations=pass_blades,
+            verdict=Verdict.COMMENT, fatal_cause="Draft 预审通过",
+        )
+        assert "- **评审结论**：`早期意见`" in comment_rep
+        assert "## 1. 架构与路线评审" in comment_rep
+        assert "## 2. 阻断问题清单" not in comment_rep
+        assert "## 3. 复审验收标准" not in comment_rep
 
 
 class TestAdjudicationEngine:
@@ -531,18 +569,40 @@ class TestAdjudicationEngine:
             pr_diff=multi_diff,
             baseline=None,
             blade_evaluations=blades,
-            verdict=Verdict.REJECT_REFACTOR,
+            verdict=Verdict.HOLD,
             fatal_cause="存在阻断项",
         )
         assert "- **代码位置**：`d_ui/view.py`" in report
-        assert "- **代码位置**：待整改模块核心变更点" in report
+        assert "待整改模块核心变更点" not in report
         assert "`a.py`" not in report and "`b.py`" not in report
+
+        reject_report = InvertedPyramidFormatter().format(
+            task_spec="多文件重构",
+            pr_diff=multi_diff,
+            baseline=None,
+            blade_evaluations=blades,
+            verdict=Verdict.REJECT_REFACTOR,
+            fatal_cause="存在阻断项",
+        )
+        assert "- **涉及路径**：`d_ui/view.py`" in reject_report
+        assert "## 2. 阻断问题清单" not in reject_report
+        assert "待整改模块核心变更点" not in reject_report
+        assert "`a.py`" not in reject_report and "`b.py`" not in reject_report
 
     @pytest.mark.parametrize(
         ("title", "expected"),
         [
-            ("fix(cli): CLI 检查入口统一复用默认规则集", True),
+            ("feat(cli): CLI 检查入口统一复用默认规则集", True),
             ("fix(rules): `TestRule` 放行星号解包断言", True),
+            ("refactor(adjudication/contract_validator): " + "甲" * 35 + " (#123, 1/2)", True),
+            ("perf(adjudication/contract_validator): " + "甲" * 36 + " (#123, 1/2)", False),
+            ("docs(specs): 统一规范文档与样例包结构 (#45, 2/2)", True),
+            ("test(adjudication): 补齐分阶段交付校验测试", True),
+            ("chore(config): 调整门禁阈值配置", True),
+            ("bug(cli): PR 不允许使用 bug 前缀", False),
+            ("feat(cli): 分阶段序号越界非法 (#12, 3/2)", False),
+            ("feat(cli): 分阶段序号为零非法 (#12, 0/2)", False),
+            ("feat(cli): (#12, 1/2)", False),
             ("fix(cli): English only summary", False),
             ("fix(cli):    ", False),
             ("fix(cli): \n换行标题", False),
@@ -550,6 +610,54 @@ class TestAdjudicationEngine:
     )
     def test_pr_title_validation(self, title: str, expected: bool) -> None:
         assert validate_pr_title(title) is expected
+
+    @pytest.mark.parametrize(
+        ("title", "expected"),
+        [
+            ("bug(rules): 目录忽略匹配误用绝对路径导致扫描漏检", True),
+            ("feat(cli): 新增契约校验命令", True),
+            ("refactor(adjudication/contract_validator): " + "乙" * 35, True),
+            ("refactor(adjudication/contract_validator): " + "乙" * 36, False),
+            ("perf(ast): 优化符号索引缓存命中率", True),
+            ("docs(specs): 精简常驻规范契约说明", True),
+            ("test(rules): 补充路径坐标系边界回归测试", True),
+            ("chore(repo): 更新仓库门禁配置", True),
+            ("fix(cli): Issue 应使用 bug 而非 fix", False),
+        ],
+    )
+    def test_issue_title_validation(self, title: str, expected: bool) -> None:
+        assert validate_issue_title(title) is expected
+
+    def test_staged_delivery_and_draft_comment_semantics(self) -> None:
+        engine = AdjudicationEngine()
+        diff = "diff --git a/harness/config/loader.py b/harness/config/loader.py\n+def ok(): return 1\n"
+
+        staged_with_tracking = (
+            "# refactor(config): 分阶段迁移配置加载 (#12, 1/2)\n\n"
+            "## 摘要\n\n完成第一阶段配置加载。\n\n"
+            "- **交付范围**：`分阶段交付 (1/2)`\n\n"
+            "## 1. 架构变更与清理\n\n"
+            "- **根因修改位置**：`harness/config/loader.py`\n"
+            "- **同级场景覆盖**：YAML、JSON\n"
+            "- **已移除旧路径**：无\n"
+            "- **未覆盖项与保留分支**：暂未覆盖 TOML 入口，后续见 #43 退场。\n"
+        )
+        rep_ok = engine.adjudicate(staged_with_tracking, diff)
+        assert rep_ok.verdict == Verdict.MERGE
+
+        staged_no_tracking = staged_with_tracking.replace("后续见 #43 退场", "后续再补")
+        assert engine.adjudicate(staged_no_tracking, diff).verdict == Verdict.REJECT_REFACTOR
+
+        full_with_uncovered = staged_with_tracking.replace("`分阶段交付 (1/2)`", "`全量交付`")
+        assert engine.adjudicate(full_with_uncovered, diff).verdict == Verdict.REJECT_REFACTOR
+
+        draft_ctx = ReviewContext(pr_id="draft-1", task_spec=staged_with_tracking, pr_diff=diff, is_draft=True)
+        draft_clean = engine.adjudicate(staged_with_tracking, diff, context=draft_ctx)
+        assert draft_clean.verdict == Verdict.COMMENT
+        assert "`早期意见`" in draft_clean.markdown_output
+
+        draft_p0 = engine.adjudicate(staged_no_tracking, diff, context=draft_ctx)
+        assert draft_p0.verdict == Verdict.REJECT_REFACTOR
 
     def test_segment_glob_and_self_hosting_literals(self) -> None:
         assert path_matches_scope("harness/cli/entrypoint.py", "harness/*.py") is False

@@ -365,17 +365,20 @@ class TestInvertedPyramidTopThreeLines:
     """Format assertions: top 3 lines must strictly be title, verdict, fatal cause."""
 
     @pytest.mark.parametrize(
-        "verdict", [Verdict.REJECT_REFACTOR, Verdict.HOLD, Verdict.MERGE]
+        "verdict",
+        [Verdict.REJECT_REFACTOR, Verdict.HOLD, Verdict.COMMENT, Verdict.MERGE],
     )
     def test_top_three_lines_exact_format(self, verdict: Verdict) -> None:
         formatter = InvertedPyramidFormatter()
+        is_passing = verdict in (Verdict.MERGE, Verdict.COMMENT)
         blades = [
             BladeResult(
                 blade=BladeType.ROOT_CAUSE,
-                passed=(verdict == Verdict.MERGE),
-                score=1.0 if verdict == Verdict.MERGE else 0.0,
-                observations=(),
-                fatal_cause="数据源头缺失兜底" if verdict != Verdict.MERGE else None,
+                passed=is_passing,
+                score=1.0 if is_passing else 0.0,
+                observations=("数据源头未收口至公共层",) if not is_passing else (),
+                fatal_cause="数据源头缺失兜底" if not is_passing else None,
+                remediation="在公共源头统一校验" if not is_passing else None,
             )
         ]
         output = formatter.format(
@@ -390,19 +393,54 @@ class TestInvertedPyramidTopThreeLines:
         assert len(lines) >= 3
         assert lines[0] == "# PR 审查报告"
         assert lines[1].startswith("- **评审结论**：")
-        if verdict == Verdict.REJECT_REFACTOR:
-            assert "`驳回重构`" in lines[1]
-        elif verdict == Verdict.HOLD:
-            assert "`暂缓合并`" in lines[1]
-        else:
-            assert "`准予合并`" in lines[1]
+        expected_label = {
+            Verdict.REJECT_REFACTOR: "`驳回重构`",
+            Verdict.HOLD: "`暂缓合并`",
+            Verdict.COMMENT: "`早期意见`",
+            Verdict.MERGE: "`准予合并`",
+        }[verdict]
+        assert expected_label in lines[1]
         assert lines[2] == "- **核心结论**：核心致命因果链点破"
         assert "## 1. 架构与路线评审" in output
-        if verdict == Verdict.MERGE:
-            assert "## 2. 阻断问题清单" not in output
-        else:
+        assert "file:///" not in output
+        assert "待整改模块核心变更点" not in output
+
+        if verdict == Verdict.HOLD:
             assert "## 2. 阻断问题清单" in output
             assert "## 3. 复审验收标准" in output
+        elif verdict == Verdict.REJECT_REFACTOR:
+            assert "- **宏观驳回证据**：" in output
+            assert "## 2. 阻断问题清单" not in output
+            assert "## 3. 复审验收标准" in output
+            assert "复现对比" not in output
+            assert "测试缺口" not in output
+        else:
+            assert "## 2. 阻断问题清单" not in output
+            assert "## 3. 复审验收标准" not in output
+
+    def test_formatter_strips_file_uri_links(self) -> None:
+        formatter = InvertedPyramidFormatter()
+        blades = [
+            BladeResult(
+                blade=BladeType.ROOT_CAUSE,
+                passed=False,
+                score=0.5,
+                observations=("见 [loader.py](file:///home/square/harness/config/loader.py)",),
+                fatal_cause="[P1] 引用了 file:///home/square/harness/config/loader.py",
+                remediation="改为相对路径 harness/config/loader.py",
+                severity="P1",
+            )
+        ]
+        out = formatter.format(
+            task_spec="路径格式校验",
+            pr_diff="diff --git a/harness/config/loader.py b/harness/config/loader.py\n+x=1\n",
+            baseline=None,
+            blade_evaluations=blades,
+            verdict=Verdict.HOLD,
+            fatal_cause="[P1] 绝对文件链接污染",
+        )
+        assert "file:///" not in out
+        assert "harness/config/loader.py" in out
 
 
 class TestAdversarialEdgeCases:

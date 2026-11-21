@@ -21,6 +21,7 @@ from harness.foundation.exceptions import (
     ConfigurationError,
 )
 from harness.foundation.types import (
+    AdjudicationReport,
     AntiPatternCase,
     BadMotivationType,
     ReviewContext,
@@ -240,6 +241,42 @@ def _resolve_engine_use_llm(
     return True if use_llm else None
 
 
+def _render_review_report(report: AdjudicationReport, output_format: str) -> str:
+    """Render report in JSON or Markdown while preserving p2_suggestions passthrough."""
+    if output_format == "json":
+        raw_json = report.structured_payload_json
+        if not raw_json:
+            return json.dumps(
+                {
+                    "verdict": report.verdict.value,
+                    "fatal_cause": report.fatal_cause,
+                    "p2_suggestions": list(report.p2_suggestions),
+                },
+                indent=2,
+                ensure_ascii=False,
+            )
+        if not report.p2_suggestions:
+            return raw_json
+        try:
+            payload = json.loads(raw_json)
+        except json.JSONDecodeError:
+            return raw_json
+        if isinstance(payload, dict) and not payload.get("p2_suggestions"):
+            payload["p2_suggestions"] = list(report.p2_suggestions)
+            return json.dumps(payload, indent=2, ensure_ascii=False)
+        return raw_json
+
+    rendered = report.markdown_output
+    if (
+        report.verdict == Verdict.MERGE
+        and report.p2_suggestions
+        and "非阻断建议" not in rendered
+    ):
+        items = "\n".join(f"- {item}" for item in report.p2_suggestions)
+        rendered = f"{rendered.rstrip()}\n\n## 附：非阻断建议（P2）\n\n{items}\n"
+    return rendered
+
+
 def _execute_and_render_review(
     *,
     task_content: str,
@@ -255,6 +292,7 @@ def _execute_and_render_review(
     discovered_llm_provider: str | None,
     output_format: str,
     output: str | None,
+    is_draft: bool = False,
 ) -> int:
     """Run adjudication engine with injected cases, emit report, and write output file."""
     base_dir = effective_repo_root or Path.cwd()
@@ -271,6 +309,7 @@ def _execute_and_render_review(
             repo_root=str(effective_repo_root) if effective_repo_root is not None else None,
             injected_cases=injected_cases,
             few_shot_prompt=few_shot_prompt,
+            is_draft=is_draft,
         )
         engine = AdjudicationEngine(effective_config)
         use_llm_flag = _resolve_engine_use_llm(
@@ -310,10 +349,8 @@ def _execute_and_render_review(
             )
         else:
             rendered = report.prompt_bundle_markdown
-    elif output_format == "json":
-        rendered = report.structured_payload_json
     else:
-        rendered = report.markdown_output
+        rendered = _render_review_report(report, output_format)
 
     sys.stdout.write(rendered if rendered.endswith("\n") else rendered + "\n")
     if output:
@@ -325,7 +362,7 @@ def _execute_and_render_review(
 
     if emit_prompt:
         return 0
-    return 0 if report.verdict == Verdict.MERGE else 1
+    return 0 if report.verdict in (Verdict.MERGE, Verdict.COMMENT) else 1
 
 
 def run_review(
@@ -345,6 +382,7 @@ def run_review(
     cases_db: str | None = None,
     output: str | None = None,
     config_path: str | Path | None = None,
+    is_draft: bool = False,
 ) -> int:
     """Execute repository-grounded review, prompt export, and case injection."""
     resolved = _resolve_review_inputs(
@@ -415,6 +453,7 @@ def run_review(
         discovered_llm_provider=discovered_llm_provider,
         output_format=output_format,
         output=output,
+        is_draft=is_draft,
     )
 
 

@@ -14,10 +14,11 @@ from harness.adjudication.contract_parser import (
     extract_contract_items,
     extract_scope_paths,
     is_none_declaration,
+    parse_pr_contract,
     strip_html_comments,
 )
 from harness.adjudication.diff_inspector import split_diff_blocks
-from harness.adjudication.formatter import InvertedPyramidFormatter
+from harness.adjudication.formatter import InvertedPyramidFormatter, normalize_p2_suggestions
 from harness.adjudication.llm_client import LlmReviewClient, merge_blade_evaluations
 from harness.adjudication.prompt_bundle import build_review_prompt_bundle
 from harness.adjudication.repo_audit import RepoAuditFacts, collect_repo_audit_facts
@@ -28,6 +29,7 @@ from harness.foundation.types import (
     AdjudicationReport,
     BladeResult,
     ReviewContext,
+    Severity,
     Verdict,
     resolve_blade_severity,
 )
@@ -140,11 +142,10 @@ class BaselineModeler:
                 if "同级场景" in scenario_col:
                     sibling_scenarios.append(scenario_col.replace("*", "").strip())
 
-        has_retained_diff, raw_retained = extract_contract_field(
-            cleaned_spec, "未覆盖项与保留分支"
-        )
-        if has_retained_diff:
-            if not raw_retained.strip() or any(
+        pr_meta = parse_pr_contract(cleaned_spec)
+        if pr_meta.has_uncovered_field:
+            raw_retained = pr_meta.uncovered_raw
+            has_evasive = any(
                 ev in raw_retained
                 for ev in (
                     "部分场景待后续补充",
@@ -153,7 +154,13 @@ class BaselineModeler:
                     "待后续补充",
                     "后续再补",
                 )
-            ):
+            )
+            if not raw_retained.strip():
+                defects.append("PR 未覆盖项与保留分支说明存在逃避或未闭环描述")
+            elif pr_meta.is_staged:
+                if not is_none_declaration(raw_retained) and not pr_meta.has_tracking_issue:
+                    defects.append("PR 未覆盖项与保留分支说明存在逃避或未闭环描述")
+            elif has_evasive:
                 defects.append("PR 未覆盖项与保留分支说明存在逃避或未闭环描述")
 
         if any(kw in cleaned_spec for kw in ("熔断停手", "stop-loss", "止损")):
@@ -237,9 +244,30 @@ class AdjudicationEngine:
         self._evaluator = SurgicalBladesEvaluator(self._config)
         self._formatter = InvertedPyramidFormatter()
 
-    def _deduce_verdict(self, blade_evaluations: list[BladeResult]) -> tuple[Verdict, str]:
-        """Deduce final Verdict and headline fatal cause respecting strictness."""
+    def _deduce_verdict(
+        self,
+        blade_evaluations: list[BladeResult],
+        *,
+        is_draft: bool = False,
+    ) -> tuple[Verdict, str]:
+        """Deduce final Verdict and headline fatal cause respecting strictness and Draft mode."""
         failing = [b for b in blade_evaluations if not b.passed]
+        if is_draft:
+            if not failing:
+                return (
+                    Verdict.COMMENT,
+                    "Draft PR 架构方向预审通过，当前未发现明显方向性或结构偏差",
+                )
+            if self._config.strictness != "lenient":
+                p0_failures = [b for b in failing if resolve_blade_severity(b) == "P0"]
+                if p0_failures:
+                    return Verdict.REJECT_REFACTOR, (
+                        p0_failures[0].fatal_cause or "违反核心架构契约"
+                    )
+            return Verdict.COMMENT, (
+                failing[0].fatal_cause or "Draft PR 早期风险提示：存在待完善项"
+            )
+
         if not failing:
             return Verdict.MERGE, "启用维度审查全部通过，方案切中本质并已完整闭环"
 
@@ -259,6 +287,23 @@ class AdjudicationEngine:
             p1_failures[0].fatal_cause or "存在待补充的同级场景验证或契约待完善项"
         )
 
+    @staticmethod
+    def _collect_p2_suggestions(
+        llm_p2: tuple[str, ...],
+        final_blades: list[BladeResult],
+        repo_facts: RepoAuditFacts | None,
+    ) -> tuple[str, ...]:
+        """Aggregate deduplicated non-blocking P2 suggestions from LLM, warnings, and soft notes."""
+        items: list[str] = list(llm_p2)
+        if repo_facts is not None:
+            for viol in repo_facts.incremental_violations:
+                if viol.severity in (Severity.WARNING, Severity.INFO):
+                    items.append(f"`{viol.path}:{viol.lineno}` [{viol.rule_name}] {viol.message}")
+        for blade in final_blades:
+            if blade.passed and blade.score < 1.0 and len(blade.observations) > 1:
+                items.extend(blade.observations[1:])
+        return normalize_p2_suggestions(items)
+
     def _resolve_llm_client(self, use_llm: bool | None) -> LlmReviewClient | None:
         """Determine whether to invoke semantic LLM review and return the client."""
         if use_llm is False:
@@ -272,6 +317,30 @@ class AdjudicationEngine:
                 "Semantic LLM review requested (use_llm=True), but no llm_provider or llm_client is configured"
             )
         return None
+
+    def _run_semantic_review(
+        self,
+        det_blades: list[BladeResult],
+        prompt_bundle: Any,
+        use_llm: bool | None,
+    ) -> tuple[list[BladeResult], tuple[str, ...], bool]:
+        """Run optional semantic LLM review and merge results Fail-Closed."""
+        client = self._resolve_llm_client(use_llm)
+        if client is None:
+            return list(det_blades), (), False
+        if isinstance(client, LlmReviewClient):
+            llm_payload = client.review_payload(prompt_bundle)
+            llm_blades = list(llm_payload.blades)
+            llm_p2 = llm_payload.p2_suggestions
+        else:
+            llm_blades = client.review(prompt_bundle)
+            llm_p2 = ()
+        merged = list(
+            merge_blade_evaluations(
+                det_blades, llm_blades, strictness=self._config.strictness
+            )
+        )
+        return merged, llm_p2, True
 
     def adjudicate(
         self,
@@ -314,55 +383,37 @@ class AdjudicationEngine:
             config=self._config,
             context=context,
             repo_facts=repo_facts,
+            repo_root=eff_repo_root,
+        )
+        final_blades, llm_p2, semantic_review_used = self._run_semantic_review(
+            det_blades, prompt_bundle, use_llm
         )
 
-        client = self._resolve_llm_client(use_llm)
-        semantic_review_used = False
-        if client is not None:
-            llm_blades = client.review(prompt_bundle)
-            final_blades = list(
-                merge_blade_evaluations(
-                    det_blades, llm_blades, strictness=self._config.strictness
-                )
-            )
-            semantic_review_used = True
-        else:
-            final_blades = list(det_blades)
-
-        verdict, fatal_cause = self._deduce_verdict(final_blades)
+        is_draft = (context is not None and context.is_draft) or parse_pr_contract(task_spec).is_draft
+        verdict, fatal_cause = self._deduce_verdict(final_blades, is_draft=is_draft)
+        p2_suggestions = self._collect_p2_suggestions(llm_p2, final_blades, repo_facts)
         created_at = datetime.now(timezone.utc).isoformat()
+        llm_provider = self._config.llm_provider if semantic_review_used else None
+        llm_model = self._config.llm_model if semantic_review_used else None
         markdown_output = self._formatter.format(
-            task_spec=task_spec,
-            pr_diff=pr_diff,
-            baseline=baseline,
-            blade_evaluations=final_blades,
-            verdict=verdict,
-            fatal_cause=fatal_cause,
+            task_spec=task_spec, pr_diff=pr_diff, baseline=baseline,
+            blade_evaluations=final_blades, verdict=verdict, fatal_cause=fatal_cause,
             enforce_inverted_pyramid=self._config.enforce_inverted_pyramid,
+            p2_suggestions=p2_suggestions,
         )
         structured_payload_json = self._formatter.format_json(
-            task_spec=task_spec,
-            pr_diff=pr_diff,
-            baseline=baseline,
-            blade_evaluations=final_blades,
-            verdict=verdict,
-            fatal_cause=fatal_cause,
-            repo_facts=repo_facts,
-            semantic_review_used=semantic_review_used,
-            llm_provider=self._config.llm_provider if semantic_review_used else None,
-            llm_model=self._config.llm_model if semantic_review_used else None,
-            created_at=created_at,
+            task_spec=task_spec, pr_diff=pr_diff, baseline=baseline,
+            blade_evaluations=final_blades, verdict=verdict, fatal_cause=fatal_cause,
+            repo_facts=repo_facts, semantic_review_used=semantic_review_used,
+            llm_provider=llm_provider, llm_model=llm_model,
+            created_at=created_at, p2_suggestions=p2_suggestions,
         )
-
         return AdjudicationReport(
-            verdict=verdict,
-            fatal_cause=fatal_cause,
-            blade_evaluations=tuple(final_blades),
-            markdown_output=markdown_output,
-            created_at=created_at,
+            verdict=verdict, fatal_cause=fatal_cause, blade_evaluations=tuple(final_blades),
+            markdown_output=markdown_output, created_at=created_at,
             prompt_bundle_markdown=prompt_bundle.markdown,
             structured_payload_json=structured_payload_json,
             semantic_review_used=semantic_review_used,
-            llm_provider=self._config.llm_provider if semantic_review_used else None,
-            llm_model=self._config.llm_model if semantic_review_used else None,
+            llm_provider=llm_provider, llm_model=llm_model,
+            p2_suggestions=p2_suggestions,
         )

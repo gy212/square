@@ -14,6 +14,7 @@ from harness.adjudication.contract_parser import (
     is_explicit_test_scope,
     is_none_declaration,
     is_test_file_path,
+    parse_pr_contract,
     path_matches_scope,
     strip_html_comments,
 )
@@ -455,12 +456,16 @@ class SurgicalBladesEvaluator:
                 BladeType.EVOLUTION_THOROUGHNESS, is_soft=True, default_level="P0",
                 observations=("PR 未覆盖项与保留分支说明存在逃避或未闭环描述",),
                 fatal_cause="PR 未覆盖项与保留分支说明存在逃避或未闭环描述",
-                remediation="完整闭环交付并明确说明所有已验证分支，禁止保留后续补充逃避项",
+                remediation="完整闭环交付；如为分阶段交付须声明分阶段交付并在未覆盖项中绑定跟踪 Issue（如 #42）",
             )
             if not soft_res.passed:
                 return soft_res
             soft_obs.extend(soft_res.observations)
             final_score = min(final_score, soft_res.score)
+
+        pr_meta = parse_pr_contract(task_spec)
+        if pr_meta.is_staged and pr_meta.has_tracking_issue:
+            soft_obs.append(f"分阶段交付已绑定跟踪 Issue（{', '.join(pr_meta.tracking_issues)}），演进边界透明")
 
         views = code_views if code_views is not None else extract_diff_code_views(blocks)
         if not views.has_code_additions and (views.has_code_deletions or views.has_deleted_file):

@@ -118,6 +118,9 @@ square case add \
   --guidance "内部状态应直接访问并 fail-fast"
 
 square case list
+
+# 8. 校验 Issue / PR 契约文档格式、必填章节与残留占位符（支持文件或 - 从 stdin 读取）
+square contract-check --type pr <PR文档路径或->
 ```
 
 运行测试（日常开发优先定向运行受影响的最小测试集）：

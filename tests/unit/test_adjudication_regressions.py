@@ -15,8 +15,15 @@ from harness.adjudication.baseline_modeler import (
 from harness.adjudication.contract_parser import (
     extract_comparison_rows,
     extract_contract_field,
+    is_template_placeholder,
     strip_contract_field,
+    strip_inline_code_spans,
+    validate_issue_title,
     validate_pr_title,
+)
+from harness.adjudication.contract_validator import (
+    validate_issue_contract,
+    validate_pr_contract,
 )
 from harness.adjudication.diff_inspector import (
     analyze_test_diff,
@@ -162,16 +169,24 @@ class TestRestoredAssertionAndContractRegressions:
                 severity="P0",
             ),
         ]
-        report = InvertedPyramidFormatter().format(
+        hold_report = InvertedPyramidFormatter().format(
+            "task", multi_diff, None, blades, Verdict.HOLD, "源头未闭环"
+        )
+        assert "- **代码位置**：`src/配置.py`" in hold_report
+        assert "`需要修改src/配置.py`" not in hold_report
+        assert "- **代码位置**：`d_ui/view.py`" in hold_report
+
+        reject_report = InvertedPyramidFormatter().format(
             "task", multi_diff, None, blades, Verdict.REJECT_REFACTOR, "源头未闭环"
         )
-        assert "- **代码位置**：`src/配置.py`" in report
-        assert "`需要修改src/配置.py`" not in report
-        assert "- **代码位置**：`d_ui/view.py`" in report
+        assert "- **涉及路径**：`src/配置.py`、`d_ui/view.py`" in reject_report
+        assert "## 2. 阻断问题清单" not in reject_report
 
     def test_pr_title_over_35_chars_and_contract_table_escapes(self) -> None:
         assert validate_pr_title("refactor(ast): `AST` 解析缓存统一归一") is True
-        assert validate_pr_title("fix(rules): `TestContractRule` 放行星号解包断言") is False
+        assert validate_pr_title("fix(rules): `TestContractRule` 放行星号解包断言") is True
+        assert validate_pr_title("fix(rules): " + "甲" * 35 + " (#99, 1/2)") is True
+        assert validate_pr_title("fix(rules): " + "甲" * 36 + " (#99, 1/2)") is False
 
         table_doc = (
             "## 2. 变更前后行为对照\n\n"
@@ -423,3 +438,248 @@ class TestDiffDecodingReexportsAndRepoAuditRegressions:
 
         blade4 = blades[BladeType.COMPLEXITY_ROI]
         assert blade4.passed is True and blade4.score == 0.9
+
+
+class TestContractValidator:
+    """Validate Issue and PR contracts across standard, lightweight, comment, placeholder, and draft rules."""
+
+    def test_issue_contract_standard_lightweight_comments_and_placeholders(self) -> None:
+        std_issue = (
+            "# bug(rules): 目录忽略匹配误用绝对路径导致漏检\n\n"
+            "## 摘要\n\n绝对路径匹配导致目录过滤误伤。\n\n"
+            "- **问题类别**：`公共逻辑缺陷`\n"
+            "- **关联事项**：无\n\n"
+            "## 1. 现象与根因分析\n\n"
+            "- **观测现象**：仓库放在 `/work/test/` 下漏检，当 a < b 且 c > d 时保持原样。\n"
+            "- **根因定位**：`harness/rules/context_builder.py#L10` 传入 `<string>` 未归一化。\n\n"
+            "## 2. 架构归属与影响范围\n\n"
+            "- **目标公共层**：`harness/rules/context_builder.py`\n"
+            "- **同级影响范围**：`square check`、`square review`\n"
+            "- **待移除旧路径**：无\n\n"
+            "## 3. 预期行为对照\n\n"
+            "| 验证场景 | 当前表现 | 预期表现 |\n"
+            "| :--- | :--- | :--- |\n"
+            "| **触发场景**：嵌套 test 目录 | 漏扫 | 正常扫描 |\n\n"
+            "## 4. 验收标准\n\n"
+            "- [ ] 在公共构建器中改用相对路径过滤。\n"
+            "<details><summary>现场日志</summary>\n\n```html\n<!-- fenced comment ok -->\n```\n</details>\n"
+        )
+        res_std = validate_issue_contract(std_issue)
+        assert res_std.valid is True
+        assert res_std.mode == "standard"
+        assert res_std.issues == ()
+
+        light_issue = (
+            "## 摘要\n\n更新规范文档并说明 `<!--` 注释禁令。\n\n"
+            "- **关联事项**：无\n"
+            "- **根因状态**：`明确范围（非业务代码）`\n\n"
+            "## 1. 现象与目标\n\n"
+            "- **复现条件 / 变更范围**：`specs/issue_contract.md`\n"
+            "- **当前表现与目标**：补充轻量模板说明。\n\n"
+            "## 2. 验收标准\n\n"
+            "- [ ] 轻量模板章节结构完整。\n"
+        )
+        res_light = validate_issue_contract(light_issue, title="docs(specs): 补充轻量模板说明")
+        assert res_light.valid is True
+        assert res_light.mode == "lightweight"
+
+        bad_issue = (
+            "# fix(rules): Issue 错用 fix 且残留注释\n\n"
+            "<!-- 未剥离注释 -->\n"
+            "## 摘要\n\n"
+            "- **问题类别**：`架构契约缺陷` | `公共逻辑缺陷`\n"
+            "## 1. 现象与根因分析\n\n"
+            "- **根因定位**：<所属架构层级与核心公共模块路径>\n"
+        )
+        res_bad = validate_issue_contract(bad_issue)
+        assert res_bad.valid is False
+        codes = {i.code for i in res_bad.issues}
+        assert {"invalid_title", "html_comment", "placeholder", "missing_section"} <= codes
+
+        with pytest.raises(ValueError):
+            validate_issue_contract(light_issue, mode="invalid")
+
+    def test_pr_contract_standard_lightweight_staged_and_draft_consistency(self) -> None:
+        staged_ok = (
+            "# refactor(specs): 合并常驻工程与测试契约 (#12, 1/2)\n\n"
+            "## 摘要\n\n完成第一阶段契约收敛。\n\n"
+            "- **关联事项**：关联 #12\n"
+            "- **交付范围**：`分阶段交付 (1/2)`\n"
+            "- **PR 状态**：`Ready`\n\n"
+            "## 1. 架构变更与清理\n\n"
+            "- **根因修改位置**：`harness/adjudication/contract_validator.py`\n"
+            "- **同级场景覆盖**：Issue 与 PR 校验\n"
+            "- **已移除旧路径**：无\n"
+            "- **未覆盖项与保留分支**：暂未覆盖 E2E 同步，后续见 #43。\n\n"
+            "## 2. 变更前后行为对照\n\n"
+            "| 验证场景 | 变更前表现 | 变更后表现 |\n"
+            "| :--- | :--- | :--- |\n"
+            "| **触发场景**：分阶段 PR | 误拦 | 放行 |\n\n"
+            "## 3. 测试与验证说明\n\n"
+            "- **新增与更新测试**：`tests/unit/test_adjudication_regressions.py`\n"
+            "- **变更测试断言说明**：无\n"
+            "- **最小验证命令**：`pytest tests/unit/test_adjudication_regressions.py -q`\n"
+        )
+        res_ok = validate_pr_contract(staged_ok)
+        assert res_ok.valid is True
+        assert res_ok.mode == "standard"
+
+        staged_no_issue = staged_ok.replace("后续见 #43", "后续再补")
+        res_no_issue = validate_pr_contract(staged_no_issue)
+        assert res_no_issue.valid is False
+        assert "staged_tracking_missing" in {i.code for i in res_no_issue.issues}
+
+        wip_ready = staged_ok.replace("`分阶段交付 (1/2)`", "WIP 草稿")
+        res_wip_ready = validate_pr_contract(wip_ready)
+        assert res_wip_ready.valid is False
+        assert "draft_mismatch" in {i.code for i in res_wip_ready.issues}
+
+        wip_draft = wip_ready.replace("`Ready`", "`Draft`")
+        assert validate_pr_contract(wip_draft).valid is True
+
+        light_pr = (
+            "## 摘要\n\n补充 CLI 契约命令说明。\n\n"
+            "- **关联事项**：无\n\n"
+            "## 1. 变更清单\n\n"
+            "- `README.md`：新增命令说明\n"
+            "- **已移除旧资产**：无\n\n"
+            "## 2. 验证方式\n\n"
+            "```bash\nsquare check .\n```\n"
+        )
+        res_light_pr = validate_pr_contract(light_pr, title="docs(cli): 补充契约命令说明")
+        assert res_light_pr.valid is True
+        assert res_light_pr.mode == "lightweight"
+
+        with pytest.raises(ValueError):
+            validate_pr_contract(light_pr, mode="bogus")
+
+    def test_placeholder_inline_code_multi_backtick_and_operators_no_false_positives(self) -> None:
+        # 1a: <=, ->, =>, <35...>0 comparison/arrow tokens are NOT placeholders
+        assert is_template_placeholder("原断言按总长 <= 35 字 -> 现改为正文 <= 35 字。") is False
+        assert is_template_placeholder("长度<35且分数>0，支持 dict[str, Any] => bool") is False
+        assert is_template_placeholder("<1～2 句平实说明底层公共机制>") is True
+        assert is_template_placeholder("`<所属架构层级与核心公共模块路径>`", allow_standalone_backtick=True) is True
+
+        # 1c: CommonMark multi-backtick inline code stripping
+        assert "<!--" not in strip_inline_code_spans("确保 ``<!--`` 与 `` `<!--` `` 行内代码注释不误报")
+        assert "<!--" in strip_inline_code_spans("未闭合 `<!-- 真实注释")
+
+        # 1a + 1b + 1c + 3b combined in a valid standard Ready PR mentioning WIP & inline syntax
+        pr_body = (
+            "# feat(adjudication): 完善契约校验并放行行内语法说明\n\n"
+            "## 摘要\n\n"
+            "本次完善 PR 契约校验，确保 WIP 草稿未标 Draft 时被拦截，避免未完成草稿误合并。\n\n"
+            "- **关联事项**：无\n"
+            "- **交付范围**：`完整交付`\n"
+            "- **PR 状态**：`Ready`\n\n"
+            "## 1. 架构变更与清理\n\n"
+            "- **根因修改位置**：`harness/adjudication/contract_validator.py` —— 支持 `<type>(<scope>): <简体中文描述>` 标题校验。\n"
+            "- **同级场景覆盖**：确保 ``<!--`` 与 `` `<!--` `` 行内代码注释不误报，长度<35且分数>0 正常放行。\n"
+            "- **已移除旧路径**：无\n"
+            "- **未覆盖项与保留分支**：无\n\n"
+            "## 2. 变更前后行为对照\n\n"
+            "| 验证场景 | 变更前表现 | 变更后表现 |\n"
+            "| :--- | :--- | :--- |\n"
+            "| **触发场景**：执行 `square contract-check --type pr <PR文档路径或->` | 误报占位符 | 正常放行 |\n\n"
+            "## 3. 测试与验证说明\n\n"
+            "- **新增与更新测试**：`tests/unit/test_adjudication_regressions.py`\n"
+            "- **变更测试断言说明**：原断言按总长 <= 35 字 -> 现改为正文 <= 35 字。\n"
+            "- **最小验证命令**：`pytest tests/unit/test_adjudication_regressions.py -q`\n"
+        )
+        res = validate_pr_contract(pr_body)
+        assert res.valid is True and res.issues == ()
+
+    def test_missing_fields_optional_enum_template_business_pr_escape_and_title_whitespace(self) -> None:
+        # 2a: Hollow standard PR/Issue with headings only -> missing_field
+        hollow_pr = (
+            "# feat(rules): 补齐规则校验\n\n"
+            "## 摘要\n\n说明。\n\n"
+            "## 1. 架构变更与清理\n\n内容。\n\n"
+            "## 2. 变更前后行为对照\n\n内容。\n\n"
+            "## 3. 测试与验证说明\n\n内容。\n"
+        )
+        res_hollow_pr = validate_pr_contract(hollow_pr)
+        assert res_hollow_pr.valid is False
+        assert "missing_field" in {i.code for i in res_hollow_pr.issues}
+
+        hollow_issue = (
+            "# bug(rules): 缺陷说明\n\n"
+            "## 摘要\n\n说明。\n\n## 1. 现象与根因分析\n\n现象。\n\n"
+            "## 2. 架构归属与影响范围\n\n范围。\n\n## 3. 预期行为对照\n\n对照。\n\n## 4. 验收标准\n\n- [ ] 验收。\n"
+        )
+        res_hollow_issue = validate_issue_contract(hollow_issue)
+        assert res_hollow_issue.valid is False
+        assert "missing_field" in {i.code for i in res_hollow_issue.issues}
+
+        # 2b: Optional 'PR 状态' retaining unselected '`Ready` | `Draft`' template -> placeholder
+        pr_unselected_status = (
+            "# docs(specs): 补充状态说明\n\n"
+            "## 摘要\n\n更新文档。\n- **关联事项**：无\n- **PR 状态**：`Ready` | `Draft`\n\n"
+            "## 1. 变更清单\n\n- `specs/pr_contract.md`：更新\n- **已移除旧资产**：无\n\n"
+            "## 2. 验证方式\n\n```bash\nsquare check .\n```\n"
+        )
+        res_opt = validate_pr_contract(pr_unselected_status)
+        assert res_opt.valid is False
+        assert "placeholder" in {i.code for i in res_opt.issues}
+
+        # 2c: Business-code PR types (feat/fix/refactor/perf) cannot escape into lightweight mode
+        light_body = (
+            "## 摘要\n\n改核心规则。\n- **关联事项**：无\n\n"
+            "## 1. 变更清单\n\n- `harness/rules/engine.py`：改动\n- **已移除旧资产**：无\n\n"
+            "## 2. 验证方式\n\n```bash\nsquare check .\n```\n"
+        )
+        for biz_type in ("feat", "fix", "refactor", "perf"):
+            biz_title = f"{biz_type}(rules): 新增核心静态检查规则"
+            assert validate_pr_contract(light_body, title=biz_title, mode="auto").valid is False
+            res_forced = validate_pr_contract(light_body, title=biz_title, mode="lightweight")
+            assert res_forced.valid is False
+            assert "mode_mismatch" in {i.code for i in res_forced.issues}
+        # Issue lightweight still allows uninvestigated bug
+        light_bug_issue = (
+            "## 摘要\n\n待排查异常。\n- **关联事项**：无\n- **根因状态**：`待排查`\n\n"
+            "## 1. 现象与目标\n\n- **复现条件 / 变更范围**：`square check .`\n- **当前表现与目标**：定位根因。\n\n"
+            "## 2. 验收标准\n\n- [ ] 复现并定位。\n"
+        )
+        assert validate_issue_contract(light_bug_issue, title="bug(rules): 扫描异常待排查").valid is True
+
+        # 3a: Leading/trailing whitespace rejected so staged suffix validation cannot be bypassed
+        assert validate_pr_title("fix(rules): 修复问题 (#0, 3/2) ") is False
+        assert validate_pr_title(" fix(rules): 修复问题") is False
+        assert validate_issue_title("bug(rules): 修复问题 ") is False
+
+    def test_formatter_json_sanitization_dedup_and_linear_comment_p2(self) -> None:
+        formatter = InvertedPyramidFormatter()
+        blades = [
+            BladeResult(
+                blade=BladeType.ROOT_CAUSE,
+                passed=True,
+                score=1.0,
+                observations=("见 [foo.py](file:///home/square/foo.py)",),
+                severity="NONE",
+            )
+        ]
+        dup_p2 = (
+            "建议优化 [foo.py](file:///home/square/foo.py)",
+            "建议优化 `foo.py`",
+        )
+        raw_cause = "参见 file:///home/square/foo.py 早期方向提示"
+
+        md_inv = formatter.format(
+            "task", "diff --git a/foo.py b/foo.py\n+x=1\n", None, blades,
+            Verdict.COMMENT, raw_cause, enforce_inverted_pyramid=True, p2_suggestions=dup_p2,
+        )
+        md_lin = formatter.format(
+            "task", "diff --git a/foo.py b/foo.py\n+x=1\n", None, blades,
+            Verdict.COMMENT, raw_cause, enforce_inverted_pyramid=False, p2_suggestions=dup_p2,
+        )
+        js_raw = formatter.format_json(
+            task_spec="task", pr_diff="diff --git a/foo.py b/foo.py\n+x=1\n", baseline=None,
+            blade_evaluations=blades, verdict=Verdict.COMMENT, fatal_cause=raw_cause,
+            p2_suggestions=dup_p2,
+        )
+        payload = json.loads(js_raw)
+
+        assert "file:///" not in md_inv and "file:///" not in md_lin and "file:///" not in js_raw
+        assert payload["p2_suggestions"] == ["建议优化 `foo.py`"]
+        assert "建议优化 `foo.py`" in md_inv and "建议优化 `foo.py`" in md_lin
+        assert md_lin.count("建议优化 `foo.py`") == 1

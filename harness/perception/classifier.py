@@ -15,7 +15,7 @@ from harness.foundation.types import (
     InterceptResult,
 )
 from harness.perception.questions import QuestionGenerator
-from harness.perception.router import TieredRouter, extract_reader_operands
+from harness.perception.router import TieredRouter
 
 HASH_COMMANDS: frozenset[str] = frozenset(
     {"sha256sum", "md5sum", "sha1sum", "sha512sum", "sha224sum", "sha384sum", "shasum", "cksum", "b2sum"}
@@ -40,11 +40,6 @@ PYTEST_OPTIONS_WITH_ARGS: frozenset[str] = frozenset(
 UNSCOPED_TEST_TARGETS: frozenset[str] = frozenset(
     {".", "tests", "test", "discover", "tests/*", "test/*"}
 )
-_SOURCE_EXTS: tuple[str, ...] = (
-    ".py", ".pyw", ".pyi", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs",
-    ".go", ".rs", ".java", ".kt", ".c", ".cc", ".cpp", ".h", ".hpp",
-    ".cs", ".rb", ".php", ".swift", ".scala", ".sh", ".sql",
-)
 
 RE_SELF_CONTAINED_REDIR: re.Pattern[str] = re.compile(r"^[0-9]*(?:>&|<&)[0-9\-]+$")
 RE_STANDALONE_REDIR: re.Pattern[str] = re.compile(
@@ -57,18 +52,31 @@ RE_INFINITE_LOOP: re.Pattern[str] = re.compile(
     r"(?:\bwhile\s+(?:true\b|:(?=[;\s]|$))|\buntil\s+false\b|\bfor\s*\(\(\s*;\s*;\s*\)\))",
     re.IGNORECASE,
 )
+_EN_BUCK_PASSING: str = (
+    r"\b(?:"
+    r"(?:May|Should|Can|Shall)\s+I\b(?:\s+\w+|\s*[?？])"
+    r"|(?:Do\s+you\s+want|Would\s+you\s+like)\s+me\s+to\b"
+    r")"
+)
+_ZH_BUCK_PASSING: str = (
+    r"(?:"
+    r"(?:是否需要我|我是否(?:可以|需要)|要不要我)"
+    r"|(?:我可以|我能|(?:还)?需要我|要我)(?!们)[^。！!\n]{0,30}[吗么?？]"
+    r"|请问(?:是否|能否|可否|可以|需要|要不要|要|还|下一步|我(?:可以|能))"
+    r"|(?:是否|能否|可否)(?:可以|需要)?(?:继续|开始|执行|修改|提交|删除|运行|推进)"
+    r"|(?:可以|能够?|(?:还)?需要)(?:继续|开始|执行|修改|提交|删除|运行|推进)[^。！!\n]{0,20}[吗么?？]"
+    r"|请示(?:下一步|是否|能否|可否|审批|许可)"
+    r")"
+)
 RE_BUCK_PASSING: re.Pattern[str] = re.compile(
-    r"(?:\b(?:May I|Should I|Can I|Shall I|Do you want me to|Would you like me to)\b|(?:我可以|需要我|请示|确认下))",
+    rf"(?:{_EN_BUCK_PASSING}|{_ZH_BUCK_PASSING})",
     re.IGNORECASE,
 )
 RE_BARE_BUCK_PASSING: re.Pattern[str] = re.compile(
-    r"^(?:请)?(?:(?:May I|Should I|Can I|Shall I|Do you want me to|Would you like me to)\b|(?:我可以|需要我|请示|确认下))",
+    rf"^(?:{_EN_BUCK_PASSING}|{_ZH_BUCK_PASSING})",
     re.IGNORECASE,
 )
 RE_OUT_REDIR: re.Pattern[str] = re.compile(r"^(?:[0-9]*(?:>>|>&|>\||>)|&>>|&>)(?:\S*)$")
-READ_COMMANDS: frozenset[str] = frozenset(
-    {"cat", "head", "tail", "less", "more", "bat", "view", "nl", "sed", "awk", "grep"}
-)
 COSMETIC_FLAGS: frozenset[str] = frozenset(
     {
         "-v", "-vv", "-vvv", "-q", "-qq", "-s", "-sv", "-vs", "-vvs",
@@ -347,12 +355,6 @@ class CommandClassifier:
                         BadMotivationType.DEFENSIVE_ANXIETY,
                         f"Unconstrained repository-wide test sweep detected in command: '{sub}'.",
                     )
-        if context is not None and self._check_post_verification_read(command, context):
-            return (
-                "post_verification_extra_read",
-                BadMotivationType.DEFENSIVE_ANXIETY,
-                f"Unprompted post-verification file read detected in '{command}' after test completion.",
-            )
         if cfg.intercept_repeated_checks and context is not None:
             if self._check_duplicate_verification(command, context):
                 return (
@@ -494,25 +496,6 @@ class CommandClassifier:
         normalized_history = {_normalize_command(h) for h in context.history_commands}
         normalized_history.discard("")
         return not context.modified_files and clean_cmd in normalized_history
-
-    def _check_post_verification_read(
-        self, command: str, context: ExecutionContext
-    ) -> bool:
-        """Detect unprompted source file reads immediately following a test run without edits."""
-        if context.modified_files or not context.history_commands:
-            return False
-        tokens = _strip_leading_env(_tokenize(command))
-        if not tokens:
-            return False
-        prog = Path(tokens[0]).name.lower()
-        if prog not in READ_COMMANDS:
-            return False
-        if not any(_is_test_command(h) for h in context.history_commands):
-            return False
-        return any(
-            t.lower().endswith(_SOURCE_EXTS)
-            for t in extract_reader_operands(tokens, prog)
-        )
 
     def _check_obsolete_test(self, cmd_str: str) -> bool:
         """Detect attempts to run tests in obsolete or dead test directories."""

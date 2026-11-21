@@ -5,10 +5,17 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 import json
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from harness.config.schema import ReviewConfig
-from harness.foundation.types import AntiPatternCase, BladeResult, BladeType, ReviewContext
+from harness.foundation.types import (
+    AntiPatternCase,
+    BadMotivationType,
+    BladeResult,
+    BladeType,
+    ReviewContext,
+)
 
 if TYPE_CHECKING:
     from harness.adjudication.baseline_modeler import CounterfactualBaseline
@@ -17,7 +24,10 @@ if TYPE_CHECKING:
 _BLADE_DESCRIPTIONS: dict[BladeType, str] = {
     BladeType.ROOT_CAUSE: "维度一（根因定位）：是在源头/SSOT根治，还是在下游消费端打补丁掩盖缺陷或越界修改？",
     BladeType.ABSTRACTION_GRANULARITY: "维度二（抽象粒度）：是在提炼通用领域规律，还是针对具体样本硬编码特判或破坏模块内聚？",
-    BladeType.EVOLUTION_THOROUGHNESS: "维度三（演进彻底性）：是否彻底迁移调用方并物理删除旧路径，还是残留跨文件引用或新旧双轨分叉？",
+    BladeType.EVOLUTION_THOROUGHNESS: (
+        "维度三（演进彻底性）：是否彻底迁移调用方并物理删除旧路径，还是残留跨文件引用或无计划双轨分叉？"
+        "（明确放行在 PR 中已登记跟踪 Issue 与退场边界的 `分阶段交付 (k/N)`，以及有明确周期与清理计划的外部公共契约弃用期）"
+    ),
     BladeType.COMPLEXITY_ROI: "维度四（复杂度控制）：是否是契合本质的极简设计，还是叠床架屋的过度工程或夹带投机代码？",
     BladeType.INDEPENDENT_VERIFICATION: "维度五（验证独立性）：测试是否基于业务语义独立推导并覆盖同级/边界/四态，还是存在永真式或同谋毒药测试？",
 }
@@ -49,9 +59,9 @@ def _truncate_diff(pr_diff: str, max_diff_chars: int) -> tuple[str, bool]:
 
 
 def _build_system_prompt(config: ReviewConfig) -> str:
-    """Construct review system discipline prompt respecting active blades and baseline policy."""
+    """Construct review system discipline prompt aligned with specs/review_contract.md."""
     lines: list[str] = [
-        "你是独立代码审查者（非顺从型复核者）。必须坚持证据驱动的客观证伪，严禁凭代码表面工整或测试全绿推定方案正确。",
+        "你是独立代码审查者（独立基线建模者与代码证伪者，非顺从型复核者）。必须坚持证据驱动的客观证伪，严禁凭代码表面工整或测试全绿推定方案正确。",
         "",
         "## 审查工作流（严格按顺序执行）",
     ]
@@ -59,6 +69,7 @@ def _build_system_prompt(config: ReviewConfig) -> str:
         lines.append(
             "1. **反锚定独立建模（必做）**：在细看 PR Diff 之前，先仅依据任务目标与领域规律推演理想基线"
             "（本质因果、应属架构层、必须同步接入的同级场景、应彻底清理的旧路径）。"
+            "注意：单轮共享上下文同时可见任务与 Diff，存在一定认知锚定局限，因此务必先独立写清基线再审实现。"
         )
     else:
         lines.append(
@@ -67,7 +78,8 @@ def _build_system_prompt(config: ReviewConfig) -> str:
 
     lines.extend(
         [
-            "2. **活跃手术刀维度评审**：仅针对以下启用维度逐一审查（未列出维度不要输出）：",
+            "2. **宏观路线门控（活跃手术刀维度）**：仅针对以下启用维度逐一审查（未列出维度不要输出）；"
+            "仅当核心方向错误判定 `驳回重构` 时可跳过逐行代码细节、聚焦论证更简等价方案与原方案代价，否则必须完成第 3 步：",
         ]
     )
     if config.active_blades:
@@ -79,12 +91,15 @@ def _build_system_prompt(config: ReviewConfig) -> str:
 
     lines.extend(
         [
-            "3. **逐函数四项代码级证伪**：对 Diff 中每个新增或修改函数，必须实查：",
-            "   - (a) 外部协议真值与安全信任边界（宿主 JSON/退出码、Shell 语义、路径权限、密钥不外泄）；",
-            "   - (b) 等价语法变体与词法边界（import/from/相对导入、shlex 分词、等号参数、AST 等价形态）；",
-            "   - (c) 路径环境坐标系与过滤对偶（相对根路径、祖先目录同名干扰、src/ 与常规布局）；",
-            "   - (d) 有状态逻辑四态生命周期（创建→更新→删除→连续二次重入）。",
-            "   每条阻断项（P0/P1）必须给出可复现的具体输入/路径/调用序列反例，禁止无根据猜测。",
+            "3. **逐变更风险单元六维通用证伪**：覆盖 Diff 中全部**新增与修改函数、模块顶层语句、类与常量定义、配置文件及被删除行**，逆向实查：",
+            "   - (1) 外部协议与安全信任边界：核对外部接口/CLI/载荷与退出码真实语义、鉴权与审批权移交、文件属主权限与密钥不外泄，同步推翻保护假协议的同谋测试；",
+            "   - (2) 语法词法与输入等价变体：穿透同义语法全集、参数等价形式、词法切分与引号/转义边界，防止只测表层漏判子项或裸子串误伤；",
+            "   - (3) 路径坐标与过滤对偶：核查相对根路径坐标系、扫描与过滤规则的漏扫/误伤双向对偶、共享配置可移植性及运行期求值时机；",
+            "   - (4) 有状态生命周期：凡涉及缓存、持久化快照、增量跳过或会话历史，完整走查增、改、删（显式失效）、连续二次重入四态闭环及反序列化类型边界；",
+            "   - (5) 并发、资源与性能边界：核查竞态与锁顺序、句柄/连接/子进程释放、非预期全量扫描及极端规模输入下的复杂度与资源上限；",
+            "   - (6) 外部兼容与多步回滚：核查持久化 schema、配置字段与对外接口兼容承诺，以及多步状态写入中途失败后的状态一致性与可回滚性。",
+            "   内外分治：仅在外部物理与安全边界严审防御闭环，严禁要求内部模块间添加 `getattr(self, '_...', None)` 或空 `except: pass` 糊墙。",
+            "   证据准入：每条代码级阻断项（P0/P1）须给出可复现的具体输入、调用序列或环境条件反例；若 User Prompt 挂载了技术栈边界样例附录，请一并对照核查。",
             f"   当前严格度档位：`{config.strictness}`。",
             "",
             "## 强制输出格式（仅输出合法 JSON，不要额外包裹解释文字）",
@@ -100,14 +115,18 @@ def _build_system_prompt(config: ReviewConfig) -> str:
                             "fatal_cause": None,
                             "remediation": None,
                         }
-                    ]
+                    ],
+                    "p2_suggestions": [
+                        "可选：不阻塞合并的 P2 可读性或微优化建议（无则省略或返回空数组）"
+                    ],
                 },
                 ensure_ascii=False,
                 indent=2,
             ),
             "```",
             "其中 `severity` 仅允许 `\"NONE\"`（passed=true 时）、`\"P0\"` 或 `\"P1\"`（passed=false 时）；"
-            "`passed=false` 时 `fatal_cause` 与 `remediation` 必须为非空简体中文字符串。",
+            "`passed=false` 时 `fatal_cause` 与 `remediation` 必须为非空简体中文字符串；"
+            "`p2_suggestions` 为可选字符串列表，无非阻断建议时可省略或填 `[]`。",
         ]
     )
     return "\n".join(lines)
@@ -183,7 +202,7 @@ def _format_cases_section(context: ReviewContext | None) -> list[str]:
 
 def _format_single_case(idx: int, case: AntiPatternCase) -> list[str]:
     """Format one injected AntiPatternCase without importing L5 cases."""
-    mot = getattr(case.motivation, "value", str(case.motivation))
+    mot = case.motivation.value if isinstance(case.motivation, BadMotivationType) else str(case.motivation)
     return [
         f"### [案例 {idx}] {case.title} (`{case.case_id}`)",
         f"- **不良动机**：`{mot}`",
@@ -192,6 +211,43 @@ def _format_single_case(idx: int, case: AntiPatternCase) -> list[str]:
         f"- **纠偏准则**：`{case.guided_code_or_rule}`",
         "",
     ]
+
+
+def _format_tech_stack_packs_section(repo_root: str | Path | None) -> list[str]:
+    """Dynamically mount specs/packs/*.md boundary packs from repo_root as SSOT appendix."""
+    if repo_root is None:
+        return []
+    root_path = Path(repo_root).resolve()
+    packs_dir = root_path / "specs" / "packs"
+    if not packs_dir.is_dir():
+        return []
+
+    pack_files = sorted(p for p in packs_dir.glob("*.md") if p.is_file())
+    if not pack_files:
+        return []
+
+    lines: list[str] = ["## 技术栈边界样例附录（SSOT 动态挂载）", ""]
+    mounted_any = False
+    for pack_path in pack_files:
+        resolved = pack_path.resolve()
+        if not resolved.is_relative_to(root_path):
+            continue
+        rel_display = f"specs/packs/{pack_path.name}"
+        try:
+            content = resolved.read_text(encoding="utf-8").strip()
+        except (OSError, UnicodeDecodeError) as err:
+            lines.append(f"- 跳过无法读取的样例包 `{rel_display}`：{err}")
+            lines.append("")
+            mounted_any = True
+            continue
+        if not content:
+            continue
+        lines.append(f"### `{rel_display}`")
+        lines.append("")
+        lines.append(content)
+        lines.append("")
+        mounted_any = True
+    return lines if mounted_any else []
 
 
 def _format_det_blades_section(det_blades: Sequence[BladeResult]) -> list[str]:
@@ -221,11 +277,18 @@ def build_review_prompt_bundle(
     config: ReviewConfig,
     context: ReviewContext | None = None,
     repo_facts: RepoAuditFacts | None = None,
+    repo_root: str | Path | None = None,
     max_diff_chars: int = 32000,
 ) -> ReviewPromptBundle:
     """Build the canonical review prompt bundle for CLI export and LLM semantic adjudication."""
     system_prompt = _build_system_prompt(config)
     clipped_diff, truncated = _truncate_diff(pr_diff, max_diff_chars)
+
+    effective_repo_root: str | Path | None = repo_root
+    if effective_repo_root is None and repo_facts is not None:
+        effective_repo_root = repo_facts.repo_root
+    if effective_repo_root is None and context is not None and context.repo_root:
+        effective_repo_root = context.repo_root
 
     user_lines: list[str] = [
         "## 任务目标与反事实基线摘要",
@@ -244,6 +307,7 @@ def build_review_prompt_bundle(
     user_lines.extend(_format_repo_facts_section(repo_facts))
     user_lines.extend(_format_det_blades_section(det_blades))
     user_lines.extend(_format_cases_section(context))
+    user_lines.extend(_format_tech_stack_packs_section(effective_repo_root))
     user_lines.extend(
         [
             "## 待审查 Diff",

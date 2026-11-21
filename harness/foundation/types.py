@@ -26,6 +26,7 @@ class Verdict(str, Enum):
 
     REJECT_REFACTOR = "reject_refactor"
     HOLD = "hold"
+    COMMENT = "comment"
     MERGE = "merge"
 
 
@@ -194,6 +195,7 @@ class ReviewContext:
     repo_root: str | None = None
     injected_cases: tuple[AntiPatternCase, ...] = ()
     few_shot_prompt: str = ""
+    is_draft: bool = False
 
 
 @dataclass(frozen=True)
@@ -210,6 +212,7 @@ class AdjudicationReport:
     semantic_review_used: bool = False
     llm_provider: str | None = None
     llm_model: str | None = None
+    p2_suggestions: tuple[str, ...] = ()
 
 
 def resolve_blade_severity(result: BladeResult) -> str:

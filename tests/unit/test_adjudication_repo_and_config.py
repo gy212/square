@@ -315,3 +315,45 @@ class TestReviewConfigRuntimeSemantics:
         assert report.verdict == Verdict.MERGE
         payload = json.loads(report.structured_payload_json)
         assert payload["repo_facts"] is None
+
+    def test_prompt_bundle_mounts_tech_stack_packs_dynamically_and_omits_when_absent(
+        self, tmp_path: Path
+    ) -> None:
+        # Repo WITH specs/packs/python_cli.md mounts it dynamically as SSOT appendix
+        repo_with_pack = tmp_path / "with_pack"
+        _write_file(repo_with_pack, "pkg/__init__.py", "")
+        _write_file(repo_with_pack, "pkg/mod.py", '"""Mod."""\n\nX = 1\n')
+        _write_file(
+            repo_with_pack,
+            "specs/packs/python_cli.md",
+            "# Python / CLI 样例包\n\n- UNIQUE_PACK_SENTINEL_CHECK\n",
+        )
+        diff = "diff --git a/pkg/mod.py b/pkg/mod.py\n+X = 1\n"
+        engine = AdjudicationEngine(rule_config=RuleConfig(allowed_layers=()))
+        rep_with = engine.adjudicate("核查样例包挂载", diff, repo_root=repo_with_pack)
+        assert "## 技术栈边界样例附录（SSOT 动态挂载）" in rep_with.prompt_bundle_markdown
+        assert "specs/packs/python_cli.md" in rep_with.prompt_bundle_markdown
+        assert "UNIQUE_PACK_SENTINEL_CHECK" in rep_with.prompt_bundle_markdown
+
+        # External repo WITHOUT specs/packs/ gracefully omits appendix without error
+        repo_without_pack = tmp_path / "without_pack"
+        _write_file(repo_without_pack, "pkg/__init__.py", "")
+        _write_file(repo_without_pack, "pkg/mod.py", '"""Mod."""\n\nX = 1\n')
+        rep_without = engine.adjudicate("外部仓库无样例包", diff, repo_root=repo_without_pack)
+        assert rep_without.verdict == Verdict.MERGE
+        assert "## 技术栈边界样例附录（SSOT 动态挂载）" not in rep_without.prompt_bundle_markdown
+
+    def test_non_blocking_warning_propagates_to_p2_suggestions_on_merge(
+        self, tmp_path: Path
+    ) -> None:
+        _write_file(tmp_path, "pkg/__init__.py", "")
+        body = '"""Large but legal module."""\n\n' + "".join(f"X_{i} = {i}\n" for i in range(620))
+        _write_file(tmp_path, "pkg/big.py", body)
+        diff = "diff --git a/pkg/big.py b/pkg/big.py\n+X_0 = 0\n"
+        engine = AdjudicationEngine(rule_config=RuleConfig(allowed_layers=()))
+        report = engine.adjudicate("新增数据表常量", diff, repo_root=tmp_path)
+        assert report.verdict == Verdict.MERGE
+        assert any("module_budget" in item for item in report.p2_suggestions)
+        assert "## 附：非阻断建议（P2）" in report.markdown_output
+        payload = json.loads(report.structured_payload_json)
+        assert any("module_budget" in item for item in payload["p2_suggestions"])
