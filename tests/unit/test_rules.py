@@ -10,10 +10,15 @@ from harness.foundation.exceptions import (
     ArchitectureViolationError,
     ConfigurationError,
 )
-from harness.foundation.types import Severity
+from harness.foundation.types import Severity, Violation
 from harness.rules.anti_cheat_rule import AntiCheatRule
 from harness.rules.budget_rule import FunctionBudgetRule, ModuleBudgetRule
-from harness.rules.cleanliness_rule import CleanlinessRule, DocstringRule, PureInitRule
+from harness.rules.cleanliness_rule import (
+    CleanlinessRule,
+    DocstringRule,
+    MechanicalSlicingRule,
+    PureInitRule,
+)
 from harness.rules.engine import (
     ModuleContext,
     ProjectContext,
@@ -24,10 +29,19 @@ from harness.rules.fail_fast_rule import FailFastRule
 from harness.rules.layering_rule import (
     CycleDetectionRule,
     LayeringRule,
-    PrimitivesRule,
     PrivateSymbolRule,
 )
-from harness.rules.ratchet import RatchetEngine, ratchet
+from harness.rules.primitives_rule import PrimitivesRule
+from harness.rules.ratchet import (
+    RatchetBaseline,
+    RatchetEngine,
+    aggregate_violations,
+    build_baseline,
+    load_baseline,
+    ratchet,
+    save_baseline,
+    violation_fingerprint,
+)
 from harness.rules.test_contract_rule import TestContractRule
 
 
@@ -36,6 +50,7 @@ def _create_module_context(
     module_name: str,
     code: str,
     is_pkg: bool = False,
+    is_test: bool = False,
 ) -> ModuleContext:
     """Helper to build a ModuleContext from code string."""
     tree = ast.parse(code, filename=rel_path)
@@ -51,15 +66,19 @@ def _create_module_context(
         lines=lines,
         raw_code=code,
         tokens=tokens,
+        is_test=is_test,
     )
 
 
-def _create_project_context(modules: dict[str, ModuleContext]) -> ProjectContext:
+def _create_project_context(
+    modules: dict[str, ModuleContext],
+    config: RuleConfig | None = None,
+) -> ProjectContext:
     """Helper to build a ProjectContext from a dict of modules."""
     return ProjectContext(
         root_path=Path(__file__).resolve().parents[2],
         modules=modules,
-        config=RuleConfig(),
+        config=config or RuleConfig(),
     )
 
 
@@ -219,48 +238,191 @@ class TestPrivateSymbolRule:
 
 
 class TestPrimitivesRule:
-    """Test primitive single entry point enforcement."""
+    """Test primitive single entry point enforcement and Path receiver precision."""
+
+    _CFG = RuleConfig(
+        atomic_io_allowed_paths=("harness/foundation/atomic_io.py",),
+        subprocess_allowed_paths=("harness/cli/", "tests/"),
+    )
+
+    def test_empty_allowlists_disable_primitives_for_external_projects(self) -> None:
+        """Default empty allowlists produce zero violations on os.replace/subprocess.run."""
+        code = "import os, subprocess\nos.replace('a', 'b')\nsubprocess.run(['ls'])\n"
+        m = _create_module_context("app/io.py", "app.io", code)
+        ctx = _create_project_context({"app.io": m}, config=RuleConfig())
+        assert PrimitivesRule().check(ctx) == []
 
     def test_atomic_io_in_atomic_io_module_allowed(self) -> None:
-        """os.replace called inside harness/foundation/atomic_io.py passes."""
+        """os.replace called inside allowed atomic_io path passes."""
         code = "import os\nos.replace('a', 'b')\n"
         m = _create_module_context(
             "harness/foundation/atomic_io.py", "harness.foundation.atomic_io", code
         )
-        ctx = _create_project_context({"harness.foundation.atomic_io": m})
-
-        rule = PrimitivesRule()
-        violations = rule.check(ctx)
-        assert len(violations) == 0
+        ctx = _create_project_context(
+            {"harness.foundation.atomic_io": m}, config=self._CFG
+        )
+        assert PrimitivesRule().check(ctx) == []
 
     def test_atomic_io_outside_atomic_io_module_flagged(self) -> None:
-        """os.replace called in high-level rule module raises violation."""
+        """os.replace called outside allowed path raises violation with stable symbol."""
         code = "import os\nos.replace('a', 'b')\n"
         m = _create_module_context(
             "harness/rules/custom.py", "harness.rules.custom", code
         )
-        ctx = _create_project_context({"harness.rules.custom": m})
-
-        rule = PrimitivesRule()
-        violations = rule.check(ctx)
+        ctx = _create_project_context(
+            {"harness.rules.custom": m}, config=self._CFG
+        )
+        violations = PrimitivesRule().check(ctx)
         assert len(violations) == 1
         assert (
             "Direct atomic file operation 'os.replace' forbidden"
             in violations[0].message
         )
+        assert violations[0].symbol == "atomic:os.replace"
 
     def test_subprocess_in_disallowed_place_flagged(self) -> None:
-        """subprocess.run called in non-CLI, non-test file raises violation."""
+        """subprocess.run called outside allowed dirs/globs raises violation."""
         code = "import subprocess\nsubprocess.run(['ls'])\n"
         m = _create_module_context("harness/ast/parser.py", "harness.ast.parser", code)
-        ctx = _create_project_context({"harness.ast.parser": m})
-
-        rule = PrimitivesRule()
-        violations = rule.check(ctx)
+        ctx = _create_project_context({"harness.ast.parser": m}, config=self._CFG)
+        violations = PrimitivesRule().check(ctx)
         assert len(violations) == 1
         assert (
             "Direct subprocess call 'subprocess.run' forbidden" in violations[0].message
         )
+        assert violations[0].symbol == "subprocess:subprocess.run"
+
+    def test_path_receiver_tracking_and_non_path_exemptions(self) -> None:
+        """Confirmed Path receivers trigger Path.replace/rename; dataclasses.replace and df.rename pass."""
+        code = (
+            "from dataclasses import replace\n"
+            "from pathlib import Path\n"
+            "def bad(p: Path) -> None:\n"
+            "    p.rename('b')\n"
+            "    Path('a').replace('b')\n"
+            "    (Path('a') / 'sub').replace('c')\n"
+            "def safe(cfg, df, s: str) -> None:\n"
+            "    _ = replace(cfg, x=1)\n"
+            "    _ = df.rename({'a': 'b'})\n"
+            "    _ = s.replace('a', 'b')\n"
+        )
+        m = _create_module_context("app/ops.py", "app.ops", code)
+        ctx = _create_project_context(
+            {"app.ops": m},
+            config=RuleConfig(atomic_io_allowed_paths=("app/atomic.py",)),
+        )
+        violations = PrimitivesRule().check(ctx)
+        assert len(violations) == 3
+        assert [v.lineno for v in violations] == [4, 5, 6]
+        assert {v.symbol for v in violations} == {
+            "atomic:Path.rename",
+            "atomic:Path.replace",
+        }
+
+    def test_glob_and_prefix_allowlist_matching(self) -> None:
+        """Exact file, dir/ prefix, and glob patterns allow matching paths only."""
+        cfg = RuleConfig(
+            subprocess_allowed_paths=("app/runners/*.py", "app/cli/"),
+        )
+        m_glob = _create_module_context(
+            "app/runners/job.py",
+            "app.runners.job",
+            "import subprocess\nsubprocess.run(['ok'])\n",
+        )
+        m_dir = _create_module_context(
+            "app/cli/main.py",
+            "app.cli.main",
+            "import subprocess\nsubprocess.run(['ok'])\n",
+        )
+        m_bad = _create_module_context(
+            "app/core/svc.py",
+            "app.core.svc",
+            "import subprocess\nsubprocess.run(['bad'])\n",
+        )
+        ctx = _create_project_context(
+            {"app.runners.job": m_glob, "app.cli.main": m_dir, "app.core.svc": m_bad},
+            config=cfg,
+        )
+        violations = PrimitivesRule().check(ctx)
+        assert [v.path for v in violations] == ["app/core/svc.py"]
+
+    def test_dot_dir_allowlist_and_local_path_shadowing_and_rebind(self) -> None:
+        """Dot-dirs like .scripts/ match, local class Path is not flagged, and non-Path rebind clears."""
+        cfg = RuleConfig(
+            atomic_io_allowed_paths=("app/atomic.py",),
+            subprocess_allowed_paths=(".scripts/",),
+        )
+        m_dot = _create_module_context(
+            ".scripts/tool.py",
+            "tool",
+            "import subprocess\nsubprocess.run(['ok'])\n",
+        )
+        m_non_dot = _create_module_context(
+            "scripts/tool.py",
+            "scripts.tool",
+            "import subprocess\nsubprocess.run(['bad'])\n",
+        )
+        m_rebind = _create_module_context(
+            "app/rebind.py",
+            "app.rebind",
+            (
+                "from pathlib import Path\n"
+                "def f(x: str) -> str:\n"
+                "    p = Path(x)\n"
+                "    p = p.name\n"
+                "    return p.replace('_', '-')\n"
+            ),
+        )
+        m_local_cls = _create_module_context(
+            "app/local_cls.py",
+            "app.local_cls",
+            (
+                "class Path:\n"
+                "    def replace(self, o: str) -> str:\n"
+                "        return o\n"
+                "res = Path().replace('x')\n"
+            ),
+        )
+        ctx = _create_project_context(
+            {
+                "tool": m_dot,
+                "scripts.tool": m_non_dot,
+                "app.rebind": m_rebind,
+                "app.local_cls": m_local_cls,
+            },
+            config=cfg,
+        )
+        violations = PrimitivesRule().check(ctx)
+        assert [(v.path, v.symbol) for v in violations] == [
+            ("scripts/tool.py", "subprocess:subprocess.run")
+        ]
+
+    def test_path_return_type_self_attr_right_div_and_str_union(self) -> None:
+        """Detects Path.replace/rename via -> Path, self.attr, right-div, alias P, and 'Path | None'."""
+        code = (
+            "from pathlib import Path as P\n"
+            "def get_p() -> P:\n"
+            "    return P('a')\n"
+            "class Mover:\n"
+            "    def move(self) -> None:\n"
+            "        self.target.replace('dst')\n"
+            "    def __init__(self, target: 'P | None') -> None:\n"
+            "        self.target = target\n"
+            "def ops() -> None:\n"
+            "    get_p().replace('b')\n"
+            "    ('d' / P('x')).rename(target='y')\n"
+        )
+        m = _create_module_context("app/advanced.py", "app.advanced", code)
+        ctx = _create_project_context(
+            {"app.advanced": m},
+            config=RuleConfig(atomic_io_allowed_paths=("app/atomic.py",)),
+        )
+        violations = PrimitivesRule().check(ctx)
+        assert [(v.lineno, v.symbol) for v in violations] == [
+            (6, "atomic:Path.replace"),
+            (10, "atomic:Path.replace"),
+            (11, "atomic:Path.rename"),
+        ]
 
 
 class TestBudgetRules:
@@ -736,3 +898,188 @@ class TestScanBudgetAndNestedClosure:
         vacuous = [v for v in rule.check(ctx_bad) if v.rule_name == "test_vacuous_assertion"]
         assert len(vacuous) == 1
         assert "test_uncalled_nested_closure" in vacuous[0].message
+
+
+class TestRuleConfigTogglesAndExternalBoundaries:
+    """Verify RuleConfig boolean switches, external scanning boundaries, and false-positive fixes."""
+
+    @pytest.mark.parametrize(
+        "toggle_name,rel_path,mod_name,is_pkg,code,expected_rule",
+        [
+            ("ban_utils", "app/utils.py", "app.utils", False, '"""Util."""\nx = 1\n', "junk_drawer"),
+            ("ban_defensive_getattr", "app/a.py", "app.a", False, '"""A."""\nclass A:\n    def f(self):\n        return getattr(self, "_x", None)\n', "fail_fast_defensive_getattr"),
+            ("ban_silent_swallowing", "app/b.py", "app.b", False, '"""B."""\ntry:\n    x = 1\nexcept Exception:\n    pass\n', "fail_fast_silent_swallowing"),
+            ("ban_compression_cheating", "app/c.py", "app.c", False, '"""C."""\na = 1; b = 2\n', "anti_cheat_compression.semicolon_chaining"),
+            ("ban_mechanical_slicing", "app/mod_part1.py", "app.mod_part1", False, '"""Part."""\nx = 1\n', "mechanical_slicing"),
+            ("pure_init_only", "app/__init__.py", "app", True, '"""Pkg."""\ndef bad():\n    return 1\n', "pure_init"),
+            ("require_docstring_responsibility", "app/d.py", "app.d", False, "x = 1\n", "mandatory_docstring"),
+            ("enforce_private_symbols", "app/e.py", "app.e", False, '"""E."""\nfrom app.other import _priv\n', "private_symbols"),
+        ],
+    )
+    def test_all_rule_toggles_gate_both_engine_and_direct_check(
+        self,
+        tmp_path: Path,
+        toggle_name: str,
+        rel_path: str,
+        mod_name: str,
+        is_pkg: bool,
+        code: str,
+        expected_rule: str,
+    ) -> None:
+        """Toggling each RuleConfig boolean from True to False disables both RuleEngine and rule.check."""
+        target = tmp_path / rel_path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(code, encoding="utf-8")
+
+        on_cfg = RuleConfig(allowed_layers=())
+        off_cfg = RuleConfig(allowed_layers=(), **{toggle_name: False})
+
+        on_violations = RuleEngine(config=on_cfg).check_directory(tmp_path)
+        off_violations = RuleEngine(config=off_cfg).check_directory(tmp_path)
+        assert any(v.rule_name == expected_rule for v in on_violations)
+        assert not any(v.rule_name == expected_rule for v in off_violations)
+
+        mod = _create_module_context(rel_path, mod_name, code, is_pkg=is_pkg)
+        direct_rules = [
+            CleanlinessRule(), PureInitRule(), DocstringRule(),
+            MechanicalSlicingRule(), FailFastRule(), PrivateSymbolRule(), AntiCheatRule(),
+        ]
+        direct_off = [v for r in direct_rules for v in r.check(_create_project_context({mod_name: mod}, config=off_cfg))]
+        assert not any(v.rule_name == expected_rule for v in direct_off)
+
+    def test_docstring_and_private_symbol_false_positive_fixes(self) -> None:
+        """Empty __init__.py, '用户认证和授权', and stdlib private imports pass; real violations fail."""
+        empty_init = _create_module_context("app/__init__.py", "app", "", is_pkg=True)
+        blank_init = _create_module_context("app/__init__.py", "app", '"""   """\n', is_pkg=True)
+        cn_ok = _create_module_context("app/auth.py", "app.auth", '"""用户认证和授权。"""\nx = 1\n')
+        cn_bad = _create_module_context("app/bill.py", "app.bill", '"""负责结算以及通知。"""\nx = 1\n')
+        stdlib_priv = _create_module_context(
+            "app/ext.py", "app.ext", '"""Ext."""\nimport os\nfrom typing import _GenericAlias\n_ = os._exit\n'
+        )
+        proj_priv = _create_module_context(
+            "app/bad.py", "app.bad", '"""Bad."""\nfrom app.auth import _secret\n'
+        )
+
+        doc_rule = DocstringRule()
+        assert doc_rule.check(_create_project_context({"app": empty_init, "app.auth": cn_ok})) == []
+        assert len(doc_rule.check(_create_project_context({"app": blank_init}))) == 1
+        assert len(doc_rule.check(_create_project_context({"app.bill": cn_bad}))) == 1
+
+        priv_rule = PrivateSymbolRule()
+        assert priv_rule.check(_create_project_context({"app.ext": stdlib_priv})) == []
+        assert len(priv_rule.check(_create_project_context({"app.auth": cn_ok, "app.bad": proj_priv}))) == 1
+
+    def test_context_builder_excludes_ignored_dirs_single_file_and_is_test_ssot(
+        self, tmp_path: Path
+    ) -> None:
+        """Context builder handles single .py files, exclude_paths, ignored dirs, src collision, and is_test."""
+        (tmp_path / "pyproject.toml").write_text("[project]\nname='demo'\n", encoding="utf-8")
+        files = {
+            "app/__init__.py": "",
+            "app/svc.py": '"""Service."""\ndef run() -> int:\n    return 1\n',
+            "app/test_svc.py": "from app.svc import run\ndef test_run():\n    assert run() == 1\n",
+            "app/svc_test.py": "from app.svc import run\ndef test_s():\n    assert run() == 1\n",
+            "conftest.py": "import pytest\n",
+            "unit_tests/test_u.py": "from app.svc import run\ndef test_u():\n    assert run() == 1\n",
+            "src/app/svc.py": '"""Src service."""\nx = 2\n',
+            "migrations/0001.py": "x = 1\n",
+            ".tox/py312/lib.py": "x = 1\n",
+            "gen/skip.pb.py": "x = 1\n",
+            "vendor_custom/old.py": "x = 1\n",
+        }
+        for rel, content in files.items():
+            p = tmp_path / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(content, encoding="utf-8")
+
+        cfg = RuleConfig(exclude_paths=("*.pb.py", "vendor_custom/"))
+        ctx = build_project_context(tmp_path, rule_config=cfg)
+        assert ctx.scanned_files == 7
+        assert set(ctx.modules) == {"app", "app.svc", "src.app.svc"}
+        assert all(not m.is_test for m in ctx.modules.values())
+        assert set(ctx.test_modules) == {
+            "app/test_svc.py",
+            "app/svc_test.py",
+            "conftest.py",
+            "unit_tests/test_u.py",
+        }
+        assert all(m.is_test for m in ctx.test_modules.values())
+
+        single_ctx = build_project_context(tmp_path / "app" / "svc.py")
+        assert single_ctx.scanned_files == 1
+        assert list(single_ctx.modules) == ["app.svc"]
+
+    def test_ast_aware_test_module_classification_avoids_prod_blindspots(
+        self, tmp_path: Path
+    ) -> None:
+        """Production modules named test_*/*_test stay in modules; real sibling tests go to test_modules."""
+        repo_root = Path(__file__).resolve().parents[2]
+        square_ctx = build_project_context(repo_root, scan_dirs=("harness",))
+        assert "harness.rules.test_contract_rule" in square_ctx.modules
+        assert square_ctx.modules["harness.rules.test_contract_rule"].is_test is False
+        assert "harness/rules/test_contract_rule.py" not in square_ctx.test_modules
+
+        (tmp_path / "pyproject.toml").write_text("[project]\nname='demo'\n", encoding="utf-8")
+        files = {
+            "app/ab_test.py": "x = 1; y = 2\ntry:\n    pass\nexcept Exception:\n    pass\n",
+            "app/test_client.py": '"""Client."""\nclass TestClient:\n    def get(self) -> int:\n        return 1\n',
+            "app/test_billing.py": "def test_invoice() -> None:\n    assert True\n",
+            "conftest.py": "import pytest\n",
+        }
+        for rel, content in files.items():
+            p = tmp_path / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(content, encoding="utf-8")
+
+        ctx = build_project_context(tmp_path)
+        assert {"app.ab_test", "app.test_client"}.issubset(ctx.modules)
+        assert ctx.modules["app.ab_test"].is_test is False
+        assert ctx.modules["app.test_client"].is_test is False
+        assert set(ctx.test_modules) == {"app/test_billing.py", "conftest.py"}
+        assert all(m.is_test for m in ctx.test_modules.values())
+
+        engine = RuleEngine(config=RuleConfig(allowed_layers=()))
+        engine.register_rules(engine.default_rules())
+        violations = engine.run(ctx)
+        ab_rules = {v.rule_name for v in violations if v.path == "app/ab_test.py"}
+        assert {
+            "mandatory_docstring",
+            "fail_fast_silent_swallowing",
+            "anti_cheat_compression.semicolon_chaining",
+        }.issubset(ab_rules)
+
+
+class TestRatchetBaselineLifecycle:
+    """Verify line-independent fingerprints, baseline persistence, and RatchetEngine evaluation."""
+
+    def test_fingerprint_ignores_lineno_and_save_load_roundtrip(self, tmp_path: Path) -> None:
+        """Fingerprints remain stable across line shifts and survive atomic save/load."""
+        v1 = Violation("function_budget", "app\\billing.py", 12, "too long", Severity.ERROR, symbol="fn:pay")
+        v2 = Violation("function_budget", "app/billing.py", 99, "too long", Severity.ERROR, symbol="fn:pay")
+        w1 = Violation("module_budget", "app/billing.py", 1, "warn", Severity.WARNING, symbol="module_lines")
+        assert violation_fingerprint(v1) == "app/billing.py::fn:pay"
+        assert violation_fingerprint(v1) == violation_fingerprint(v2)
+
+        baseline = build_baseline([v1, w1])
+        assert baseline.entry_ceiling == 1
+        assert baseline.entries == {"function_budget": {"app/billing.py::fn:pay": 1}}
+
+        bl_path = tmp_path / ".harness-baseline.json"
+        save_baseline(bl_path, baseline)
+        loaded = load_baseline(bl_path)
+        assert loaded == baseline
+
+        engine = RatchetEngine(max_ceiling=1)
+        assert engine.evaluate_violations([v2], loaded).entries == ()
+        # Adding a second violation triggers regression; fixing triggers tighten demand
+        v_extra = Violation("fail_fast_silent_swallowing", "app/a.py", 5, "swallow", Severity.ERROR, symbol="silent_except")
+        assert len(engine.evaluate_violations([v2, v_extra], loaded).entries) == 1
+        assert len(engine.evaluate_violations([], loaded).entries) > 0
+        assert len(RatchetEngine(max_ceiling=0).evaluate_violations([v2], loaded).entries) > 0
+
+        bl_path.write_text("{corrupt", encoding="utf-8")
+        with pytest.raises(ConfigurationError):
+            load_baseline(bl_path)
+        with pytest.raises(ConfigurationError):
+            load_baseline(tmp_path / "missing.json")
+

@@ -33,6 +33,7 @@ from harness.foundation.types import (
     TokenInfo,
     Verdict,
     Violation,
+    resolve_blade_severity,
 )
 
 __all__ = [
@@ -49,6 +50,7 @@ __all__ = [
     "ExecutionContext",
     "InterceptResult",
     "BladeResult",
+    "resolve_blade_severity",
     "ReviewContext",
     "AdjudicationReport",
     "AntiPatternCase",

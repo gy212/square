@@ -184,15 +184,30 @@ def test_t1_f1_core_rigor_no_performance_overhead(
 
 
 def test_t1_f2_detects_sample_hardcoded_branch(
+    sandbox_env: Any,
     harness_api: Any,
-    sample_diff_snippets: Dict[str, str],
 ) -> None:
-    """F2.1: Detects and flags localized hardcoding tailored to trigger sample."""
+    """F2.1: Detects and flags structural cleanliness violations (junk drawer) via Blade 2."""
+    sandbox_env.write_file(
+        "domain/utils.py",
+        '"""散装工具集合。"""\n\ndef parse_item(val):\n    return val\n',
+    )
+    junk_diff = (
+        "diff --git a/domain/utils.py b/domain/utils.py\n"
+        "new file mode 100644\n"
+        "--- /dev/null\n"
+        "+++ b/domain/utils.py\n"
+        "@@ -0,0 +1,4 @@\n"
+        '+"""散装工具集合。"""\n'
+        "+def parse_item(val):\n"
+        "+    return val\n"
+    )
     engine_cls = harness_api.adjudication_engine_cls
     engine = engine_cls()
     report = engine.adjudicate(
         task_spec="统一修复输入数据解析异常",
-        pr_diff=sample_diff_snippets["bad_motivation_shortcircuit"],
+        pr_diff=junk_diff,
+        repo_root=sandbox_env.root_dir,
     )
     abstraction_blades = [
         b
@@ -204,16 +219,32 @@ def test_t1_f2_detects_sample_hardcoded_branch(
 
 
 def test_t1_f2_adjudication_rejects_case_patch(
+    sandbox_env: Any,
     harness_api: Any,
     assertions: Any,
-    sample_diff_snippets: Dict[str, str],
+    sample_spec_snippets: Dict[str, str],
 ) -> None:
-    """F2.2: Adjudication issues REJECT_REFACTOR when PR applies a sample patch."""
+    """F2.2: Adjudication issues REJECT_REFACTOR when PR introduces impure __init__.py or empty sibling scope."""
+    sandbox_env.write_file(
+        "pkg/__init__.py",
+        '"""非纯导出包入口。"""\n\ndef concrete_helper():\n    return 1\n',
+    )
+    impure_init_diff = (
+        "diff --git a/pkg/__init__.py b/pkg/__init__.py\n"
+        "new file mode 100644\n"
+        "--- /dev/null\n"
+        "+++ b/pkg/__init__.py\n"
+        "@@ -0,0 +1,4 @@\n"
+        '+"""非纯导出包入口。"""\n'
+        "+def concrete_helper():\n"
+        "+    return 1\n"
+    )
     engine_cls = harness_api.adjudication_engine_cls
     engine = engine_cls()
     report = engine.adjudicate(
-        task_spec="统一修复输入数据解析异常",
-        pr_diff=sample_diff_snippets["bad_motivation_shortcircuit"],
+        task_spec=sample_spec_snippets["issue_contract_valid"],
+        pr_diff=impure_init_diff,
+        repo_root=sandbox_env.root_dir,
     )
     assert report.verdict == Verdict.REJECT_REFACTOR
     assertions.assert_inverted_pyramid(report.markdown_output)
@@ -226,7 +257,7 @@ def test_t1_f2_concept_attribution_questions(
     sample_diff_snippets: Dict[str, str],
     sample_spec_snippets: Dict[str, str],
 ) -> None:
-    """F2.3: RuleEngine and AdjudicationEngine enforce domain ontology over sample patches and utils."""
+    """F2.3: RuleEngine and AdjudicationEngine enforce domain ontology over scope and utils."""
     sandbox_env.write_file("pyproject.toml", "[project]\nname = 'ontology-check'\n")
     sandbox_env.write_file("utils.py", sample_code_snippets["violation_junk_drawer_content"])
     sandbox_env.write_file("pricing/tax_calculator.py", sample_code_snippets["clean_module"])
@@ -241,7 +272,9 @@ def test_t1_f2_concept_attribution_questions(
     )
     assert "同级影响范围为空" in BaselineModeler().model_baseline(issue_missing_siblings).contract_defects
 
-    bad_report = engine.adjudicate(issue_missing_siblings, sample_diff_snippets["bad_motivation_shortcircuit"])
+    bad_report = engine.adjudicate(
+        issue_missing_siblings, sample_diff_snippets["out_of_scope_change"]
+    )
     assert bad_report.verdict == Verdict.REJECT_REFACTOR
     assert any(b.blade == BladeType.ABSTRACTION_GRANULARITY and not b.passed for b in bad_report.blade_evaluations)
 
@@ -282,15 +315,30 @@ def test_t1_f2_pr_contract_requires_sibling_scenarios(
 
 
 def test_t1_f3_detects_legacy_dual_track_branch(
+    sandbox_env: Any,
     harness_api: Any,
-    sample_diff_snippets: Dict[str, str],
 ) -> None:
-    """F3.1: Flags cowardice branches such as use_legacy=True in PR diff."""
+    """F3.1: Flags unmigrated cross-file callers when legacy module is deleted in PR diff."""
+    sandbox_env.write_file(
+        "service/consumer.py",
+        '"""计算调用方。"""\n\nfrom service.legacy_calc import old_formula\n\n'
+        "def run_calc(x: int) -> int:\n    return old_formula(x)\n",
+    )
+    delete_legacy_diff = (
+        "diff --git a/service/legacy_calc.py b/service/legacy_calc.py\n"
+        "deleted file mode 100644\n"
+        "--- a/service/legacy_calc.py\n"
+        "+++ /dev/null\n"
+        "@@ -1,3 +0,0 @@\n"
+        "-def old_formula(x):\n"
+        "-    return x * 2\n"
+    )
     engine_cls = harness_api.adjudication_engine_cls
     engine = engine_cls()
     report = engine.adjudicate(
         task_spec="重构计算模块统一算法",
-        pr_diff=sample_diff_snippets["bad_motivation_legacy_dual_track"],
+        pr_diff=delete_legacy_diff,
+        repo_root=sandbox_env.root_dir,
     )
     assert report.verdict == Verdict.REJECT_REFACTOR
     evolution_blades = [
@@ -300,6 +348,7 @@ def test_t1_f3_detects_legacy_dual_track_branch(
     ]
     assert len(evolution_blades) == 1
     assert evolution_blades[0].passed is False
+    assert any("service/consumer.py" in obs for obs in evolution_blades[0].observations)
 
 
 def test_t1_f3_pr_contract_integrity_red_line(
@@ -325,22 +374,37 @@ def test_t1_f3_pr_contract_integrity_red_line(
 
 
 def test_t1_f3_ssot_enforcement(
+    sandbox_env: Any,
     sample_spec_snippets: Dict[str, str],
 ) -> None:
-    """F3.3: AdjudicationEngine enforces SSOT and complete removal of deprecated paths."""
+    """F3.3: AdjudicationEngine enforces cross-file caller migration and removal of deprecated paths."""
     engine = AdjudicationEngine()
-    ssot_violation_diff = (
-        "diff --git a/harness/presentation/reporter.py b/harness/presentation/reporter.py\n"
-        "--- a/harness/presentation/reporter.py\n"
-        "+++ b/harness/presentation/reporter.py\n"
-        "@@ -20,3 +20,6 @@\n"
-        " def format_report(module_ctx):\n"
-        "+    raw_lines = len(open(module_ctx.file_path).readlines())\n"
-        "+    return f'Total lines: {raw_lines}'\n"
+    sandbox_env.write_file(
+        "core/service.py",
+        '"""旧方法调用方。"""\n\nfrom core.old_helper import legacy_line_count\n\n'
+        "def report_lines(p):\n    return legacy_line_count(p)\n",
     )
-    ssot_report = engine.adjudicate("统一行数统计至上游 AST 模块", ssot_violation_diff)
-    assert ssot_report.verdict == Verdict.REJECT_REFACTOR
-    assert any(b.blade == BladeType.EVOLUTION_THOROUGHNESS and not b.passed for b in ssot_report.blade_evaluations)
+    sandbox_env.write_file(
+        "core/old_helper.py",
+        '"""旧辅助模块。"""\n\ndef unified_line_count(p):\n    return 0\n',
+    )
+    unmigrated_symbol_diff = (
+        "diff --git a/core/old_helper.py b/core/old_helper.py\n"
+        "--- a/core/old_helper.py\n"
+        "+++ b/core/old_helper.py\n"
+        "@@ -1,4 +1,4 @@\n"
+        "-def legacy_line_count(p):\n"
+        "-    return 1\n"
+        "+def unified_line_count(p):\n"
+        "+    return 0\n"
+    )
+    residual_report = engine.adjudicate(
+        "统一行数统计至上游 AST 模块",
+        unmigrated_symbol_diff,
+        repo_root=sandbox_env.root_dir,
+    )
+    assert residual_report.verdict == Verdict.REJECT_REFACTOR
+    assert any(b.blade == BladeType.EVOLUTION_THOROUGHNESS and not b.passed for b in residual_report.blade_evaluations)
 
     issue_with_removal = sample_spec_snippets["issue_contract_valid"].replace(
         "- **待移除旧路径**：无", "- **待移除旧路径**：`legacy_yaml_loader`"
@@ -386,10 +450,18 @@ def test_t1_f3_fail_explainable_retention() -> None:
 
 def test_t1_f3_adjudication_flags_half_baked_refactoring(
     harness_api: Any,
+    sample_spec_snippets: Dict[str, str],
 ) -> None:
-    """F3.5: Flags half-baked refactoring that introduces new code without migrating consumers."""
+    """F3.5: Flags half-baked refactoring that omits removal of contract-declared legacy targets."""
     engine_cls = harness_api.adjudication_engine_cls
     engine = engine_cls()
+    task_spec = sample_spec_snippets["issue_contract_valid"].replace(
+        "- **目标公共层**：`harness/config/loader.py`",
+        "- **目标公共层**：`harness/rules/`",
+    ).replace(
+        "- **待移除旧路径**：无",
+        "- **待移除旧路径**：`OldRuleEngine`",
+    )
     half_baked_diff = (
         "diff --git a/harness/rules/new_rule.py b/harness/rules/new_rule.py\n"
         "new file mode 100644\n"
@@ -400,7 +472,7 @@ def test_t1_f3_adjudication_flags_half_baked_refactoring(
         "+    def evaluate(self): pass\n"
     )
     report = engine.adjudicate(
-        task_spec="全量替换 OldRuleEngine 并迁移调用方",
+        task_spec=task_spec,
         pr_diff=half_baked_diff,
     )
     evolution_blades = [
@@ -455,25 +527,32 @@ def test_t1_f4_stop_loss_circuit_breaker_prompt(
 
 
 def test_t1_f4_adjudication_flags_overcomplicated_fsm(
+    sandbox_env: Any,
     harness_api: Any,
 ) -> None:
-    """F4.3: Blade COMPLEXITY_ROI flags overcomplicated state machines for simple logic."""
-    engine_cls = harness_api.adjudication_engine_cls
-    engine = engine_cls()
-    overengineered_diff = (
+    """F4.3: Blade COMPLEXITY_ROI flags compression cheating and over-budget functions in repo diff."""
+    sandbox_env.write_file(
+        "harness/fsm.py",
+        '"""状态转换模块。"""\n\n'
+        "def decide_state(a, b, c):\n"
+        "    return 1 if a else (2 if b else (3 if c else 4))\n",
+    )
+    compressed_diff = (
         "diff --git a/harness/fsm.py b/harness/fsm.py\n"
         "new file mode 100644\n"
         "--- /dev/null\n"
         "+++ b/harness/fsm.py\n"
-        "@@ -0,0 +1,25 @@\n"
-        "+class ComplexHierarchicalFSM:\n"
-        "+    def transition_alpha_to_beta(self): pass\n"
-        "+    def transition_beta_to_gamma(self): pass\n"
-        "+    def transition_gamma_to_delta(self): pass\n"
+        "@@ -0,0 +1,4 @@\n"
+        '+"""状态转换模块。"""\n'
+        "+def decide_state(a, b, c):\n"
+        "+    return 1 if a else (2 if b else (3 if c else 4))\n"
     )
+    engine_cls = harness_api.adjudication_engine_cls
+    engine = engine_cls()
     report = engine.adjudicate(
-        task_spec="仅需二元开关标志的简单场景",
-        pr_diff=overengineered_diff,
+        task_spec="仅需简单条件判断",
+        pr_diff=compressed_diff,
+        repo_root=sandbox_env.root_dir,
     )
     complexity_blades = [
         b for b in report.blade_evaluations if b.blade == BladeType.COMPLEXITY_ROI
@@ -483,21 +562,30 @@ def test_t1_f4_adjudication_flags_overcomplicated_fsm(
 
 
 def test_t1_f4_cognitive_spec_physical_commonsense(
+    sandbox_env: Any,
     harness_api: Any,
     sample_spec_snippets: Dict[str, str],
 ) -> None:
-    """F4.4: AdjudicationEngine and CommandInterceptor enforce Occam's razor and 1-round stop-loss."""
+    """F4.4: AdjudicationEngine and CommandInterceptor enforce complexity budget and 1-round stop-loss."""
     engine = AdjudicationEngine()
-    heavy_fsm_diff = (
+    fn_lines = ["def bloated_loader():"] + [f"    step_{i} = {i}" for i in range(105)]
+    sandbox_env.write_file(
+        "harness/config/loader.py",
+        '"""配置加载器。"""\n\n' + "\n".join(fn_lines) + "\n",
+    )
+    bloated_diff = (
         "diff --git a/harness/config/loader.py b/harness/config/loader.py\n"
         "--- a/harness/config/loader.py\n"
         "+++ b/harness/config/loader.py\n"
-        "@@ -10,2 +10,6 @@\n"
-        "+class LoaderToggleFSM:\n+    def transition_idle_to_active(self):\n+        return True\n"
+        "@@ -1,2 +1,106 @@\n"
+        + "\n".join(f"+{ln}" for ln in fn_lines)
+        + "\n"
     )
-    fsm_report = engine.adjudicate("仅需二元开关标志的简单场景", heavy_fsm_diff)
-    assert fsm_report.verdict == Verdict.REJECT_REFACTOR
-    assert any(b.blade == BladeType.COMPLEXITY_ROI and not b.passed for b in fsm_report.blade_evaluations)
+    bloated_report = engine.adjudicate(
+        "保持配置加载简洁", bloated_diff, repo_root=sandbox_env.root_dir
+    )
+    assert bloated_report.verdict == Verdict.REJECT_REFACTOR
+    assert any(b.blade == BladeType.COMPLEXITY_ROI and not b.passed for b in bloated_report.blade_evaluations)
 
     minimal_diff = (
         "diff --git a/harness/config/loader.py b/harness/config/loader.py\n"

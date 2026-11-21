@@ -5,14 +5,16 @@
     "max_module_lines": 800,
     "warn_module_lines": 600,
     "max_function_lines": 100,
+    "warn_test_module_lines": 800,
     "ban_utils": true,
     "ban_defensive_getattr": true,
+    "ban_silent_swallowing": true,
     "ban_compression_cheating": true,
+    "ban_mechanical_slicing": true,
     "pure_init_only": true,
     "require_docstring_responsibility": true,
+    "enforce_private_symbols": true,
     "enforce_test_contract": true,
-    "warn_test_module_lines": 800,
-    "ratchet_ceiling": 0,
     "allowed_layers": [
       "foundation",
       "config",
@@ -22,7 +24,17 @@
       "adjudication",
       "cases",
       "cli"
-    ]
+    ],
+    "atomic_io_allowed_paths": [
+      "harness/foundation/atomic_io.py"
+    ],
+    "subprocess_allowed_paths": [
+      "harness/cli/",
+      "tests/"
+    ],
+    "exclude_paths": [],
+    "baseline_path": ".harness-baseline.json",
+    "ratchet_ceiling": 0
   },
   "gates": {
     "fast_path_extensions": [
@@ -46,8 +58,7 @@
     ],
     "intercept_hash_checks": true,
     "intercept_unscoped_tests": true,
-    "intercept_repeated_checks": true,
-    "sensitivity": "high"
+    "intercept_repeated_checks": true
   },
   "review": {
     "enforce_unanchored_baseline": true,
@@ -59,11 +70,17 @@
       "complexity_roi",
       "independent_verification"
     ],
-    "strictness": "strict"
+    "strictness": "strict",
+    "enable_repo_analysis": true,
+    "llm_provider": null,
+    "llm_model": null,
+    "llm_base_url": null,
+    "llm_api_key_env": null,
+    "llm_timeout_seconds": 60,
+    "llm_max_tokens": 4096
   },
   "cases": {
-    "registry_path": "cases/case_registry.jsonl",
-    "auto_sync": true,
+    "registry_path": ".harness/cases.jsonl",
     "max_few_shot_examples": 5
   }
 }

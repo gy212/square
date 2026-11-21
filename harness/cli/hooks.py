@@ -3,18 +3,22 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 import json
-import os
 from pathlib import Path
-import shlex
-import stat
 import time
 from typing import Any
 
-from harness.config.schema import GateConfig
-from harness.foundation.atomic_io import atomic_read_json, atomic_write_json
-from harness.foundation.exceptions import AtomicIOError
+from harness.cases.registry import CaseRegistry
+from harness.cli.hook_session import (
+    is_verification_command,
+    load_session_state,
+    save_session_history,
+    scan_workspace_state,
+)
+from harness.config.loader import resolve_config_relative_path
+from harness.config.schema import CaseConfig, GateConfig
+from harness.foundation.exceptions import CaseRegistryError
 from harness.foundation.types import ExecutionContext, GateStatus, InterceptResult
 from harness.perception.classifier import CommandInterceptor
 from harness.perception.router import TieredRouter
@@ -23,24 +27,22 @@ _SHELL_TOOL_NAMES: frozenset[str] = frozenset(
     {"bash", "shell", "run_command", "sh", "exec", "execute_command", "terminal"}
 )
 _WRITE_TOOL_NAMES: frozenset[str] = frozenset({
-    "edit", "edit_file", "multi_edit", "write", "write_file",
-    "write_to_file", "replace_file_content", "multi_replace_file_content",
+    "edit",
+    "edit_file",
+    "multi_edit",
+    "write",
+    "write_file",
+    "write_to_file",
+    "replace_file_content",
+    "multi_replace_file_content",
     "notebookedit",
 })
 _COMMAND_KEYS: tuple[str, ...] = (
-    "CommandLine", "commandLine", "command_line", "command", "cmd",
-)
-_SESSION_DIR = Path.home() / ".cache" / "square" / "hook_sessions"
-_MAX_SESSION_HISTORY = 20
-_SOURCE_EXTENSIONS: frozenset[str] = frozenset(
-    {".py", ".json", ".yaml", ".yml", ".toml", ".sh", ".md"}
-)
-_IGNORED_MTIME_DIRS: frozenset[str] = frozenset({
-    ".git", "__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache",
-    ".venv", "venv", ".agents", ".claude", "node_modules",
-})
-_VERIFY_EXECUTABLES: frozenset[str] = frozenset(
-    {"pytest", "py.test", "unittest", "mypy", "flake8"}
+    "CommandLine",
+    "commandLine",
+    "command_line",
+    "command",
+    "cmd",
 )
 
 
@@ -145,191 +147,13 @@ def _extract_session_id(payload: Mapping[str, Any]) -> str:
     return ""
 
 
-def _is_verification_command(command: str) -> bool:
-    """Return True when command executes tests, linters, or static architecture checks."""
-    lowered = command.strip().lower()
-    if not lowered:
-        return False
-    for phrase in ("square check", "harness.cli.entrypoint check", "ruff check"):
-        if phrase in lowered:
-            return True
-    try:
-        tokens = shlex.split(lowered)
-    except ValueError:
-        tokens = lowered.split()
-    for tok in tokens:
-        if Path(tok).name in _VERIFY_EXECUTABLES:
-            return True
-    return False
-
-
-def _ensure_safe_session_dir(session_dir: Path) -> bool:
-    """Ensure session_dir is an owned, non-symlink 0700 directory."""
-    parent = session_dir.parent
-    if session_dir.is_symlink() or (parent.is_symlink() and parent != Path("/tmp")):
-        return False
-    try:
-        session_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
-        st = os.lstat(session_dir)
-    except OSError:
-        return False
-    if not stat.S_ISDIR(st.st_mode) or stat.S_ISLNK(st.st_mode):
-        return False
-    if hasattr(os, "getuid") and st.st_uid != os.getuid():
-        return False
-    if (st.st_mode & 0o077) != 0:
-        try:
-            os.chmod(session_dir, 0o700)
-        except OSError:
-            return False
-    return True
-
-
-def _is_safe_session_file(session_path: Path) -> bool:
-    """Return True if session_path is absent or an owned regular non-symlink file."""
-    if session_path.is_symlink():
-        return False
-    try:
-        st = os.lstat(session_path)
-    except FileNotFoundError:
-        return True
-    except OSError:
-        return False
-    if not stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode):
-        return False
-    return not (hasattr(os, "getuid") and st.st_uid != os.getuid())
-
-
-def _scan_workspace_state(cwd: str) -> dict[str, int]:
-    """Snapshot relative paths and mtime_ns of source/config files in cwd."""
-    if not cwd or not Path(cwd).is_dir():
-        return {}
-    root = Path(cwd)
-    inventory: dict[str, int] = {}
-    for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = sorted(d for d in dirnames if d not in _IGNORED_MTIME_DIRS)
-        cur_dir = Path(dirpath)
-        for filename in sorted(filenames):
-            if Path(filename).suffix.lower() not in _SOURCE_EXTENSIONS:
-                continue
-            file_path = cur_dir / filename
-            try:
-                inventory[file_path.relative_to(root).as_posix()] = file_path.stat().st_mtime_ns
-            except OSError:
-                continue
-    return inventory
-
-
-def _parse_workspace_files(raw: Any) -> dict[str, int] | None:
-    """Parse validated relative-path -> mtime_ns inventory from session payload."""
-    if not isinstance(raw, Mapping):
-        return None
-    return {
-        key: val for key, val in raw.items()
-        if isinstance(key, str) and isinstance(val, int) and not isinstance(val, bool)
-    }
-
-
-def _has_workspace_edits_since(
-    cwd: str,
-    updated_at: float,
-    expected_files: Mapping[str, int] | None = None,
-    current_files: Mapping[str, int] | None = None,
-) -> bool:
-    """Return True if workspace files were added, deleted, or modified since baseline."""
-    if not cwd or not Path(cwd).is_dir():
-        return False
-    observed = dict(current_files) if current_files is not None else _scan_workspace_state(cwd)
-    if expected_files is not None:
-        return observed != dict(expected_files)
-    if updated_at <= 0:
-        return False
-    return any((ns / 1_000_000_000.0) > updated_at for ns in observed.values())
-
-
-def _load_session_state(
-    session_id: str, cwd: str = "", current_files: Mapping[str, int] | None = None,
-) -> tuple[list[str], float | None, dict[str, int] | None]:
-    """Load validated history and baseline metadata for a hook session."""
-    if not session_id or not _ensure_safe_session_dir(_SESSION_DIR):
-        return [], None, None
-    session_path = _SESSION_DIR / f"{session_id}.json"
-    if not session_path.exists() or not _is_safe_session_file(session_path):
-        return [], None, None
-    try:
-        data = atomic_read_json(session_path)
-    except (AtomicIOError, OSError):
-        return [], None, None
-    if not isinstance(data, dict):
-        return [], None, None
-    raw_ts = data.get("updated_at")
-    session_ts = (
-        float(raw_ts)
-        if isinstance(raw_ts, (int, float)) and not isinstance(raw_ts, bool)
-        else None
-    )
-    session_files = _parse_workspace_files(data.get("workspace_files"))
-    if (session_ts is not None or session_files is not None) and _has_workspace_edits_since(
-        cwd, session_ts or 0.0, expected_files=session_files, current_files=current_files
-    ):
-        _save_session_history(session_id, ())
-        return [], None, None
-    raw_history = data.get("history")
-    if not isinstance(raw_history, list):
-        return [], None, None
-    history = [item for item in raw_history if isinstance(item, str) and item.strip()]
-    return (history, session_ts, session_files) if history else ([], None, None)
-
-
-def _load_session_history(session_id: str, cwd: str = "") -> list[str]:
-    """Load recent verification command history for a hook session."""
-    history, _, _ = _load_session_state(session_id, cwd=cwd)
-    return history
-
-
-def _save_session_history(
-    session_id: str,
-    history: Sequence[str],
-    *,
-    updated_at: float | None = None,
-    workspace_files: Mapping[str, int] | None = None,
-) -> None:
-    """Persist bounded command history and baseline state atomically for a hook session."""
-    if not session_id:
-        return
-    if not _ensure_safe_session_dir(_SESSION_DIR):
-        raise AtomicIOError(
-            "Refusing unsafe hook session directory.", target_path=str(_SESSION_DIR), action="write"
-        )
-    session_path = _SESSION_DIR / f"{session_id}.json"
-    if not _is_safe_session_file(session_path):
-        raise AtomicIOError(
-            "Refusing symlink or unowned hook session file.",
-            target_path=str(session_path), action="write",
-        )
-    payload: dict[str, Any] = {
-        "history": list(history[-_MAX_SESSION_HISTORY:]),
-        "updated_at": float(updated_at) if updated_at is not None else time.time(),
-    }
-    if workspace_files is not None:
-        payload["workspace_files"] = dict(workspace_files)
-    try:
-        atomic_write_json(session_path, payload)
-        os.chmod(session_path, 0o600)
-    except (AtomicIOError, OSError) as err:
-        raise AtomicIOError(
-            f"Failed to persist hook session history: {err}",
-            target_path=str(session_path), action="write",
-        ) from err
-
-
 def _clear_session_if_write_tool(payload: Mapping[str, Any]) -> None:
     """Reset stored command history when an edit or write tool modifies project files."""
     if _extract_tool_name(payload) not in _WRITE_TOOL_NAMES:
         return
     session_id = _extract_session_id(payload)
     if session_id:
-        _save_session_history(session_id, ())
+        save_session_history(session_id, ())
 
 
 def _extract_modified_files(payload: Mapping[str, Any]) -> tuple[str, ...]:
@@ -338,6 +162,19 @@ def _extract_modified_files(payload: Mapping[str, Any]) -> tuple[str, ...]:
     if isinstance(raw, (list, tuple)):
         return tuple(item for item in raw if isinstance(item, str) and item.strip())
     return ()
+
+
+def _resolve_hook_workspace_dir(payload: Mapping[str, Any]) -> str:
+    """Resolve workspace directory from payload 'cwd' or 'workspacePaths'."""
+    raw_cwd = payload.get("cwd")
+    if isinstance(raw_cwd, str) and raw_cwd.strip():
+        return raw_cwd.strip()
+    workspace_paths = payload.get("workspacePaths")
+    if isinstance(workspace_paths, (list, tuple)):
+        for item in workspace_paths:
+            if isinstance(item, str) and item.strip():
+                return item.strip()
+    return ""
 
 
 def _run_command_interception(
@@ -349,16 +186,15 @@ def _run_command_interception(
     """Evaluate a command through unified CommandInterceptor and session tracking."""
     cfg = gate_config or GateConfig()
     active_interceptor = interceptor or CommandInterceptor(cfg)
-    raw_cwd = payload.get("cwd")
-    cwd = raw_cwd if isinstance(raw_cwd, str) else ""
+    cwd = _resolve_hook_workspace_dir(payload)
     modified_files = _extract_modified_files(payload)
 
     session_id = _extract_session_id(payload)
     history: list[str] = []
     check_ts = time.time()
     current_files = (
-        _scan_workspace_state(cwd)
-        if (session_id and cwd and not modified_files and Path(cwd).is_dir())
+        scan_workspace_state(cwd)
+        if (session_id and cwd and Path(cwd).is_dir())
         else None
     )
     baseline_ts: float | None = None
@@ -366,9 +202,9 @@ def _run_command_interception(
 
     if session_id:
         if modified_files:
-            _save_session_history(session_id, ())
+            save_session_history(session_id, ())
         else:
-            history, baseline_ts, baseline_files = _load_session_state(
+            history, baseline_ts, baseline_files = load_session_state(
                 session_id, cwd=cwd, current_files=current_files
             )
 
@@ -383,16 +219,18 @@ def _run_command_interception(
     if (
         session_id
         and result.status == GateStatus.ALLOW
-        and _is_verification_command(command)
+        and is_verification_command(command)
     ):
         history.append(command)
-        effective_ts = baseline_ts if (history[:-1] and baseline_ts is not None) else check_ts
+        effective_ts = (
+            baseline_ts if (history[:-1] and baseline_ts is not None) else check_ts
+        )
         effective_files = (
             baseline_files
             if (history[:-1] and baseline_files is not None)
             else current_files
         )
-        _save_session_history(
+        save_session_history(
             session_id,
             history,
             updated_at=effective_ts,
@@ -442,10 +280,39 @@ def _extract_reason_text(result: InterceptResult) -> str:
     return "Command blocked by Square perception gate."
 
 
+def _load_case_hint_text(
+    payload: Mapping[str, Any],
+    result: InterceptResult,
+    case_config: CaseConfig | None,
+    config_path: Path | None = None,
+) -> str:
+    """Load compact historical case reminder when an interception matches a motivation."""
+    if case_config is None or result.motivation is None:
+        return ""
+    if case_config.max_few_shot_examples <= 0:
+        return ""
+
+    workspace_dir = _resolve_hook_workspace_dir(payload)
+    start_dir = Path(workspace_dir) if workspace_dir else Path.cwd()
+    cases_path = resolve_config_relative_path(
+        case_config.registry_path, start_dir=start_dir, config_path=config_path
+    ).resolve()
+    if not cases_path.is_file():
+        return ""
+
+    limit = min(2, case_config.max_few_shot_examples)
+    try:
+        return CaseRegistry(cases_path).format_hook_hint(
+            result.motivation, limit=limit
+        )
+    except CaseRegistryError as err:
+        return f"[CaseRegistry warning: {err}]"
+
+
 def _format_allow_decision(resolved_agent: str) -> dict[str, Any]:
     """Format agent-specific allow response JSON without overriding host permissions."""
     if resolved_agent == "antigravity":
-        return {"decision": "allow"}
+        return {"decision": "ask"}
     if resolved_agent == "claude":
         return {}
     return {"allow": True, "action": "proceed"}
@@ -460,7 +327,13 @@ def _format_deny_decision(
     if resolved_agent == "antigravity":
         return {"decision": "deny", "reason": reason}
     if resolved_agent == "claude":
-        return {"decision": "block", "reason": reason}
+        return {
+            "hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "permissionDecision": "deny",
+                "permissionDecisionReason": reason,
+            }
+        }
     action = "block" if result.status == GateStatus.BLOCK else "intercept"
     return {
         "allow": False,
@@ -480,6 +353,8 @@ def evaluate_hook_stdin(
     payload: Mapping[str, Any],
     agent: str = "auto",
     config: GateConfig | None = None,
+    case_config: CaseConfig | None = None,
+    config_path: Path | None = None,
 ) -> dict[str, Any]:
     """Evaluate parsed hook stdin payload via shared CommandInterceptor gate."""
     safe_payload = payload if isinstance(payload, Mapping) else {}
@@ -492,6 +367,11 @@ def evaluate_hook_stdin(
     result = _run_command_interception(cmd, safe_payload, config)
     if result.status in (GateStatus.INTERCEPT_WITH_QUESTION, GateStatus.BLOCK):
         reason_text = _extract_reason_text(result)
+        hint_text = _load_case_hint_text(
+            safe_payload, result, case_config, config_path=config_path
+        )
+        if hint_text:
+            reason_text = f"{reason_text}\n{hint_text}"
         return _format_deny_decision(resolved_agent, result, reason_text)
 
     return _format_allow_decision(resolved_agent)

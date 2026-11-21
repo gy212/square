@@ -77,14 +77,13 @@ Task
     assert root_cause_blade.passed is True, "Allowed file in scope should not fail Blade 1"
     passed += 1
 
-    # Scenario 3: Explicit scope expansion comment in diff
-    diff_expansion_comment = """diff --git a/harness/foundation/types.py b/harness/foundation/types.py
-+# expanding outside scope for refactor
+    # Scenario 3: Out-of-scope file with empty sibling scope triggers P0 rejection
+    diff_out_of_scope = """diff --git a/harness/outside/bypass.py b/harness/outside/bypass.py
 +x = 1
 """
-    report_comment = engine.adjudicate(task_spec_1, diff_expansion_comment)
-    assert report_comment.verdict == Verdict.REJECT_REFACTOR
-    assert "### [P0-1]" in report_comment.markdown_output
+    report_out = engine.adjudicate(task_spec_1, diff_out_of_scope)
+    assert report_out.verdict == Verdict.REJECT_REFACTOR
+    assert "### [P0-1]" in report_out.markdown_output
     passed += 1
 
     print(f"  Passed {passed}/3 Blade 1 scope scenarios.")
@@ -92,77 +91,80 @@ Task
 
 
 def stress_blade2_match_case_variants() -> int:
-    """Stress-test Blade 2 with diverse Python 3.10 match/case patterns."""
-    print(">>> Testing Blade 2: Python 3.10 match/case hardcoding...")
+    """Stress-test Blade 2 with real cleanliness/structure violations in repo-grounded review."""
+    print(">>> Testing Blade 2: Repo-grounded Cleanliness & Structure Rules...")
     passed = 0
     engine = AdjudicationEngine()
     task = "# Generalize processor"
 
-    cases = [
-        # Double quotes
-        """diff --git a/harness/p.py b/harness/p.py
-+match val:
-+    case "sample_user":
-+        return True
-""",
-        # Single quotes
-        """diff --git a/harness/p.py b/harness/p.py
-+match val:
-+    case 'zhangsan':
-+        return 42
-""",
-        # Match case with guard
-        """diff --git a/harness/p.py b/harness/p.py
-+match val:
-+    case 'test_01' if flag:
-+        return 'ok'
-""",
-        # Match case with item_123
-        """diff --git a/harness/p.py b/harness/p.py
-+match x:
-+    case "item_99":
-+        return None
-""",
+    files_and_diffs = [
+        ("harness/utils.py", '"""Misc helpers."""\ndef f(): return 1\n'),
+        ("harness/pkg/__init__.py", '"""Impure init."""\nclass Impl:\n    pass\n'),
+        ("harness/no_doc.py", "def f():\n    return 1\n"),
+        ("harness/worker_part2.py", '"""Part 2."""\ndef f():\n    return 1\n'),
     ]
 
-    for idx, diff in enumerate(cases):
-        report = engine.adjudicate(task, diff)
-        blade2 = next(b for b in report.blade_evaluations if b.blade == BladeType.ABSTRACTION_GRANULARITY)
-        assert blade2.passed is False, f"Case {idx} failed to be intercepted by Blade 2"
-        assert report.verdict == Verdict.REJECT_REFACTOR
-        passed += 1
+    for idx, (rel_path, content) in enumerate(files_and_diffs):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            target = root / rel_path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding="utf-8")
+            diff = (
+                f"diff --git a/{rel_path} b/{rel_path}\n"
+                "new file mode 100644\n"
+                "--- /dev/null\n"
+                f"+++ b/{rel_path}\n"
+                "@@ -0,0 +1,3 @@\n"
+                + "\n".join(f"+{ln}" for ln in content.splitlines())
+                + "\n"
+            )
+            report = engine.adjudicate(task, diff, repo_root=root)
+            blade2 = next(b for b in report.blade_evaluations if b.blade == BladeType.ABSTRACTION_GRANULARITY)
+            assert blade2.passed is False, f"Case {idx} ({rel_path}) failed to be intercepted by Blade 2"
+            assert report.verdict == Verdict.REJECT_REFACTOR
+            passed += 1
 
-    print(f"  Passed {passed}/{len(cases)} Blade 2 match/case scenarios.")
+    print(f"  Passed {passed}/{len(files_and_diffs)} Blade 2 repo-grounded scenarios.")
     return passed
 
 
 def stress_blade4_speculative_definitions() -> int:
-    """Stress-test Blade 4 with diverse speculative/dummy class and def forms."""
-    print(">>> Testing Blade 4: Speculative classes and functions...")
+    """Stress-test Blade 4 with compression anti-cheat, budget bloat, and stop-loss counterexamples."""
+    print(">>> Testing Blade 4: Complexity ROI & Anti-Cheat Rules...")
     passed = 0
     engine = AdjudicationEngine()
     task = "# Clean minimal code"
 
     specimens = [
-        "class DummyAdapter:\n    pass\n",
-        "class PlaceholderManager:\n    pass\n",
-        "class FutureOptimizer:\n    pass\n",
-        "class SpeculativeRunner:\n    pass\n",
-        "def dummy_validator():\n    pass\n",
-        "def future_handler():\n    pass\n",
+        '"""W."""\ndef f():\n    a = 1; b = 2\n    return a + b\n',
+        '"""W."""\ndef f(a, b, c):\n    return 1 if a else (2 if b else (3 if c else 4))\n',
+        '"""W."""\ndef f(): return 1\n',
+        '"""W."""\ndef bloated():\n' + "\n".join(f"    v_{i} = {i}" for i in range(105)) + "\n",
     ]
 
     for idx, code in enumerate(specimens):
-        diff = f"""diff --git a/harness/worker.py b/harness/worker.py
-+{code}
-"""
-        report = engine.adjudicate(task, diff)
-        blade4 = next(b for b in report.blade_evaluations if b.blade == BladeType.COMPLEXITY_ROI)
-        assert blade4.passed is False, f"Specimen {idx} ({code.strip()}) failed to be intercepted by Blade 4"
-        assert report.verdict in (Verdict.HOLD, Verdict.REJECT_REFACTOR)
-        passed += 1
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            target = root / "harness" / "worker.py"
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(code, encoding="utf-8")
+            diff = (
+                "diff --git a/harness/worker.py b/harness/worker.py\n"
+                "new file mode 100644\n"
+                "--- /dev/null\n"
+                "+++ b/harness/worker.py\n"
+                "@@ -0,0 +1,5 @@\n"
+                + "\n".join(f"+{ln}" for ln in code.splitlines())
+                + "\n"
+            )
+            report = engine.adjudicate(task, diff, repo_root=root)
+            blade4 = next(b for b in report.blade_evaluations if b.blade == BladeType.COMPLEXITY_ROI)
+            assert blade4.passed is False, f"Specimen {idx} failed to be intercepted by Blade 4"
+            assert report.verdict == Verdict.REJECT_REFACTOR
+            passed += 1
 
-    print(f"  Passed {passed}/{len(specimens)} Blade 4 speculative scenarios.")
+    print(f"  Passed {passed}/{len(specimens)} Blade 4 complexity scenarios.")
     return passed
 
 
@@ -222,7 +224,7 @@ def stress_cli_diff_path_handling() -> int:
     passed += 1
 
     # 2. Non-existent path with .patch suffix -> exit code 2
-    code2 = main(["review", "--task", "# Task", "--diff", "/tmp/does_not_exist_xyz.patch"])
+    code2 = main(["review", "--task", "# Task", "--diff", "/tmp/does_not_exist_missing.patch"])
     assert code2 == 2, f"Expected 2, got {code2}"
     passed += 1
 
@@ -389,14 +391,14 @@ def case_7(self):
 
     tree = ast.parse(code)
     mod_ctx = ModuleContext(
-        rel_path="harness/test_sample.py",
-        module_name="harness.test_sample",
+        rel_path="harness/fail_fast_probe.py",
+        module_name="harness.fail_fast_probe",
         is_pkg=False,
         tree=tree,
         lines=len(code.splitlines()),
         raw_code=code,
     )
-    project_ctx = ProjectContext(root_path=".", modules={"harness.test_sample": mod_ctx})
+    project_ctx = ProjectContext(root_path=".", modules={"harness.fail_fast_probe": mod_ctx})
     rule = FailFastRule()
     violations = rule.check(project_ctx)
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 from collections import Counter
 from dataclasses import dataclass
+import operator
 import re
 import textwrap
 
@@ -18,12 +19,13 @@ _HEADER_PREFIXES = (
 _F_PREFIXES = frozenset({"f", "rf", "fr"})
 _C_ESCAPES = {"a": "\a", "b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t", "v": "\v", "\\": "\\", '"': '"'}
 _ID_LITERAL_RE = re.compile(r"^[A-Za-z0-9_.\-/]{1,64}$")
-_QUOTED_TOK_RE = re.compile(r'"((?:[^"\\]|\\.)*)"|(\S+)')
 _HUNK_TEST_RE = re.compile(r"^@@[^@]*@@\s*(?:async\s+)?def\s+(test_\w+)\b")
 _HUNK_CLASS_RE = re.compile(r"^@@[^@]*@@\s*class\s+(\w+)\b")
 _CLASS_DEF_RE = re.compile(r"^([ \t]*)class\s+(\w+)\b")
 _DEF_TEST_RE = re.compile(r"^([ \t]*)(?:async\s+)?def\s+(test_\w+)\b")
 _DEF_OR_CLASS_RE = re.compile(r"^([ \t]*)(?:(?:async\s+)?def|class)\s+\w+\b")
+_DEF_OR_CLASS_NAME_RE = re.compile(r"^(?:(?:async\s+)?def|class)\s+([A-Za-z_][A-Za-z0-9_]*)\b")
+_TOP_IMPORT_FROM_RE = re.compile(r"^from\s+(?:\.+[A-Za-z0-9_.]*|[A-Za-z0-9_.]+)\s+import\b")
 _METHOD_SELF_RE = re.compile(r"^[ \t]*(?:async\s+)?def\s+\w+\s*\(\s*(?:self|cls)\b")
 _VERIFY_STMT_RE = re.compile(
     r"^[ \t]*(?:assert(?:\s|\(|$)"
@@ -59,13 +61,53 @@ def _unescape_git_path(raw: str) -> str:
     return re.sub(r"(?:\\[0-7]{3})+|\\.", _repl, raw)
 
 
+def _decode_git_diff_path(raw: str) -> str:
+    """Decode an optionally C-quoted git diff path token."""
+    cleaned = raw.strip()
+    if len(cleaned) >= 2 and cleaned.startswith('"') and cleaned.endswith('"'):
+        return _unescape_git_path(cleaned[1:-1])
+    return cleaned
+
+
+def _parse_c_quoted_prefix(text: str) -> tuple[str, str] | None:
+    """Parse a leading C-quoted string token and return (decoded, remainder)."""
+    if not text.startswith('"'):
+        return None
+    idx = 1
+    total = len(text)
+    while idx < total:
+        ch = text[idx]
+        if ch == "\\":
+            idx += 2
+            continue
+        if ch == '"':
+            return _unescape_git_path(text[1:idx]), text[idx + 1 :]
+        idx += 1
+    return None
+
+
 def parse_diff_header_paths(line: str) -> tuple[str, str] | None:
-    """Parse (a_path, b_path) from a diff --git header supporting quotes and Unicode."""
+    """Parse (a_path, b_path) from a diff --git header supporting quotes, spaces, and Unicode."""
     if not line.startswith("diff --git ") or not (rest := line[11:].strip()):
         return None
+    if rest.startswith('"'):
+        parsed_a = _parse_c_quoted_prefix(rest)
+        if parsed_a is None:
+            return None
+        a_raw, rem = parsed_a[0], parsed_a[1].lstrip()
+        if not rem:
+            return None
+        parsed_b = _parse_c_quoted_prefix(rem) if rem.startswith('"') else None
+        b_raw = parsed_b[0] if parsed_b is not None else rem
+        return a_raw.removeprefix("a/"), b_raw.removeprefix("b/")
     if '"' in rest:
-        tokens = [_unescape_git_path(q) if q else u for q, u in _QUOTED_TOK_RE.findall(rest)]
-        return (tokens[0].removeprefix("a/"), tokens[min(1, len(tokens) - 1)].removeprefix("b/")) if tokens else None
+        quote_idx = rest.find(' "')
+        if quote_idx != -1:
+            a_raw = rest[:quote_idx].strip()
+            rem = rest[quote_idx + 1 :].lstrip()
+            parsed_b = _parse_c_quoted_prefix(rem)
+            b_raw = parsed_b[0] if parsed_b is not None else _decode_git_diff_path(rem)
+            return a_raw.removeprefix("a/"), b_raw.removeprefix("b/")
     if " b/" in rest and rest.startswith("a/"):
         pos, first = 0, None
         while (idx := rest.find(" b/", pos)) != -1:
@@ -322,3 +364,215 @@ def analyze_test_diff(diff_blocks: list[tuple[str, str]]) -> TestDiffSummary:
         if novel := ac - dc:
             deltas.append((tuple(d for d in d_list if unpres[d] > 0), tuple(a for a in a_list if novel[a] > 0)))
     return TestDiffSummary(frozenset(mod_tests), frozenset(del_funcs), frozenset(mod_files), has_unpres, tuple(deltas), "\n".join(add_skel), "\n".join(add_id))
+
+
+def extract_deleted_files(diff_blocks: list[tuple[str, str]]) -> tuple[str, ...]:
+    """Extract relative paths of files physically deleted in the diff."""
+    deleted: list[str] = []
+    for b_path, blk in diff_blocks:
+        lines = blk.splitlines()
+        is_deleted = any(
+            ln == "+++ /dev/null" or ln.startswith("deleted file mode ")
+            for ln in lines
+        )
+        if not is_deleted:
+            continue
+        target = b_path
+        for ln in lines:
+            if ln.startswith("diff --git "):
+                parsed = parse_diff_header_paths(ln)
+                if parsed and parsed[0]:
+                    target = parsed[0]
+                    break
+            elif ln.startswith("--- "):
+                decoded = _decode_git_diff_path(ln[4:])
+                if decoded != "/dev/null":
+                    target = decoded.removeprefix("a/")
+                    break
+        if target and target not in deleted:
+            deleted.append(target)
+    return tuple(deleted)
+
+
+def extract_renamed_source_files(diff_blocks: list[tuple[str, str]]) -> tuple[str, ...]:
+    """Extract original relative paths of Python files moved/renamed in the diff."""
+    renamed: list[str] = []
+    for b_path, blk in diff_blocks:
+        for ln in blk.splitlines():
+            if ln.startswith("rename from "):
+                old_path = _decode_git_diff_path(ln[12:])
+                if old_path and old_path != b_path and old_path not in renamed:
+                    renamed.append(old_path)
+    return tuple(renamed)
+
+
+def _extract_top_level_import_bindings(
+    scanned: list[tuple[str, str, str]], target_tag: str
+) -> list[str]:
+    """Extract top-level 'from ... import' bound names whose lines carry target_tag."""
+    bound: list[str] = []
+    idx, total = 0, len(scanned)
+    while idx < total:
+        tag, stripped, code_raw = scanned[idx]
+        if stripped == stripped.lstrip(" \t") and _TOP_IMPORT_FROM_RE.match(stripped):
+            stmt_lines: list[tuple[str, str]] = []
+            depth = 0
+            while True:
+                nt, ns, nc = scanned[idx]
+                stmt_lines.append((nt, nc))
+                no_comment = ns.split("#", 1)[0]
+                depth += sum(no_comment.count(c) for c in "([{") - sum(
+                    no_comment.count(c) for c in ")]}"
+                )
+                if (depth <= 0 and not nc.rstrip().endswith("\\")) or idx + 1 >= total:
+                    break
+                idx += 1
+            if any(t == target_tag for t, _ in stmt_lines):
+                src = "\n".join(line for _, line in stmt_lines)
+                try:
+                    mod = ast.parse(src)
+                except SyntaxError:
+                    mod = None
+                if mod and mod.body and isinstance(mod.body[0], ast.ImportFrom):
+                    imp = mod.body[0]
+                    if imp.module != "__future__":
+                        for alias in imp.names:
+                            if alias.name == "*":
+                                continue
+                            name = alias.asname or alias.name
+                            if name.startswith("__") and name.endswith("__"):
+                                continue
+                            line_idx = (alias.lineno or 1) - 1
+                            in_target = (
+                                stmt_lines[line_idx][0] == target_tag
+                                if 0 <= line_idx < len(stmt_lines)
+                                else True
+                            )
+                            if in_target:
+                                bound.append(name)
+        idx += 1
+    return bound
+
+
+def extract_deleted_python_symbols(
+    diff_blocks: list[tuple[str, str]],
+) -> tuple[tuple[str, str], ...]:
+    """Extract (file_path, symbol) pairs for removed defs, classes, or top-level imports."""
+    results: list[tuple[str, str]] = []
+    seen_pairs: set[tuple[str, str]] = set()
+    for path, blk in diff_blocks:
+        if not path or not path.endswith(".py"):
+            continue
+        deleted_order: list[str] = []
+        added_names: set[str] = set()
+        for _, hlines in split_block_hunks(blk):
+            pre_s = scan_python_image([(t, ln) for t, ln in hlines if t in (" ", "-")], False)
+            post_s = scan_python_image([(t, ln) for t, ln in hlines if t in (" ", "+")], False)
+            for tag, stripped, _ in pre_s:
+                if tag == "-" and (m := _DEF_OR_CLASS_NAME_RE.match(stripped)):
+                    name = m.group(1)
+                    if not (name.startswith("__") and name.endswith("__")):
+                        deleted_order.append(name)
+            deleted_order.extend(_extract_top_level_import_bindings(pre_s, "-"))
+            for tag, stripped, _ in post_s:
+                if tag == "+" and (m := _DEF_OR_CLASS_NAME_RE.match(stripped)):
+                    added_names.add(m.group(1))
+            added_names.update(_extract_top_level_import_bindings(post_s, "+"))
+        for name in deleted_order:
+            if name not in added_names and (path, name) not in seen_pairs:
+                seen_pairs.add((path, name))
+                results.append((path, name))
+    return tuple(results)
+
+
+_CONST_SENTINEL = object()
+_CMP_OPS: dict[type[ast.cmpop], object] = {
+    ast.Eq: operator.eq,
+    ast.NotEq: operator.ne,
+    ast.Lt: operator.lt,
+    ast.LtE: operator.le,
+    ast.Gt: operator.gt,
+    ast.GtE: operator.ge,
+    ast.Is: operator.is_,
+    ast.IsNot: operator.is_not,
+}
+
+
+def _eval_non_str_const(expr: ast.AST) -> object:
+    """Evaluate primitive non-string constant AST expressions for tautology checks."""
+    if isinstance(expr, ast.Constant) and not isinstance(expr.value, str):
+        return expr.value
+    if (
+        isinstance(expr, ast.UnaryOp)
+        and isinstance(expr.op, (ast.USub, ast.UAdd))
+        and isinstance(expr.operand, ast.Constant)
+        and isinstance(expr.operand.value, (int, float))
+        and not isinstance(expr.operand.value, bool)
+    ):
+        val = expr.operand.value
+        return -val if isinstance(expr.op, ast.USub) else +val
+    return _CONST_SENTINEL
+
+
+def _const_truth(node: ast.AST) -> bool | None:
+    """Return True/False if node has constant truth value, or None if runtime-dependent."""
+    if isinstance(node, ast.Constant):
+        return None if isinstance(node.value, str) else bool(node.value)
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+        inner = _const_truth(node.operand)
+        return None if inner is None else (not inner)
+    if isinstance(node, ast.Compare):
+        cur = _eval_non_str_const(node.left)
+        if cur is _CONST_SENTINEL:
+            return None
+        for op, comp in zip(node.ops, node.comparators):
+            nxt, fn = _eval_non_str_const(comp), _CMP_OPS.get(type(op))
+            if nxt is _CONST_SENTINEL or fn is None:
+                return None
+            try:
+                if not fn(cur, nxt):  # type: ignore[operator]
+                    return False
+            except TypeError:
+                return None
+            cur = nxt
+        return True
+    if isinstance(node, ast.BoolOp) and isinstance(node.op, (ast.Or, ast.And)):
+        vals = [_const_truth(v) for v in node.values]
+        target = isinstance(node.op, ast.Or)
+        if any(v is target for v in vals):
+            return target
+        return (not target) if all(v is (not target) for v in vals) else None
+    return None
+
+
+def has_constant_tautology(added_test_code: str) -> bool:
+    """Detect constant-truth assert tautologies via AST without false-positiving 'and True'."""
+    if not added_test_code.strip():
+        return False
+    try:
+        mod = ast.parse(textwrap.dedent(added_test_code))
+        if any(isinstance(n, ast.Assert) and _const_truth(n.test) is True for n in ast.walk(mod)):
+            return True
+    except SyntaxError:
+        pass
+    lines = added_test_code.splitlines()
+    idx, total = 0, len(lines)
+    while idx < total:
+        if re.match(r"^assert(?:\s|\(|$)", lines[idx].lstrip(" \t")):
+            chunk, depth = [], 0
+            while idx < total:
+                ln = lines[idx]
+                chunk.append(ln)
+                code = ln.split("#", 1)[0]
+                depth += sum(code.count(c) for c in "([{") - sum(code.count(c) for c in ")]}")
+                if (depth <= 0 and not code.rstrip().endswith("\\")) or idx + 1 >= total:
+                    break
+                idx += 1
+            try:
+                stmt_mod = ast.parse(textwrap.dedent("\n".join(chunk)).strip())
+                if stmt_mod.body and isinstance(stmt_mod.body[0], ast.Assert) and _const_truth(stmt_mod.body[0].test) is True:
+                    return True
+            except SyntaxError:
+                pass
+        idx += 1
+    return False

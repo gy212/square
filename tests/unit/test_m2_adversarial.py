@@ -1,11 +1,18 @@
 """Adversarial stress-testing suite for Milestone 2 AST guards & Dynamic Gate Engine."""
 
+import ast
 import sys
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
 
+from harness.ast import (
+    IGNORED_SCAN_DIRS,
+    is_excluded_path,
+    is_ignored_dir_name,
+    is_test_module,
+)
 from harness.ast.standard_parser import StandardAstParser
 from harness.ast.tree_sitter_adapter import TreeSitterParser
 from harness.foundation.exceptions import ArchitectureViolationError
@@ -162,6 +169,61 @@ class TestAstDualEngineAdversarial:
         assert not res.syntax_valid
         assert "File read failure" in (res.error_message or "")
 
+    def test_anti_cheating_scoped_qualname_symbols(self):
+        code = (
+            "top = 1; top2 = 2\n"
+            "def helper_fn():\n"
+            "    a = 1; b = 2\n"
+            "class Worker:\n"
+            "    def run(self):\n"
+            "        def inner():\n"
+            "            x = 1; y = 2\n"
+            "        u = 1; v = 2\n"
+            "    def pick(self, a, b):\n"
+            "        return 1 if a else (2 if b else 3)\n"
+            "    def step(self):\n"
+            "        if True: return 1\n"
+            "def fast(): return True\n"
+        )
+        violations = self.parser.detect_anti_cheating_source(code, rel_path="pkg/mod.py")
+        pairs = {(v.rule_name, v.symbol) for v in violations}
+        expected = {
+            ("anti_cheat_compression.semicolon_chaining", "semicolon_chaining@<module>"),
+            ("anti_cheat_compression.semicolon_chaining", "semicolon_chaining@helper_fn"),
+            ("anti_cheat_compression.semicolon_chaining", "semicolon_chaining@Worker.run.<locals>.inner"),
+            ("anti_cheat_compression.semicolon_chaining", "semicolon_chaining@Worker.run"),
+            ("anti_cheat_compression.nested_ternary", "nested_ternary@Worker.pick"),
+            ("anti_cheat_compression.single_line_compound", "single_line_compound@Worker.step"),
+            ("anti_cheat_compression.single_line_compound", "single_line_compound@fast"),
+        }
+        assert expected <= pairs
+
+    def test_module_classifier_ssot_and_trailing_slash_excludes(self):
+        assert "migrations" in IGNORED_SCAN_DIRS
+        assert is_ignored_dir_name("migrations")
+        assert is_ignored_dir_name(".venv_ci")
+        assert is_ignored_dir_name("pkg.egg-info")
+        assert not is_ignored_dir_name("src")
+
+        prod_tree = ast.parse("class Rule:\n    pass\n")
+        test_tree = ast.parse("def test_behavior():\n    assert True\n")
+        assert not is_test_module(("harness", "rules", "test_contract_rule.py"), prod_tree)
+        assert not is_test_module(("pkg", "ab_test.py"), prod_tree)
+        assert is_test_module(("pkg", "ab_test.py"), test_tree)
+        assert is_test_module(("tests", "helper.py"), prod_tree)
+        assert is_test_module(("pkg", "conftest.py"), prod_tree)
+
+        assert not is_excluded_path("gen_foo.py", ("gen*/",), is_dir=False)
+        assert not is_excluded_path("pkg/gen_foo.py", ("gen*/",), is_dir=False)
+        assert is_excluded_path("gen_dir", ("gen*/",), is_dir=True)
+        assert is_excluded_path("pkg/gen_dir/mod.py", ("gen*/",), is_dir=False)
+        assert not is_excluded_path("vendor", ("vendor/",), is_dir=False)
+        assert is_excluded_path("vendor", ("vendor/",), is_dir=True)
+        assert is_excluded_path("pkg/vendor/mod.py", ("vendor/",), is_dir=False)
+        assert not is_excluded_path("src/gen_foo.py", ("src/gen*/",), is_dir=False)
+        assert is_excluded_path("src/gen_out/mod.py", ("src/gen*/",), is_dir=False)
+        assert is_excluded_path("pkg/api.pb.py", ("*.pb.py",), is_dir=False)
+
 
 # =============================================================================
 # 2. Anti-Cheating Compression Rule Stress Tests (anti_cheat_rule.py)
@@ -298,11 +360,24 @@ value = 42
         assert "FunctionDef" in compound_v[0].message
 
     def test_single_line_class_caught(self):
-        code = "class Empty: pass\n"
+        code = "class Compact: x = 1\n"
         violations = self.rule.check_source(code)
         compound_v = [v for v in violations if "single_line_compound" in v.rule_name]
         assert len(compound_v) == 1
         assert "ClassDef" in compound_v[0].message
+
+    def test_single_line_empty_stubs_allowed(self):
+        code = (
+            "from typing import Protocol, overload\n"
+            "class CustomError(Exception): pass\n"
+            "class Proto(Protocol):\n"
+            "    def run(self, x: int) -> str: ...\n"
+            "@overload\n"
+            "def f(x: int) -> int: ...\n"
+        )
+        violations = self.rule.check_source(code)
+        compound_v = [v for v in violations if "single_line_compound" in v.rule_name]
+        assert len(compound_v) == 0
 
     def test_single_line_except_caught(self):
         code = "try:\n    risky()\nexcept ValueError: recover()\n"

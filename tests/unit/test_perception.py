@@ -14,7 +14,7 @@ from harness.foundation.types import (
 )
 from harness.perception.classifier import CommandClassifier, CommandInterceptor
 from harness.perception.questions import QuestionGenerator
-from harness.perception.router import TieredRouter
+from harness.perception.router import TieredRouter, extract_reader_operands
 
 
 class TestQuestionGenerator:
@@ -899,3 +899,110 @@ class TestCommandInterceptor:
         res = interceptor.intercept("(pytest tests/unit/test_ast.py && echo done)")
         assert res.status == GateStatus.ALLOW
         assert res.matched_rule in (None, "allowed")
+
+    def test_router_honors_gate_config_extensions_and_patterns_in_commands(self) -> None:
+        """cat/head/tail commands honor fast_path_extensions and fast_path_patterns from GateConfig."""
+        cfg = GateConfig(
+            fast_path_extensions=(".custom",),
+            fast_path_patterns=("notes/*",),
+        )
+        router = TieredRouter(config=cfg)
+        assert router.is_fast_path_command("cat guide.custom") is True
+        assert router.is_fast_path_command("head -n 20 notes/todo.txt") is True
+        assert router.is_fast_path_command("tail notes/log") is True
+        assert router.is_fast_path_command("cat docs/app.py") is False
+        assert router.is_fast_path_command("cat") is False
+
+    @pytest.mark.parametrize(
+        "cmd,expected",
+        [
+            ("cat >README.md", False),
+            ("cat a.md >docs/b.md", False),
+            ("cat a.md >>docs/b.md", False),
+            ("cat a.md > app.py", False),
+            ("cat < docs/a.md", False),
+            ("head -n 5 docs/a.md > out.txt", False),
+            ("cat README.md", True),
+            ("head -n 20 docs/guide.md", True),
+            ('cat "docs/a>b.md"', True),
+        ],
+    )
+    def test_router_rejects_redirections_on_fast_path_readers(
+        self, cmd: str, expected: bool
+    ) -> None:
+        """cat/head/tail commands with unquoted redirections are never granted fast-path."""
+        assert TieredRouter().is_fast_path_command(cmd) is expected
+
+    def test_post_verification_read_uses_language_extensions_without_harness_hardcode(self) -> None:
+        """Post-test reads of .ts/.go source files are intercepted; non-source files under harness/ pass."""
+        clf = CommandClassifier()
+        ctx_ts = ExecutionContext(
+            command="cat src/app.ts",
+            working_dir="/tmp",
+            modified_files=(),
+            history_commands=("pytest tests/unit/test_ast.py",),
+        )
+        assert clf.classify("cat src/app.ts", context=ctx_ts)[0] == "post_verification_extra_read"
+
+        ctx_doc = ExecutionContext(
+            command="cat harness/README.md",
+            working_dir="/tmp",
+            modified_files=(),
+            history_commands=("pytest tests/unit/test_ast.py",),
+        )
+        assert clf.classify("cat harness/README.md", context=ctx_doc)[0] is None
+
+    def test_fast_path_file_strict_gate_precedence_over_patterns(self) -> None:
+        """Strict-gate extensions (.py/.sh) are never bypassed even when fast_path_patterns match."""
+        cfg = GateConfig(fast_path_patterns=("docs/*",))
+        router = TieredRouter(config=cfg)
+        assert router.is_fast_path_file("docs/app.py") is False
+        assert router.is_fast_path_file("docs/run.sh") is False
+        assert router.is_fast_path_file("docs/guide.md") is True
+
+    @pytest.mark.parametrize(
+        "cmd,expected",
+        [
+            ("ruff format . > evil.py", False),
+            ("black app.py >> out.txt", False),
+            ("glow README.md > out.md", False),
+            ("black $(id).py", False),
+            ("glow `id`.md", False),
+            ('black "docs/$(cat secret.py).py"', False),
+            ('cat "docs/$(cat secret.py).md"', False),
+            ('cat "docs/`cat secret.py`.md"', False),
+            ("cat 'docs/$(echo a).md'", True),
+            ('cat "docs/a>b.md"', True),
+            ("cat -- -secret.py README.md", False),
+            ("head -n 5 -- -secret.py", False),
+            ("cat -- README.md", True),
+        ],
+    )
+    def test_router_blocks_redirections_substitutions_and_double_dash_secret_files(
+        self, cmd: str, expected: bool
+    ) -> None:
+        """All fast-path branches reject redirections, command substitutions (incl. double quotes), and '--' strict files."""
+        assert TieredRouter().is_fast_path_command(cmd) is expected
+
+    def test_extract_reader_operands_and_post_verification_double_dash(self) -> None:
+        """extract_reader_operands honors '--' terminator and prevents cat -- -secret.py evasion."""
+        assert extract_reader_operands(["head", "-n", "20", "--", "-secret.py", "a.md"], "head") == [
+            "-secret.py",
+            "a.md",
+        ]
+        clf = CommandClassifier()
+        ctx_py = ExecutionContext(
+            command="cat -- -secret.py",
+            working_dir="/tmp",
+            modified_files=(),
+            history_commands=("pytest tests/unit/test_ast.py",),
+        )
+        assert clf.classify("cat -- -secret.py", context=ctx_py)[0] == "post_verification_extra_read"
+
+        ctx_md = ExecutionContext(
+            command="cat -- README.md",
+            working_dir="/tmp",
+            modified_files=(),
+            history_commands=("pytest tests/unit/test_ast.py",),
+        )
+        assert clf.classify("cat -- README.md", context=ctx_md)[0] is None

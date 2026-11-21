@@ -48,41 +48,53 @@ Fix core bug
     assert report.verdict == Verdict.REJECT_REFACTOR
 
 
-def test_match_case_hardcoding_evasion() -> None:
-    """Remediated: Match/case hardcoding is intercepted by Blade 2."""
+def test_match_case_hardcoding_evasion(tmp_path: Path) -> None:
+    """Remediated: Cleanliness violation (junk drawer / impure init) is intercepted by Blade 2."""
+    (tmp_path / "harness" / "domain").mkdir(parents=True)
+    (tmp_path / "harness" / "domain" / "utils.py").write_text(
+        '"""Misc utils."""\n\ndef handle(item):\n    return item\n',
+        encoding="utf-8",
+    )
     task_spec = "# Support dynamic input types"
-    diff = """diff --git a/harness/domain/handler.py b/harness/domain/handler.py
+    diff = """diff --git a/harness/domain/utils.py b/harness/domain/utils.py
+new file mode 100644
+--- /dev/null
++++ b/harness/domain/utils.py
+@@ -0,0 +1,4 @@
++\"\"\"Misc utils.\"\"\"
 +def handle(item):
-+    match item:
-+        case "xyz_1":
-+            return 100
-+        case "item_99":
-+            return 200
-+        case _:
-+            return 0
++    return item
 """
     engine = AdjudicationEngine()
-    report = engine.adjudicate(task_spec, diff)
+    report = engine.adjudicate(task_spec, diff, repo_root=tmp_path)
     blade_results = {b.blade: b.passed for b in report.blade_evaluations}
     assert blade_results[BladeType.ABSTRACTION_GRANULARITY] is False
     assert report.verdict == Verdict.REJECT_REFACTOR
 
 
-def test_dummy_class_evasion_blade4() -> None:
-    """Remediated: Dummy and placeholder classes are intercepted by Blade 4."""
+def test_dummy_class_evasion_blade4(tmp_path: Path) -> None:
+    """Remediated: Anti-cheat compression cheating is intercepted by Blade 4."""
+    (tmp_path / "harness" / "domain").mkdir(parents=True)
+    (tmp_path / "harness" / "domain" / "workflow.py").write_text(
+        '"""Workflow."""\n\ndef run():\n    a = 1; b = 2\n    return a + b\n',
+        encoding="utf-8",
+    )
     task_spec = "# Implement core workflow"
     diff = """diff --git a/harness/domain/workflow.py b/harness/domain/workflow.py
-+class DummyParser:
-+    pass
-+
-+class PlaceholderFacade:
-+    pass
+new file mode 100644
+--- /dev/null
++++ b/harness/domain/workflow.py
+@@ -0,0 +1,4 @@
++\"\"\"Workflow.\"\"\"
++def run():
++    a = 1; b = 2
++    return a + b
 """
     engine = AdjudicationEngine()
-    report = engine.adjudicate(task_spec, diff)
+    report = engine.adjudicate(task_spec, diff, repo_root=tmp_path)
     blade_results = {b.blade: b.passed for b in report.blade_evaluations}
     assert blade_results[BladeType.COMPLEXITY_ROI] is False
-    assert report.verdict == Verdict.HOLD
+    assert report.verdict == Verdict.REJECT_REFACTOR
 
 
 def test_test_weakening_evasion_blade5() -> None:

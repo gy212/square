@@ -94,6 +94,7 @@ class Violation:
     message: str
     severity: Severity = Severity.ERROR
     phase: str = "P1"
+    symbol: str = ""
 
 
 @dataclass(frozen=True)
@@ -165,27 +166,7 @@ class BladeResult:
     observations: tuple[str, ...] = ()
     fatal_cause: str | None = None
     remediation: str | None = None
-
-
-@dataclass(frozen=True)
-class ReviewContext:
-    """Context required for unanchored independent adjudication."""
-
-    pr_id: str
-    task_spec: str
-    pr_diff: str
-    modified_files: tuple[str, ...] = ()
-
-
-@dataclass(frozen=True)
-class AdjudicationReport:
-    """Comprehensive adjudication report for a pull request."""
-
-    verdict: Verdict
-    fatal_cause: str
-    blade_evaluations: tuple[BladeResult, ...] = ()
-    markdown_output: str = ""
-    created_at: str = ""
+    severity: str | None = None
 
 
 @dataclass(frozen=True)
@@ -200,3 +181,50 @@ class AntiPatternCase:
     fatal_cause_analysis: str
     tags: tuple[str, ...] = ()
     created_at: str = ""
+
+
+@dataclass(frozen=True)
+class ReviewContext:
+    """Context required for unanchored independent adjudication."""
+
+    pr_id: str = ""
+    task_spec: str = ""
+    pr_diff: str = ""
+    modified_files: tuple[str, ...] = ()
+    repo_root: str | None = None
+    injected_cases: tuple[AntiPatternCase, ...] = ()
+    few_shot_prompt: str = ""
+
+
+@dataclass(frozen=True)
+class AdjudicationReport:
+    """Comprehensive adjudication report for a pull request."""
+
+    verdict: Verdict
+    fatal_cause: str
+    blade_evaluations: tuple[BladeResult, ...] = ()
+    markdown_output: str = ""
+    created_at: str = ""
+    prompt_bundle_markdown: str = ""
+    structured_payload_json: str = ""
+    semantic_review_used: bool = False
+    llm_provider: str | None = None
+    llm_model: str | None = None
+
+
+def resolve_blade_severity(result: BladeResult) -> str:
+    """Resolve canonical severity ('NONE', 'P0', or 'P1') for a BladeResult."""
+    if result.severity in ("NONE", "P0", "P1"):
+        return result.severity
+    if result.severity is not None:
+        raise ValueError(f"Invalid BladeResult severity: {result.severity!r}")
+    if result.passed:
+        return "NONE"
+    cause = (result.fatal_cause or "").lstrip()
+    if cause.startswith("[P1]"):
+        return "P1"
+    if cause.startswith("[P0]"):
+        return "P0"
+    if result.score == 0.0:
+        return "P0"
+    return "P1"

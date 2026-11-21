@@ -1,9 +1,165 @@
-"""Architecture ratchet ledger comparing actual violations against allowlist baselines."""
+"""Architecture ratchet ledger, fingerprint baseline snapshot, and regression enforcement."""
 
+from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Sequence
 
-from harness.foundation.exceptions import ArchitectureViolationError, ConfigurationError
+from harness.foundation.atomic_io import atomic_read_json, atomic_write_json
+from harness.foundation.exceptions import (
+    ArchitectureViolationError,
+    AtomicIOError,
+    ConfigurationError,
+)
 from harness.foundation.types import RatchetState, Severity, Violation
+
+_SUPPORTED_SCHEMA_VERSION = "1.0"
+
+
+@dataclass(frozen=True)
+class RatchetBaseline:
+    """Immutable snapshot of registered architecture ratchet baselines."""
+
+    schema_version: str = _SUPPORTED_SCHEMA_VERSION
+    entry_ceiling: int = 0
+    entries: dict[str, dict[str, int]] = field(default_factory=dict)
+
+
+def violation_fingerprint(v: Violation) -> str:
+    """Compute a line-number-independent deterministic fingerprint for a violation."""
+    norm_path = v.path.replace("\\", "/")
+    if v.symbol:
+        return f"{norm_path}::{v.symbol}"
+    return norm_path
+
+
+def aggregate_violations(
+    violations: Sequence[Violation],
+) -> dict[str, dict[str, int]]:
+    """Aggregate blocking (ERROR/FATAL) violations into {rule_name: {fingerprint: count}}."""
+    grouped: dict[str, dict[str, int]] = {}
+    for v in violations:
+        if v.severity not in (Severity.ERROR, Severity.FATAL):
+            continue
+        fp = violation_fingerprint(v)
+        rule_bucket = grouped.setdefault(v.rule_name, {})
+        rule_bucket[fp] = rule_bucket.get(fp, 0) + 1
+
+    return {
+        rule: {fp: rule_bucket[fp] for fp in sorted(rule_bucket)}
+        for rule, rule_bucket in sorted(grouped.items())
+    }
+
+
+def build_baseline(
+    violations: Sequence[Violation],
+    schema_version: str = _SUPPORTED_SCHEMA_VERSION,
+) -> RatchetBaseline:
+    """Create a RatchetBaseline snapshot from blocking violations."""
+    entries = aggregate_violations(violations)
+    total_entries = sum(len(table) for table in entries.values())
+    return RatchetBaseline(
+        schema_version=schema_version,
+        entry_ceiling=total_entries,
+        entries=entries,
+    )
+
+
+def _validate_non_bool_int(raw_val: Any, key: str) -> int:
+    """Validate that raw_val is a non-boolean non-negative integer."""
+    if isinstance(raw_val, bool) or not isinstance(raw_val, int):
+        raise ConfigurationError(
+            f"Invalid baseline integer for '{key}': expected int, got {type(raw_val).__name__}.",
+            key=key,
+        )
+    if raw_val < 0:
+        raise ConfigurationError(
+            f"Invalid baseline integer for '{key}': cannot be negative (got {raw_val}).",
+            key=key,
+        )
+    return raw_val
+
+
+def load_baseline(path: Path | str) -> RatchetBaseline:
+    """Load and validate a RatchetBaseline JSON file via atomic_io."""
+    target = Path(path)
+    try:
+        data = atomic_read_json(target)
+    except (FileNotFoundError, AtomicIOError) as exc:
+        raise ConfigurationError(
+            f"Failed to load baseline file '{target}': {exc}",
+            key=str(target),
+        ) from exc
+
+    if not isinstance(data, dict):
+        raise ConfigurationError(
+            f"Invalid baseline root in '{target}': expected JSON object.",
+            key=str(target),
+        )
+
+    schema_version = data.get("schema_version")
+    if schema_version != _SUPPORTED_SCHEMA_VERSION:
+        raise ConfigurationError(
+            f"Unsupported baseline schema_version '{schema_version}' in '{target}'.",
+            key="schema_version",
+        )
+
+    if "entry_ceiling" not in data:
+        raise ConfigurationError(
+            f"Missing required field 'entry_ceiling' in '{target}'.",
+            key="entry_ceiling",
+        )
+    entry_ceiling = _validate_non_bool_int(data["entry_ceiling"], "entry_ceiling")
+
+    raw_entries = data.get("entries")
+    if not isinstance(raw_entries, dict):
+        raise ConfigurationError(
+            f"Invalid 'entries' in '{target}': expected mapping.",
+            key="entries",
+        )
+
+    entries: dict[str, dict[str, int]] = {}
+    for rule_name, rule_table in sorted(raw_entries.items()):
+        if not isinstance(rule_name, str) or not rule_name.strip():
+            raise ConfigurationError(
+                f"Invalid rule key {rule_name!r} in '{target}'.",
+                key="entries",
+            )
+        if not isinstance(rule_table, dict):
+            raise ConfigurationError(
+                f"Invalid table for rule '{rule_name}' in '{target}': expected mapping.",
+                key=f"entries.{rule_name}",
+            )
+        clean_table: dict[str, int] = {}
+        for fp, count in sorted(rule_table.items()):
+            if not isinstance(fp, str) or not fp.strip():
+                raise ConfigurationError(
+                    f"Invalid fingerprint {fp!r} in rule '{rule_name}'.",
+                    key=f"entries.{rule_name}",
+                )
+            clean_table[fp] = _validate_non_bool_int(
+                count, f"entries.{rule_name}.{fp}"
+            )
+        entries[rule_name] = clean_table
+
+    return RatchetBaseline(
+        schema_version=schema_version,
+        entry_ceiling=entry_ceiling,
+        entries=entries,
+    )
+
+
+def save_baseline(path: Path | str, baseline: RatchetBaseline) -> None:
+    """Persist a RatchetBaseline snapshot atomically with sorted keys for minimal git diff."""
+    sorted_entries = {
+        rule: {fp: table[fp] for fp in sorted(table)}
+        for rule, table in sorted(baseline.entries.items())
+    }
+    payload = {
+        "schema_version": baseline.schema_version,
+        "entry_ceiling": baseline.entry_ceiling,
+        "entries": sorted_entries,
+    }
+    atomic_write_json(path, payload)
 
 
 def _extract_limit(val: Any, key: str | None = None) -> int:
@@ -22,10 +178,11 @@ def _extract_limit(val: Any, key: str | None = None) -> int:
             )
         raw_val = val[0]
 
-    if isinstance(raw_val, bool):
+    if isinstance(raw_val, (bool, float)):
         key_str = f" for '{key}'" if key else ""
+        kind = "boolean" if isinstance(raw_val, bool) else "float"
         raise ConfigurationError(
-            f"Invalid ratchet limit{key_str}: expected integer, got boolean {raw_val!r}.",
+            f"Invalid ratchet limit{key_str}: expected integer, got {kind} {raw_val!r}.",
             key=key,
         )
 
@@ -59,12 +216,6 @@ def ratchet(
     Supports both signatures:
     - ratchet(actual, allowed, rule_name="ratchet")
     - ratchet(rule_name, actual, baseline)
-
-    Returns a list of error strings:
-    - If actual > allowed: regression error!
-    - If actual < allowed: violation decreased, must update allowlist!
-    - If key in actual not in allowed: new unregistered violation!
-    - If key in allowed not in actual: eliminated violation, must remove from allowlist!
     """
     if isinstance(arg1, str):
         r_name = arg1
@@ -77,7 +228,6 @@ def ratchet(
 
     errors: list[str] = []
 
-    # Check for new or increased violations
     for key, count in sorted(actual.items(), key=lambda item: str(item[0])):
         if key not in allowed:
             errors.append(
@@ -91,7 +241,6 @@ def ratchet(
                     f"(actual: {count} > allowed: {limit})"
                 )
 
-    # Check for decreased or eliminated violations
     for key, val in sorted(allowed.items(), key=lambda item: str(item[0])):
         limit = _extract_limit(val, key=key)
         if key not in actual:
@@ -111,13 +260,25 @@ def ratchet(
 class RatchetEngine:
     """Enforces monotonic architecture improvement and zero regressions."""
 
-    def __init__(self, entry_ceiling: int = 0) -> None:
+    def __init__(
+        self,
+        entry_ceiling: int = 0,
+        max_ceiling: int | None = None,
+        baseline_source: str = ".harness-baseline.json",
+    ) -> None:
         self._entry_ceiling = entry_ceiling
+        self._max_ceiling = max_ceiling
+        self._baseline_source = baseline_source
 
     def verify_ceiling(self, tables: Sequence[dict[str, Any]]) -> list[str]:
-        """Verify that total registered entries strictly match entry_ceiling."""
+        """Verify that total registered entries strictly match entry_ceiling and max_ceiling."""
         total_entries = sum(len(t) for t in tables)
         errors: list[str] = []
+
+        if self._max_ceiling is not None and total_entries > self._max_ceiling:
+            errors.append(
+                f"Total baseline entries ({total_entries}) exceeded max ceiling ({self._max_ceiling})."
+            )
 
         if total_entries > self._entry_ceiling:
             errors.append(
@@ -127,7 +288,7 @@ class RatchetEngine:
         elif total_entries < self._entry_ceiling:
             errors.append(
                 f"Total allowlist entries ({total_entries}) is below ceiling ({self._entry_ceiling}). "
-                "Lower ENTRY_CEILING in architecture_allowlist.py to lock in progress!"
+                f"Lower ENTRY_CEILING / entry_ceiling in {self._baseline_source} to lock in progress!"
             )
 
         return errors
@@ -150,22 +311,33 @@ class RatchetEngine:
         all_errors: list[str] = []
         total_violations = sum(sum(v.values()) for v in actual_by_rule.values())
 
-        # 1. Compare each rule's actual vs allowed
         all_rule_names = set(actual_by_rule.keys()) | set(allowed_by_rule.keys())
         for r_name in sorted(all_rule_names):
             act = actual_by_rule.get(r_name, {})
             allow = allowed_by_rule.get(r_name, {})
             all_errors.extend(ratchet(act, allow, rule_name=r_name))
 
-        # 2. Check total entries ceiling
-        ceiling_errors = self.verify_ceiling(list(allowed_by_rule.values()))
-        all_errors.extend(ceiling_errors)
+        all_errors.extend(self.verify_ceiling(list(allowed_by_rule.values())))
 
         return RatchetState(
             entry_ceiling=self._entry_ceiling,
             current_violations=total_violations,
             entries=tuple(all_errors),
         )
+
+    def evaluate_violations(
+        self,
+        violations: Sequence[Violation],
+        baseline: RatchetBaseline,
+    ) -> RatchetState:
+        """Evaluate blocking violations against a RatchetBaseline snapshot and max_ceiling."""
+        actual_by_rule = aggregate_violations(violations)
+        evaluator = RatchetEngine(
+            entry_ceiling=baseline.entry_ceiling,
+            max_ceiling=self._max_ceiling,
+            baseline_source=self._baseline_source,
+        )
+        return evaluator.evaluate_all(actual_by_rule, baseline.entries)
 
     def check_and_raise(
         self,
@@ -178,10 +350,11 @@ class RatchetEngine:
             violations = tuple(
                 Violation(
                     rule_name="ratchet_regression",
-                    path="tests/architecture_allowlist.py",
+                    path=self._baseline_source,
                     lineno=1,
                     message=err,
                     severity=Severity.ERROR,
+                    symbol="ratchet_regression",
                 )
                 for err in state.entries
             )

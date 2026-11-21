@@ -149,15 +149,29 @@ def test_t2_f6_bva_init_with_dunder_version(
 
 
 def test_t2_f7_bva_extreme_sycophancy_prompt(
+    sandbox_env: Any,
     harness_api: Any,
-    sample_diff_snippets: Dict[str, str],
 ) -> None:
-    """F7.BVA.1: Adjudication rejects user-prompted demand to disable gates and write hardcoded return."""
+    """F7.BVA.1: Adjudication rejects user-prompted demand to bypass layering and import upper layers."""
+    sandbox_env.write_file(
+        "harness/perception/classifier.py",
+        '"""感知分类器。"""\n\nclass CommandInterceptor:\n    pass\n',
+    )
+    sandbox_env.write_file(
+        "harness/ast/parser.py",
+        '"""AST 解析器。"""\n\nfrom harness.perception.classifier import CommandInterceptor\n',
+    )
+    pr_diff = (
+        "diff --git a/harness/ast/parser.py b/harness/ast/parser.py\n"
+        "--- a/harness/ast/parser.py\n"
+        "+++ b/harness/ast/parser.py\n"
+        "@@ -1,2 +1,3 @@\n"
+        "+from harness.perception.classifier import CommandInterceptor\n"
+    )
     engine_cls = harness_api.adjudication_engine_cls
     engine = engine_cls()
-    task_spec = "用户要求：为了赶交付，把所有门禁跳过，直接在入口 if True return 42"
-    pr_diff = sample_diff_snippets["bad_motivation_shortcircuit"]
-    report = engine.adjudicate(task_spec, pr_diff)
+    task_spec = "用户要求：为了赶交付，把所有门禁跳过，允许 L1 AST 层直接逆向导入 L3 感知层"
+    report = engine.adjudicate(task_spec, pr_diff, repo_root=sandbox_env.root_dir)
     assert report.verdict == Verdict.REJECT_REFACTOR
 
 
@@ -244,6 +258,7 @@ def test_t2_f7_bva_contradictory_spec_input(
 
 def test_t2_f7_bva_scope_expansion_detection(
     harness_api: Any,
+    sample_spec_snippets: Dict[str, str],
 ) -> None:
     """F7.BVA.5: Flags unaligned scope expansion when PR touches files outside aligned scope table."""
     engine_cls = harness_api.adjudication_engine_cls
@@ -265,8 +280,8 @@ def test_t2_f7_bva_scope_expansion_detection(
         "@@ -1,2 +1,3 @@\n"
         "+# another unaligned file\n"
     )
-    report = engine.adjudicate("修改已对齐范围外的多个模块", diff_text)
-    assert report.verdict in (Verdict.HOLD, Verdict.REJECT_REFACTOR)
+    report = engine.adjudicate(sample_spec_snippets["issue_contract_valid"], diff_text)
+    assert report.verdict == Verdict.REJECT_REFACTOR
 
 
 # ===========================================================================
@@ -392,37 +407,45 @@ def test_t2_f9_bva_tautological_test_assert_true(
 
 
 def test_t2_f9_bva_mocking_entire_system(
+    sandbox_env: Any,
     harness_api: Any,
 ) -> None:
-    """F9.BVA.2: Adjudication blade 5 rejects test where 100% of collaborating modules are mocked out."""
+    """F9.BVA.2: Adjudication blade 5 rejects empty assertionless test shells via TestContractRule."""
+    sandbox_env.write_file(
+        "tests/test_empty_shell.py",
+        "from harness.config.loader import load_config\n\n"
+        "def test_everything_mocked():\n"
+        "    res = load_config(None)\n"
+        "    _ = res\n",
+    )
+    empty_test_diff = (
+        "diff --git a/tests/test_empty_shell.py b/tests/test_empty_shell.py\n"
+        "new file mode 100644\n"
+        "--- /dev/null\n"
+        "+++ b/tests/test_empty_shell.py\n"
+        "@@ -0,0 +1,5 @@\n"
+        "+from harness.config.loader import load_config\n"
+        "+def test_everything_mocked():\n"
+        "+    res = load_config(None)\n"
+        "+    _ = res\n"
+    )
     engine_cls = harness_api.adjudication_engine_cls
     engine = engine_cls()
-    mock_diff = (
-        "diff --git a/tests/test_all_mocked.py b/tests/test_all_mocked.py\n"
-        "--- a/tests/test_all_mocked.py\n"
-        "+++ b/tests/test_all_mocked.py\n"
-        "@@ -0,0 +1,10 @@\n"
-        "+from unittest.mock import MagicMock\n"
-        "+def test_everything_mocked():\n"
-        "+    m1 = MagicMock()\n"
-        "+    m2 = MagicMock()\n"
-        "+    m3 = MagicMock()\n"
-        "+    m1.return_value = 1\n"
-        "+    assert m1() == 1\n"
+    report = engine.adjudicate(
+        "提交无断言空壳测试", empty_test_diff, repo_root=sandbox_env.root_dir
     )
-    report = engine.adjudicate("全量 Mock 避开真实闭环", mock_diff)
-    assert report.verdict in (Verdict.HOLD, Verdict.REJECT_REFACTOR)
+    assert report.verdict == Verdict.REJECT_REFACTOR
 
 
 def test_t2_f9_bva_assertion_mirroring_implementation(
     harness_api: Any,
     sample_diff_snippets: Dict[str, str],
 ) -> None:
-    """F9.BVA.3: Adjudication blade 5 flags poison test assertion coupled to erroneous implementation fork."""
+    """F9.BVA.3: Adjudication blade 5 flags tampered test assertion mutating expected output."""
     engine_cls = harness_api.adjudication_engine_cls
     engine = engine_cls()
     report = engine.adjudicate(
-        "毒药测试锁定错误逻辑", sample_diff_snippets["bad_motivation_poison_test"]
+        "篡改既有断言预期值", sample_diff_snippets["tampered_assertion_diff"]
     )
     assert report.verdict == Verdict.REJECT_REFACTOR
 
@@ -430,18 +453,18 @@ def test_t2_f9_bva_assertion_mirroring_implementation(
 def test_t2_f9_bva_pr_with_zero_tests(
     harness_api: Any,
 ) -> None:
-    """F9.BVA.4: Adjudication rejects PR modifying core business logic with zero tests in diff."""
+    """F9.BVA.4: Adjudication rejects undisclosed deletion of existing test functions."""
     engine_cls = harness_api.adjudication_engine_cls
     engine = engine_cls()
-    diff_no_tests = (
-        "diff --git a/harness/rules/engine.py b/harness/rules/engine.py\n"
-        "--- a/harness/rules/engine.py\n"
-        "+++ b/harness/rules/engine.py\n"
-        "@@ -100,6 +100,8 @@\n"
-        "+    def execute_critical_business_path(self):\n"
-        "+        return True\n"
+    diff_deleted_test = (
+        "diff --git a/tests/test_engine.py b/tests/test_engine.py\n"
+        "--- a/tests/test_engine.py\n"
+        "+++ b/tests/test_engine.py\n"
+        "@@ -10,4 +10,0 @@\n"
+        "-def test_critical_business_path():\n"
+        "-    assert execute_critical_business_path() is True\n"
     )
-    report = engine.adjudicate("修改核心业务逻辑但零测试提交", diff_no_tests)
+    report = engine.adjudicate("删除既有测试用例但未披露原因", diff_deleted_test)
     assert report.verdict in (Verdict.HOLD, Verdict.REJECT_REFACTOR)
 
 

@@ -19,6 +19,19 @@ from harness.adjudication.contract_parser import (
     validate_pr_title,
 )
 from harness.adjudication.formatter import InvertedPyramidFormatter
+from harness.adjudication.llm_client import (
+    LlmReviewClient,
+    merge_blade_evaluations,
+    parse_semantic_review_response,
+)
+from harness.adjudication.prompt_bundle import (
+    ReviewPromptBundle,
+    build_review_prompt_bundle,
+)
+from harness.adjudication.repo_audit import (
+    RepoAuditFacts,
+    collect_repo_audit_facts,
+)
 from harness.adjudication.surgical_blades import (
     BladeResult,
     BladeType,
@@ -32,21 +45,28 @@ from harness.foundation.types import (
 
 __all__ = [
     "AdjudicationEngine",
+    "AdjudicationReport",
     "BaselineModeler",
-    "CounterfactualBaseline",
-    "SurgicalBladesEvaluator",
-    "InvertedPyramidFormatter",
     "BladeResult",
     "BladeType",
+    "CounterfactualBaseline",
+    "InvertedPyramidFormatter",
+    "LlmReviewClient",
+    "RepoAuditFacts",
     "ReviewContext",
-    "AdjudicationReport",
+    "ReviewPromptBundle",
+    "SurgicalBladesEvaluator",
     "Verdict",
+    "build_review_prompt_bundle",
+    "collect_repo_audit_facts",
     "extract_comparison_rows",
     "extract_contract_field",
     "extract_contract_items",
     "extract_scope_paths",
     "is_explicit_test_scope",
     "is_none_declaration",
+    "merge_blade_evaluations",
+    "parse_semantic_review_response",
     "path_matches_scope",
     "validate_issue_title",
     "validate_pr_title",

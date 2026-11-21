@@ -1,7 +1,6 @@
 """Static architecture rules for module and function physical line budgets."""
 
-import ast
-
+from harness.ast.standard_parser import StandardAstParser
 from harness.foundation.types import Severity, Violation
 from harness.rules.engine import ArchitectureRule, ProjectContext
 
@@ -18,8 +17,8 @@ class ModuleBudgetRule(ArchitectureRule):
         max_lines = context.config.max_module_lines
         warn_lines = context.config.warn_module_lines
 
-        for mod_name, mod_ctx in context.modules.items():
-            if "tests/" in mod_ctx.rel_path:
+        for mod_ctx in context.modules.values():
+            if mod_ctx.is_test:
                 continue
 
             lines = mod_ctx.lines
@@ -34,6 +33,7 @@ class ModuleBudgetRule(ArchitectureRule):
                             f"exceeding the maximum budget of {max_lines} lines."
                         ),
                         severity=Severity.ERROR,
+                        symbol="module_lines",
                     )
                 )
             elif lines > warn_lines:
@@ -47,6 +47,7 @@ class ModuleBudgetRule(ArchitectureRule):
                             f"exceeding the warning threshold of {warn_lines} lines."
                         ),
                         severity=Severity.WARNING,
+                        symbol="module_lines",
                     )
                 )
 
@@ -64,26 +65,26 @@ class FunctionBudgetRule(ArchitectureRule):
         violations: list[Violation] = []
         max_lines = context.config.max_function_lines
 
-        for mod_name, mod_ctx in context.modules.items():
-            if "tests/" in mod_ctx.rel_path:
+        for mod_ctx in context.modules.values():
+            if mod_ctx.is_test:
                 continue
 
-            for node in ast.walk(mod_ctx.tree):
-                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    end_line = getattr(node, "end_lineno", node.lineno)
-                    span = end_line - node.lineno + 1
-                    if span > max_lines:
-                        violations.append(
-                            Violation(
-                                rule_name=self.rule_name,
-                                path=mod_ctx.rel_path,
-                                lineno=node.lineno,
-                                message=(
-                                    f"Function '{node.name}' has {span} physical lines, "
-                                    f"exceeding the maximum budget of {max_lines} lines."
-                                ),
-                                severity=Severity.ERROR,
-                            )
+            for defn in StandardAstParser.extract_definitions(mod_ctx.tree):
+                if defn.kind not in ("function", "async_function"):
+                    continue
+                if defn.lines > max_lines:
+                    violations.append(
+                        Violation(
+                            rule_name=self.rule_name,
+                            path=mod_ctx.rel_path,
+                            lineno=defn.lineno,
+                            message=(
+                                f"Function '{defn.qualname}' has {defn.lines} physical lines, "
+                                f"exceeding the maximum budget of {max_lines} lines."
+                            ),
+                            severity=Severity.ERROR,
+                            symbol=f"fn:{defn.qualname}",
                         )
+                    )
 
         return violations

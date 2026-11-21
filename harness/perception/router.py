@@ -4,6 +4,7 @@ from enum import Enum
 import fnmatch
 from pathlib import Path
 import re
+import shlex
 from typing import Sequence
 
 from harness.config.schema import GateConfig
@@ -21,13 +22,36 @@ FAST_PATH_FORMATTERS: tuple[str, ...] = (
 FAST_PATH_DOC_COMMANDS: tuple[str, ...] = (
     "glow",
     "mdless",
-    "cat docs/",
-    "cat specs/",
-    "head docs/",
-    "head specs/",
 )
+_FAST_PATH_READERS: frozenset[str] = frozenset({"cat", "head", "tail"})
+_READER_ARG_OPTIONS: frozenset[str] = frozenset({"-n", "-c", "--lines", "--bytes"})
 
 SPLIT_PATTERN: re.Pattern[str] = re.compile(r"&&|\|\||;|\||(?<![>&])&(?!&|>)|[\r\n]+")
+
+
+def extract_reader_operands(
+    tokens: Sequence[str], prog: str | None = None
+) -> list[str]:
+    """Extract non-option operands for reader commands while honoring '--' terminator."""
+    if not tokens:
+        return []
+    prog_name = (prog or Path(tokens[0]).name).lower()
+    operands: list[str] = []
+    idx = 1
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if tok == "--":
+            operands.extend(tokens[idx + 1 :])
+            break
+        if prog_name in ("head", "tail") and tok in _READER_ARG_OPTIONS:
+            idx += 2
+            continue
+        if tok != "-" and tok.startswith("-"):
+            idx += 1
+            continue
+        operands.append(tok)
+        idx += 1
+    return operands
 
 
 class RouteAction(str, Enum):
@@ -45,6 +69,8 @@ class TieredRouter:
 
     def is_fast_path_file(self, file_path: str) -> bool:
         """Return True if the file qualifies for instantaneous fast-path bypass (<10ms)."""
+        if self.is_strict_gate_file(file_path):
+            return False
         p = Path(file_path)
         ext = p.suffix.lower()
 
@@ -70,24 +96,66 @@ class TieredRouter:
         ext = Path(file_path).suffix.lower()
         return ext in self._config.strict_gate_extensions
 
+    @staticmethod
+    def _has_unsafe_shell_syntax(cmd: str) -> bool:
+        """Return True when cmd has unquoted redirections or non-single-quoted command substitutions."""
+        in_single = False
+        in_double = False
+        escaped = False
+        n = len(cmd)
+        for i, ch in enumerate(cmd):
+            if escaped:
+                escaped = False
+                continue
+            if in_single:
+                if ch == "'":
+                    in_single = False
+                continue
+            if ch == "\\":
+                escaped = True
+                continue
+            if ch == "'" and not in_double:
+                in_single = True
+                continue
+            if ch == '"':
+                in_double = not in_double
+                continue
+            if ch == "`":
+                return True
+            if ch == "$" and i + 1 < n and cmd[i + 1] == "(":
+                return True
+            if not in_double and ch in (">", "<"):
+                return True
+        return False
+
     def _is_single_fast_path_command(self, cmd: str) -> bool:
         """Return True if a single atomic command is a formatting or doc-viewing utility."""
-        clean = cmd.strip().lower()
+        stripped = cmd.strip()
+        if not stripped or self._has_unsafe_shell_syntax(stripped):
+            return False
+        clean = stripped.lower()
 
         for fmt in FAST_PATH_FORMATTERS:
             if clean == fmt or clean.startswith(f"{fmt} "):
                 return True
 
         for doc_cmd in FAST_PATH_DOC_COMMANDS:
-            if clean.startswith(doc_cmd):
+            if clean == doc_cmd or clean.startswith(f"{doc_cmd} "):
                 return True
 
-        if clean.startswith("cat ") and (
-            clean.endswith(".md") or clean.endswith(".txt")
-        ):
-            return True
+        try:
+            tokens = shlex.split(stripped)
+        except ValueError:
+            tokens = stripped.split()
+        if not tokens:
+            return False
 
-        return False
+        prog = Path(tokens[0]).name.lower()
+        if prog not in _FAST_PATH_READERS:
+            return False
+
+        targets = extract_reader_operands(tokens, prog)
+        return bool(targets) and all(self.is_fast_path_file(target) for target in targets)
 
     @staticmethod
     def split_compound_command(
