@@ -7,7 +7,12 @@ import re
 from typing import TYPE_CHECKING, Any
 
 from harness.adjudication.diff_inspector import split_diff_blocks
-from harness.foundation.types import BladeResult, BladeType, Verdict
+from harness.foundation.types import (
+    BladeResult,
+    BladeType,
+    Verdict,
+    resolve_blade_severity,
+)
 
 if TYPE_CHECKING:
     from harness.adjudication.repo_audit import RepoAuditFacts
@@ -233,6 +238,9 @@ class InvertedPyramidFormatter:
                     }
                     for v in repo_facts.incremental_violations
                 ],
+                "index_truncated": repo_facts.index_truncated,
+                "truncation_reason": repo_facts.truncation_reason,
+                "scan_errors": list(repo_facts.scan_errors),
             }
 
         payload = {
@@ -248,6 +256,7 @@ class InvertedPyramidFormatter:
                 {
                     "blade": b.blade.value,
                     "passed": b.passed,
+                    "severity": resolve_blade_severity(b),
                     "score": b.score,
                     "observations": list(b.observations),
                     "fatal_cause": b.fatal_cause,
@@ -271,10 +280,7 @@ class InvertedPyramidFormatter:
     @staticmethod
     def _is_p0_blade(blade_res: BladeResult) -> bool:
         """Determine whether a failing blade represents a P0 blocker."""
-        cause = blade_res.fatal_cause or ""
-        if "[P1]" in cause and "P0" not in cause:
-            return False
-        return bool("P0" in cause or blade_res.score == 0.0)
+        return resolve_blade_severity(blade_res) == "P0"
 
     def _render_approach_table(self, failing_blades: list[BladeResult]) -> list[str]:
         """Render 3-column architecture route table per specs/review_contract.md §5."""

@@ -250,7 +250,7 @@ def test_t2_f17_bva_config_with_excess_keys(
     sandbox_env: Any,
     harness_api: Any,
 ) -> None:
-    """F17.BVA.2: Configuration with excess or unknown keys is handled safely without crashing."""
+    """F17.BVA.2: Configuration with unknown top-level keys raises ConfigurationError fail-fast."""
     content = json.dumps(
         {
             "version": "1.0.0",
@@ -261,10 +261,11 @@ def test_t2_f17_bva_config_with_excess_keys(
     )
     cfg_file = sandbox_env.write_file("excess_keys.json", content)
     loader = harness_api.config_loader
-    config = loader(str(cfg_file))
-    assert config is not None
-    assert config.project_name == "custom_project"
-    assert config.rules.max_module_lines == 800
+    with pytest.raises(ConfigurationError) as exc_info:
+        loader(str(cfg_file))
+    assert "unknown_experimental_flag" in str(exc_info.value) or "extra_section" in str(
+        exc_info.value
+    )
 
 
 def test_t2_f17_bva_negative_integer_sensitivities(

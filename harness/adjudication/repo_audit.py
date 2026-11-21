@@ -20,7 +20,9 @@ from harness.ast.repo_index import (
 from harness.config.schema import RuleConfig
 from harness.foundation.exceptions import AdjudicationError
 from harness.foundation.types import Severity, Violation
+from harness.rules.context_builder import ProjectContext
 from harness.rules.engine import RuleEngine, build_project_context
+from harness.rules.layering_rule import extract_cycle_modules
 
 _REMOVAL_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_./\-]*$")
 
@@ -38,6 +40,9 @@ class RepoAuditFacts:
     module_callers: tuple[SymbolRef, ...]
     incremental_violations: tuple[Violation, ...]
     blocking_violations: tuple[Violation, ...]
+    index_truncated: bool = False
+    truncation_reason: str = ""
+    scan_errors: tuple[str, ...] = ()
 
 
 def _normalize_rel_path(raw: str) -> str:
@@ -94,25 +99,29 @@ def _collect_residual_references(
     renamed_files: tuple[str, ...],
     deleted_symbols: tuple[tuple[str, str], ...],
     expected_removals: tuple[str, ...],
-    exclude_set: frozenset[str],
 ) -> tuple[SymbolRef, ...]:
-    """Find cross-file residual references to deleted files, symbols, or expected removals."""
+    """Find cross-file residual references across both modified and untouched files."""
     has_src_pkg = (root / "src" / "__init__.py").is_file()
+    deleted_only = frozenset(_normalize_rel_path(p) for p in deleted_files if p)
     hits: list[SymbolRef] = []
 
     for df in (*deleted_files, *renamed_files):
         if df.endswith(".py"):
-            hits.extend(index.find_references(df, exclude_paths=exclude_set, include_tests=True))
+            hits.extend(index.find_references(df, exclude_paths=deleted_only, include_tests=True))
 
     for file_path, sym in deleted_symbols:
+        norm_fp = _normalize_rel_path(file_path)
+        entry = index.modules.get(norm_fp)
+        if entry is not None and sym in entry.top_level_bindings:
+            continue
         mod_name = _file_to_module_name(file_path, has_src_pkg)
         target = f"{mod_name}.{sym}" if mod_name else sym
-        hits.extend(index.find_references(target, exclude_paths=exclude_set, include_tests=True))
+        hits.extend(index.find_references(target, exclude_paths=deleted_only, include_tests=True))
 
     for raw_target in expected_removals:
         cleaned = raw_target.strip()
         if len(cleaned) >= 2 and _REMOVAL_IDENT_RE.match(cleaned):
-            hits.extend(index.find_references(cleaned, exclude_paths=exclude_set, include_tests=True))
+            hits.extend(index.find_references(cleaned, exclude_paths=deleted_only, include_tests=True))
 
     deduped = {(r.rel_path, r.lineno, r.kind, r.symbol): r for r in hits}
     return tuple(
@@ -149,6 +158,22 @@ def _collect_siblings_and_callers(
     )
 
 
+def _is_violation_in_diff(
+    violation: Violation,
+    diff_path_set: frozenset[str],
+    project_ctx: ProjectContext,
+) -> bool:
+    """Return True when violation path or any member of an import_cycles SCC is in diff."""
+    if _normalize_rel_path(violation.path) in diff_path_set:
+        return True
+    if violation.rule_name == "import_cycles":
+        for mod_name in extract_cycle_modules(violation.symbol):
+            mod_ctx = project_ctx.modules.get(mod_name)
+            if mod_ctx is not None and _normalize_rel_path(mod_ctx.rel_path) in diff_path_set:
+                return True
+    return False
+
+
 def _collect_incremental_violations(
     root: Path,
     diff_path_set: frozenset[str],
@@ -164,7 +189,7 @@ def _collect_incremental_violations(
         all_violations.extend(rule.check(project_ctx))
 
     incremental = sorted(
-        (v for v in all_violations if _normalize_rel_path(v.path) in diff_path_set),
+        (v for v in all_violations if _is_violation_in_diff(v, diff_path_set, project_ctx)),
         key=lambda v: (v.path, v.lineno, v.rule_name),
     )
     blocking = [
@@ -198,7 +223,6 @@ def collect_repo_audit_facts(
         renamed_files=renamed_files,
         deleted_symbols=deleted_symbols,
         expected_removals=expected_removals,
-        exclude_set=exclude_set,
     )
     sibling_modules, module_callers = _collect_siblings_and_callers(
         index=index,
@@ -221,4 +245,7 @@ def collect_repo_audit_facts(
         module_callers=module_callers,
         incremental_violations=incremental_violations,
         blocking_violations=blocking_violations,
+        index_truncated=index.truncated,
+        truncation_reason=index.truncation_reason,
+        scan_errors=index.scan_errors,
     )

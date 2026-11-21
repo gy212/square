@@ -101,6 +101,13 @@ def _setup_review(subparsers: Any) -> None:
     review_parser.add_argument("--llm-base-url", dest="llm_base_url", default=None, help="Override LLM API base URL")
     review_parser.add_argument("--llm-api-key-env", dest="llm_api_key_env", default=None, help="Environment variable name holding LLM API key")
     review_parser.add_argument("--no-llm", dest="no_llm", action="store_true", default=False, help="Force offline deterministic review even if LLM is configured")
+    review_parser.add_argument(
+        "--use-llm",
+        dest="use_llm",
+        action="store_true",
+        default=False,
+        help="Explicitly authorize semantic LLM review when configured by repository config",
+    )
     review_parser.add_argument("--cases-db", dest="cases_db", default=None, help="Override anti-pattern case registry JSONL path")
     review_parser.add_argument("--output", "-o", dest="output", default=None, help="Output report file path")
     review_parser.add_argument("--config", dest="config", default=None, help="Path to harness configuration file")
@@ -278,10 +285,6 @@ def _handle_intercept(args: argparse.Namespace) -> int:
 
     config = load_config(args.config)
     router = TieredRouter(config.gates)
-    if router.is_fast_path_command(args.command):
-        sys.stdout.write(f"[FAST_PATH] Command allowed via fast-path: {args.command}\n")
-        return 0
-
     interceptor = CommandInterceptor(config.gates, router=router)
     result = interceptor.intercept(args.command)
     if result.status == GateStatus.INTERCEPT_WITH_QUESTION:
@@ -397,6 +400,7 @@ def _handle_hook(args: argparse.Namespace) -> int:
         agent=args.agent,
         config=hook_cfg.gates,
         case_config=hook_cfg.cases,
+        config_path=Path(args.config) if args.config else None,
     )
     sys.stdout.write(json.dumps(decision, ensure_ascii=False) + "\n")
     return 0
@@ -434,6 +438,7 @@ def _dispatch_subcommand(args: argparse.Namespace) -> int:
             llm_base_url=args.llm_base_url,
             llm_api_key_env=args.llm_api_key_env,
             no_llm=args.no_llm,
+            use_llm=args.use_llm,
             cases_db=args.cases_db,
             output=args.output,
             config_path=args.config,

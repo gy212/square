@@ -7,7 +7,7 @@ from typing import Any
 
 import pytest
 
-from harness.config import resolve_config_relative_path
+from harness.config import resolve_config_relative_path, validate_llm_base_url
 from harness.config.loader import load_config, load_config_from_str
 from harness.config.schema import (
     CaseConfig,
@@ -249,6 +249,45 @@ class TestConfigValidationInvariants:
         )
         assert validate_config(cfg) is None
 
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "https://api.example.com/v1",
+            "https://generativelanguage.googleapis.com/v1beta?key=demo",
+            "http://localhost:8080/v1",
+            "http://LOCALHOST:11434",
+            "http://127.0.0.1:11434/v1",
+            "http://[::1]:8000/v1",
+        ],
+    )
+    def test_validate_llm_base_url_allows_https_and_loopback_http(self, url: str) -> None:
+        assert validate_llm_base_url(url) == url
+
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "",
+            "   ",
+            "http://api.example.com/v1",
+            "http://127.0.0.2:8080/v1",
+            "http://0.0.0.0:8080/v1",
+            "file:///etc/passwd",
+            "ftp://example.com",
+            "https://",
+            "https://:8080/v1",
+            "https://user:secret@api.example.com/v1",
+            "https://user@api.example.com/v1",
+            "https://@api.example.com/v1",
+            "https://bad host/v1",
+            "https://api.example.com/v1\n",
+            "https://api.example.com/v1\x00",
+        ],
+    )
+    def test_validate_llm_base_url_rejects_unsafe_urls(self, url: str) -> None:
+        with pytest.raises(ConfigurationError) as exc_info:
+            validate_llm_base_url(url, key="custom.llm_base_url")
+        assert exc_info.value.key == "custom.llm_base_url"
+
 
 class TestConfigLoaderSyntaxAdversarial:
     """Verify loader resilience against malformed, truncated, or bizarre inputs."""
@@ -262,8 +301,13 @@ class TestConfigLoaderSyntaxAdversarial:
             load_config_from_str("rules:\n  max_module_lines: [", format_hint="yaml")
 
     def test_deeply_nested_json_handled_safely(self) -> None:
-        deep = '{"a": ' * 200 + '{"version": "1.0"}' + "}" * 200
-        assert isinstance(load_config_from_str(deep, format_hint="json"), HarnessConfig)
+        deep_unknown = '{"a": ' * 200 + '{"version": "1.0"}' + "}" * 200
+        with pytest.raises(ConfigurationError):
+            load_config_from_str(deep_unknown, format_hint="json")
+
+        deep_under_rules = '{"rules": ' + '{"nested": ' * 200 + "1" + "}" * 200 + "}"
+        with pytest.raises(ConfigurationError):
+            load_config_from_str(deep_under_rules, format_hint="json")
 
     @pytest.mark.parametrize("payload", ["42", "[1, 2, 3]"])
     def test_json_root_non_dict_raises_configuration_error(self, payload: str) -> None:
@@ -293,12 +337,23 @@ class TestConfigLoaderSyntaxAdversarial:
             load_config_from_str("project_name: test\x00extra", format_hint="yaml")
 
     def test_yaml_alias_bomb_handled_safely(self) -> None:
+        valid_aliases = (
+            "rules:\n"
+            "  atomic_io_allowed_paths: &shared ['pkg/io.py']\n"
+            "  subprocess_allowed_paths: *shared\n"
+        )
+        cfg = load_config_from_str(valid_aliases, format_hint="yaml")
+        assert cfg.rules.atomic_io_allowed_paths == ("pkg/io.py",)
+        assert cfg.rules.subprocess_allowed_paths == ("pkg/io.py",)
+
         bomb = (
             "a: &a ['lol','lol','lol','lol','lol','lol','lol','lol','lol']\n"
             "b: &b [*a,*a,*a,*a,*a,*a,*a,*a,*a]\n"
-            "c: &c [*b,*b,*b,*b,*b,*b,*b,*b,*b]\nproject_name: bomb\n"
+            "c: &c [*b,*b,*b,*b,*b,*b,*b,*b,*b]\n"
+            "project_name: bomb\n"
         )
-        assert load_config_from_str(bomb, format_hint="yaml").project_name == "bomb"
+        with pytest.raises(ConfigurationError):
+            load_config_from_str(bomb, format_hint="yaml")
 
 
 class TestConfigLoaderBoundaryAdversarial:
@@ -332,6 +387,8 @@ class TestConfigLoaderBoundaryAdversarial:
         [
             '{"gates": {"sensitivity": "high"}}',
             '{"cases": {"auto_sync": true}}',
+            '{"custom_anti_patterns": []}',
+            '{"rule": {"max_module_lines": 500}}',
         ],
     )
     def test_removed_legacy_fields_raise_configuration_error(self, payload: str) -> None:
@@ -546,3 +603,18 @@ class TestResolveConfigRelativePath:
             resolve_config_relative_path(".harness/cases.jsonl")
             == plain / ".harness/cases.jsonl"
         )
+
+    def test_file_start_dir_resolves_against_parent_directory(
+        self, tmp_path: Path
+    ) -> None:
+        plain = tmp_path / "plain_file_root"
+        pkg = plain / "pkg"
+        pkg.mkdir(parents=True)
+        mod_file = pkg / "mod.py"
+        mod_file.write_text("x = 1\n", encoding="utf-8")
+
+        resolved = resolve_config_relative_path(
+            ".harness/cases.jsonl", start_dir=mod_file
+        )
+        assert resolved == pkg / ".harness/cases.jsonl"
+        assert mod_file not in resolved.parents

@@ -24,7 +24,13 @@ from harness.adjudication.repo_audit import RepoAuditFacts, collect_repo_audit_f
 from harness.adjudication.surgical_blades import SurgicalBladesEvaluator
 from harness.config.schema import HarnessConfig, ReviewConfig, RuleConfig
 from harness.foundation.exceptions import AdjudicationError
-from harness.foundation.types import AdjudicationReport, BladeResult, ReviewContext, Verdict
+from harness.foundation.types import (
+    AdjudicationReport,
+    BladeResult,
+    ReviewContext,
+    Verdict,
+    resolve_blade_severity,
+)
 
 
 @dataclass(frozen=True)
@@ -242,16 +248,7 @@ class AdjudicationEngine:
                 failing[0].fatal_cause or "存在待关注的架构契约或验证改进项"
             )
 
-        p0_failures = [
-            b
-            for b in failing
-            if not (
-                b.fatal_cause
-                and "[P1]" in b.fatal_cause
-                and "P0" not in b.fatal_cause
-            )
-            and ((b.fatal_cause and "P0" in b.fatal_cause) or b.score == 0.0)
-        ]
+        p0_failures = [b for b in failing if resolve_blade_severity(b) == "P0"]
         if p0_failures:
             return Verdict.REJECT_REFACTOR, (
                 p0_failures[0].fatal_cause or "违反核心架构契约"

@@ -178,10 +178,11 @@ def _extract_limit(val: Any, key: str | None = None) -> int:
             )
         raw_val = val[0]
 
-    if isinstance(raw_val, bool):
+    if isinstance(raw_val, (bool, float)):
         key_str = f" for '{key}'" if key else ""
+        kind = "boolean" if isinstance(raw_val, bool) else "float"
         raise ConfigurationError(
-            f"Invalid ratchet limit{key_str}: expected integer, got boolean {raw_val!r}.",
+            f"Invalid ratchet limit{key_str}: expected integer, got {kind} {raw_val!r}.",
             key=key,
         )
 

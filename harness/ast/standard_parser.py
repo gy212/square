@@ -1,6 +1,7 @@
 """Standard library implementation of AST and token parsing without external dependencies."""
 
 import ast
+from dataclasses import replace
 import io
 import logging
 from pathlib import Path
@@ -384,6 +385,21 @@ class StandardAstParser(BaseAstParser):
 
         return violations
 
+    @staticmethod
+    def _resolve_enclosing_qualname(
+        lineno: int, definitions: list[DefinitionInfo]
+    ) -> str:
+        """Return innermost enclosing definition qualname for lineno, or '<module>'."""
+        best_qual = "<module>"
+        best_key: tuple[int, int] | None = None
+        for idx, defn in enumerate(definitions):
+            if defn.lineno <= lineno <= defn.end_lineno:
+                key = (defn.end_lineno - defn.lineno, -idx)
+                if best_key is None or key < best_key:
+                    best_key = key
+                    best_qual = defn.qualname
+        return best_qual
+
     def detect_anti_cheating_source(
         self,
         code: str,
@@ -394,16 +410,22 @@ class StandardAstParser(BaseAstParser):
         violations = list(self._check_semicolon_tokens(tokens, rel_path))
 
         parse_res = self.parse_source(code, rel_path=rel_path)
-        if not parse_res.syntax_valid or parse_res.tree is None:
-            return violations
-
-        violations.extend(self._check_nested_ternaries_ast(parse_res.tree, rel_path))
-        violations.extend(
-            self._check_single_line_compounds_ast(
-                parse_res.tree, rel_path, raw_code=code
+        definitions: list[DefinitionInfo] = []
+        if parse_res.syntax_valid and parse_res.tree is not None:
+            definitions = self.extract_definitions(parse_res.tree)
+            violations.extend(self._check_nested_ternaries_ast(parse_res.tree, rel_path))
+            violations.extend(
+                self._check_single_line_compounds_ast(
+                    parse_res.tree, rel_path, raw_code=code
+                )
             )
-        )
-        return sorted(violations, key=lambda v: (v.lineno, v.rule_name))
+
+        scoped: list[Violation] = []
+        for violation in violations:
+            qualname = self._resolve_enclosing_qualname(violation.lineno, definitions)
+            kind = violation.symbol.split("@", 1)[0] or violation.rule_name.rsplit(".", 1)[-1]
+            scoped.append(replace(violation, symbol=f"{kind}@{qualname}"))
+        return sorted(scoped, key=lambda v: (v.lineno, v.rule_name))
 
     @staticmethod
     def extract_docstring(tree: ast.AST | None) -> str | None:

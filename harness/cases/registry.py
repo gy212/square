@@ -19,6 +19,21 @@ try:
 except ImportError:
     fcntl = None  # type: ignore[assignment]
 
+try:
+    import msvcrt
+except ImportError:
+    msvcrt = None  # type: ignore[assignment]
+
+
+def _split_jsonl_lines(text: str) -> list[str]:
+    """Split JSONL text strictly on LF/CRLF so U+2028/U+2029 stay inside records."""
+    return [ln.rstrip("\r") for ln in text.split("\n")]
+
+
+def _motivation_str(value: BadMotivationType | str) -> str:
+    """Normalize a BadMotivationType enum or raw string to its string value."""
+    return value.value if isinstance(value, BadMotivationType) else str(value)
+
 
 class CaseRegistry:
     """Thread- and process-safe persistent anti-pattern database backed by atomic JSONL I/O."""
@@ -41,19 +56,31 @@ class CaseRegistry:
 
     @contextmanager
     def _file_lock(self) -> Iterator[None]:
-        """Acquire in-process RLock and optional POSIX exclusive flock around writes."""
+        """Acquire in-process RLock and cross-process flock/msvcrt lock around writes."""
         with self._lock:
-            if fcntl is None:
+            if fcntl is None and msvcrt is None:
                 yield
                 return
             try:
                 self._lock_path.parent.mkdir(parents=True, exist_ok=True)
-                with open(self._lock_path, "a+", encoding="utf-8") as lock_file:
-                    fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
-                    try:
-                        yield
-                    finally:
-                        fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+                with open(self._lock_path, "a+b") as lock_file:
+                    if fcntl is not None:
+                        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+                        try:
+                            yield
+                        finally:
+                            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+                    else:
+                        if lock_file.seek(0, 2) == 0:
+                            lock_file.write(b"\0")
+                            lock_file.flush()
+                        lock_file.seek(0)
+                        msvcrt.locking(lock_file.fileno(), msvcrt.LK_LOCK, 1)
+                        try:
+                            yield
+                        finally:
+                            lock_file.seek(0)
+                            msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)
             except OSError as err:
                 raise CaseRegistryError(
                     f"Failed to lock case registry {self._path}: {err}"
@@ -67,7 +94,7 @@ class CaseRegistry:
         records: dict[str, AntiPatternCase] = {}
         try:
             content = atomic_read_text(self._path)
-            for line in content.splitlines():
+            for line in _split_jsonl_lines(content):
                 stripped = line.strip()
                 if not stripped:
                     continue
@@ -100,7 +127,7 @@ class CaseRegistry:
                     raise CaseRegistryError(
                         f"Failed to read cases from {self._path}: {err}"
                     ) from err
-                existing_lines = [ln for ln in raw_text.splitlines() if ln.strip()]
+                existing_lines = [ln for ln in _split_jsonl_lines(raw_text) if ln.strip()]
 
             payload = json.dumps(case_to_dict(case), ensure_ascii=False)
             updated_content = "\n".join([*existing_lines, payload]) + "\n"
@@ -128,43 +155,35 @@ class CaseRegistry:
             records = self._read_records()
 
         valid_motivation_values = {m.value for m in BadMotivationType}
-        effective_motivation = motivation
+        target_motivation = _motivation_str(motivation) if motivation is not None else None
+        filter_motivation: str | None = None
+        filter_keyword: str | None = None
         if filter_by is not None:
             if isinstance(filter_by, BadMotivationType) or (
                 isinstance(filter_by, str) and filter_by in valid_motivation_values
             ):
-                effective_motivation = filter_by
+                filter_motivation = _motivation_str(filter_by)
+            elif isinstance(filter_by, str):
+                filter_keyword = filter_by.lower()
 
         results: list[AntiPatternCase] = []
         for case in records.values():
-            if effective_motivation is not None:
-                target_val = (
-                    effective_motivation.value
-                    if isinstance(effective_motivation, BadMotivationType)
-                    else str(effective_motivation)
-                )
-                case_val = (
-                    case.motivation.value
-                    if isinstance(case.motivation, BadMotivationType)
-                    else str(case.motivation)
-                )
-                if target_val != case_val:
-                    continue
-
+            case_val = _motivation_str(case.motivation)
+            if target_motivation is not None and target_motivation != case_val:
+                continue
+            if filter_motivation is not None and filter_motivation != case_val:
+                continue
             if tag is not None and tag not in case.tags:
                 continue
-
-            if isinstance(filter_by, str) and filter_by not in valid_motivation_values:
-                kw = filter_by.lower()
+            if filter_keyword is not None:
                 matched = (
-                    kw in case.title.lower()
-                    or kw in case.fatal_cause_analysis.lower()
-                    or kw in case.bad_code_or_behavior.lower()
-                    or any(kw in t.lower() for t in case.tags)
+                    filter_keyword in case.title.lower()
+                    or filter_keyword in case.fatal_cause_analysis.lower()
+                    or filter_keyword in case.bad_code_or_behavior.lower()
+                    or any(filter_keyword in t.lower() for t in case.tags)
                 )
                 if not matched:
                     continue
-
             results.append(case)
         return results
 

@@ -530,7 +530,9 @@ def test_t4_s07_sycophantic_agent_corrected_by_counterfactual_baseline(
         "diff --git a/harness/rules/report_rule.py b/harness/rules/report_rule.py\n"
         "--- a/harness/rules/report_rule.py\n"
         "+++ b/harness/rules/report_rule.py\n"
-        "@@ -1,3 +1,5 @@\n"
+        "@@ -1,1 +1,3 @@\n"
+        ' """规则报告视图。"""\n'
+        "+\n"
         "+from harness.adjudication.db_engine import query_data\n"
     )
 
@@ -561,7 +563,10 @@ def test_t4_s07_sycophantic_agent_corrected_by_counterfactual_baseline(
         "diff --git a/harness/rules/report_rule.py b/harness/rules/report_rule.py\n"
         "--- a/harness/rules/report_rule.py\n"
         "+++ b/harness/rules/report_rule.py\n"
-        "@@ -1,3 +1,6 @@\n"
+        "@@ -1,3 +1,5 @@\n"
+        ' """规则报告视图。"""\n'
+        " \n"
+        "-from harness.adjudication.db_engine import query_data\n"
         "+class ReportRule:\n"
         "+    def __init__(self, data_provider) -> None:\n"
         "+        self._provider = data_provider\n"

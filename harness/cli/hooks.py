@@ -164,6 +164,19 @@ def _extract_modified_files(payload: Mapping[str, Any]) -> tuple[str, ...]:
     return ()
 
 
+def _resolve_hook_workspace_dir(payload: Mapping[str, Any]) -> str:
+    """Resolve workspace directory from payload 'cwd' or 'workspacePaths'."""
+    raw_cwd = payload.get("cwd")
+    if isinstance(raw_cwd, str) and raw_cwd.strip():
+        return raw_cwd.strip()
+    workspace_paths = payload.get("workspacePaths")
+    if isinstance(workspace_paths, (list, tuple)):
+        for item in workspace_paths:
+            if isinstance(item, str) and item.strip():
+                return item.strip()
+    return ""
+
+
 def _run_command_interception(
     command: str,
     payload: Mapping[str, Any],
@@ -173,8 +186,7 @@ def _run_command_interception(
     """Evaluate a command through unified CommandInterceptor and session tracking."""
     cfg = gate_config or GateConfig()
     active_interceptor = interceptor or CommandInterceptor(cfg)
-    raw_cwd = payload.get("cwd")
-    cwd = raw_cwd if isinstance(raw_cwd, str) else ""
+    cwd = _resolve_hook_workspace_dir(payload)
     modified_files = _extract_modified_files(payload)
 
     session_id = _extract_session_id(payload)
@@ -182,7 +194,7 @@ def _run_command_interception(
     check_ts = time.time()
     current_files = (
         scan_workspace_state(cwd)
-        if (session_id and cwd and not modified_files and Path(cwd).is_dir())
+        if (session_id and cwd and Path(cwd).is_dir())
         else None
     )
     baseline_ts: float | None = None
@@ -272,6 +284,7 @@ def _load_case_hint_text(
     payload: Mapping[str, Any],
     result: InterceptResult,
     case_config: CaseConfig | None,
+    config_path: Path | None = None,
 ) -> str:
     """Load compact historical case reminder when an interception matches a motivation."""
     if case_config is None or result.motivation is None:
@@ -279,12 +292,10 @@ def _load_case_hint_text(
     if case_config.max_few_shot_examples <= 0:
         return ""
 
-    raw_cwd = payload.get("cwd")
-    start_dir = (
-        Path(raw_cwd) if isinstance(raw_cwd, str) and raw_cwd.strip() else Path.cwd()
-    )
+    workspace_dir = _resolve_hook_workspace_dir(payload)
+    start_dir = Path(workspace_dir) if workspace_dir else Path.cwd()
     cases_path = resolve_config_relative_path(
-        case_config.registry_path, start_dir=start_dir
+        case_config.registry_path, start_dir=start_dir, config_path=config_path
     ).resolve()
     if not cases_path.is_file():
         return ""
@@ -301,7 +312,7 @@ def _load_case_hint_text(
 def _format_allow_decision(resolved_agent: str) -> dict[str, Any]:
     """Format agent-specific allow response JSON without overriding host permissions."""
     if resolved_agent == "antigravity":
-        return {"decision": "allow"}
+        return {"decision": "ask"}
     if resolved_agent == "claude":
         return {}
     return {"allow": True, "action": "proceed"}
@@ -316,7 +327,13 @@ def _format_deny_decision(
     if resolved_agent == "antigravity":
         return {"decision": "deny", "reason": reason}
     if resolved_agent == "claude":
-        return {"decision": "block", "reason": reason}
+        return {
+            "hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "permissionDecision": "deny",
+                "permissionDecisionReason": reason,
+            }
+        }
     action = "block" if result.status == GateStatus.BLOCK else "intercept"
     return {
         "allow": False,
@@ -337,6 +354,7 @@ def evaluate_hook_stdin(
     agent: str = "auto",
     config: GateConfig | None = None,
     case_config: CaseConfig | None = None,
+    config_path: Path | None = None,
 ) -> dict[str, Any]:
     """Evaluate parsed hook stdin payload via shared CommandInterceptor gate."""
     safe_payload = payload if isinstance(payload, Mapping) else {}
@@ -349,7 +367,9 @@ def evaluate_hook_stdin(
     result = _run_command_interception(cmd, safe_payload, config)
     if result.status in (GateStatus.INTERCEPT_WITH_QUESTION, GateStatus.BLOCK):
         reason_text = _extract_reason_text(result)
-        hint_text = _load_case_hint_text(safe_payload, result, case_config)
+        hint_text = _load_case_hint_text(
+            safe_payload, result, case_config, config_path=config_path
+        )
         if hint_text:
             reason_text = f"{reason_text}\n{hint_text}"
         return _format_deny_decision(resolved_agent, result, reason_text)

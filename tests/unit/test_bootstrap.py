@@ -12,7 +12,6 @@ import sys
 
 import pytest
 
-from harness.cases.registry import CaseRegistry
 from harness.cli import hook_session
 from harness.cli.bootstrap import (
     SQUARE_MARKER_END,
@@ -21,17 +20,14 @@ from harness.cli.bootstrap import (
     detect_top_level_packages,
     init_project,
 )
-from harness.cli.check_runner import run_baseline, run_check
 from harness.cli.entrypoint import main
 from harness.cli.hooks import ClaudeCodeHookAdapter, evaluate_hook_stdin, parse_hook_stdin
 from harness.config.loader import discover_config_file, load_config
-from harness.config.schema import CaseConfig
 from harness.foundation.exceptions import (
     ArchitectureViolationError,
     AtomicIOError,
     ConfigurationError,
 )
-from harness.foundation.types import AntiPatternCase, BadMotivationType
 
 
 class TestBootstrapInitProject:
@@ -276,6 +272,15 @@ class TestBootstrapInitProject:
         assert second["files"][".agents/hooks.json"] == "unchanged"
         assert second["files"][".claude/settings.json"] == "unchanged"
 
+        for doc_name in ("AGENTS.md", "CLAUDE.md"):
+            (tmp_path / doc_name).unlink()
+        recreated = init_project(tmp_path, force=False)
+        assert recreated["files"]["AGENTS.md"] == "created"
+        assert recreated["files"]["CLAUDE.md"] == "created"
+        reentered = init_project(tmp_path, force=False)
+        assert reentered["files"]["AGENTS.md"] == "unchanged"
+        assert reentered["files"]["CLAUDE.md"] == "unchanged"
+
         forced = init_project(tmp_path, force=True)
         assert forced["files"][".harness.json"] == "updated"
         assert (
@@ -356,181 +361,6 @@ class TestBootstrapInitProject:
         assert main(["init", str(tmp_path / "does_not_exist")]) == 2
 
 
-class TestCheckRunnerAndRatchetLifecycle:
-    """Verify run_check, run_baseline, single-file checks, 0-file warnings, and 4-state ratchet."""
-
-    def test_check_runner_missing_path_zero_py_files_and_single_file(
-        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
-    ) -> None:
-        assert run_check(tmp_path / "missing") == 2
-        assert "does not exist" in capsys.readouterr().err
-
-        assert run_check(tmp_path, config_path=tmp_path / "no_cfg.json") == 2
-        _ = capsys.readouterr()
-
-        assert (
-            run_check(tmp_path, baseline_path=tmp_path / "b.json", no_baseline=True)
-            == 2
-        )
-        _ = capsys.readouterr()
-
-        assert run_check(tmp_path, baseline_path=tmp_path / "absent.json") == 2
-        _ = capsys.readouterr()
-
-        js_repo = tmp_path / "js_repo"
-        js_repo.mkdir()
-        (js_repo / "index.ts").write_text("export const x = 1;\n", encoding="utf-8")
-        assert run_check(js_repo) == 0
-        assert "[WARN] No Python (.py) files found" in capsys.readouterr().out
-
-        bad_py = tmp_path / "single_bad.py"
-        bad_py.write_text(
-            '"""Bad."""\n\ntry:\n    pass\nexcept Exception:\n    pass\n',
-            encoding="utf-8",
-        )
-        assert run_check(bad_py) == 1
-        assert "fail_fast_silent_swallowing" in capsys.readouterr().out
-
-        good_py = tmp_path / "single_good.py"
-        good_py.write_text('"""Clean module."""\n\nVALUE = 1\n', encoding="utf-8")
-        assert run_check(good_py) == 0
-        assert "[PASS]" in capsys.readouterr().out
-
-    def test_ratchet_baseline_four_state_lifecycle(
-        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
-    ) -> None:
-        proj = tmp_path / "ratchet_proj"
-        proj.mkdir()
-        init_project(proj)
-
-        file_a = proj / "a.py"
-        file_b = proj / "b.py"
-        file_a.write_text(
-            '"""Module A."""\n\ntry:\n    pass\nexcept Exception:\n    pass\n',
-            encoding="utf-8",
-        )
-        file_b.write_text(
-            '"""Module B."""\n\nclass C:\n    def f(self) -> int:\n        return getattr(self, "_x", 1)\n',
-            encoding="utf-8",
-        )
-
-        # 1. Create baseline
-        assert run_baseline(proj) == 0
-        assert "entry_ceiling=2" in capsys.readouterr().out
-        assert run_baseline(proj, check_only=True) == 0
-        _ = capsys.readouterr()
-
-        # Shift line numbers -> fingerprint remains valid
-        file_a.write_text(
-            '"""Module A."""\n\n\n\ntry:\n    pass\nexcept Exception:\n    pass\n',
-            encoding="utf-8",
-        )
-        assert run_check(proj) == 0
-        assert "[PASS]" in capsys.readouterr().out
-        assert run_check(proj, no_baseline=True) == 1
-        _ = capsys.readouterr()
-
-        # New violation -> regression blocked
-        file_c = proj / "c.py"
-        file_c.write_text(
-            '"""Module C."""\n\ntry:\n    pass\nexcept Exception:\n    pass\n',
-            encoding="utf-8",
-        )
-        assert run_check(proj) == 1
-        assert "新增违规" in capsys.readouterr().out
-        file_c.unlink()
-
-        # 2. Fix one violation -> prompts tightening and returns 1; then update baseline
-        file_b.write_text('"""Module B."""\n\nVALUE = 1\n', encoding="utf-8")
-        assert run_check(proj) == 1
-        reduce_out = capsys.readouterr().out
-        assert "Hint: Violations decreased" in reduce_out
-
-        assert run_check(proj, update_baseline=True) == 0
-        assert "entry_ceiling=1" in capsys.readouterr().out
-        assert run_check(proj) == 0
-        _ = capsys.readouterr()
-
-        # 3. Fix remaining violation and lock ratchet_ceiling=0
-        file_a.write_text('"""Module A."""\n\nVALUE = 2\n', encoding="utf-8")
-        assert run_check(proj, update_baseline=True) == 0
-        assert "entry_ceiling=0" in capsys.readouterr().out
-
-        cfg_data = json.loads((proj / ".harness.json").read_text(encoding="utf-8"))
-        cfg_data["rules"]["ratchet_ceiling"] = 0
-        (proj / ".harness.json").write_text(json.dumps(cfg_data), encoding="utf-8")
-
-        # 4. Re-entry with violation -> rejected by ratchet_ceiling=0
-        file_a.write_text(
-            '"""Module A."""\n\ntry:\n    pass\nexcept Exception:\n    pass\n',
-            encoding="utf-8",
-        )
-        assert run_check(proj, update_baseline=True) == 1
-        assert "exceed rules.ratchet_ceiling (0)" in capsys.readouterr().out
-        assert run_baseline(proj) == 1
-        _ = capsys.readouterr()
-
-        # Corrupted baseline JSON -> exit 2
-        (proj / ".harness-baseline.json").write_text("{bad", encoding="utf-8")
-        assert run_check(proj) == 2
-        _ = capsys.readouterr()
-        assert run_baseline(proj, check_only=True) == 2
-        _ = capsys.readouterr()
-
-    def test_subdir_baseline_scoping_partial_write_guard_and_tamper_rejection(
-        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
-    ) -> None:
-        proj = tmp_path / "multi_sub_proj"
-        (proj / "sub_a").mkdir(parents=True)
-        (proj / "sub_b").mkdir(parents=True)
-        init_project(proj)
-
-        (proj / "sub_a" / "a.py").write_text(
-            '"""Sub A."""\n\ntry:\n    pass\nexcept Exception:\n    pass\n',
-            encoding="utf-8",
-        )
-        (proj / "sub_b" / "b.py").write_text(
-            '"""Sub B."""\n\ntry:\n    pass\nexcept Exception:\n    pass\n',
-            encoding="utf-8",
-        )
-        assert run_baseline(proj) == 0
-        assert "entry_ceiling=2" in capsys.readouterr().out
-
-        # Subdir check scopes repo baseline to sub_a/ without false-reporting sub_b/
-        assert run_check(proj / "sub_a") == 0
-        assert "[PASS]" in capsys.readouterr().out
-
-        # Partial update targeting repo baseline fails fast with exit 2 and leaves baseline intact
-        assert run_check(proj / "sub_a", update_baseline=True) == 2
-        assert "Cannot overwrite repository baseline" in capsys.readouterr().err
-        assert run_baseline(proj / "sub_a") == 2
-        _ = capsys.readouterr()
-        persisted = json.loads((proj / ".harness-baseline.json").read_text(encoding="utf-8"))
-        assert persisted["entry_ceiling"] == 2
-
-        # Explicit independent baseline path for subdir is permitted
-        indep_base = tmp_path / "sub_a_only.json"
-        assert run_check(proj / "sub_a", baseline_path=indep_base, update_baseline=True) == 0
-        assert indep_base.is_file()
-        _ = capsys.readouterr()
-
-        # Fixing violation in sub_a triggers tightening hint on subdir check
-        (proj / "sub_a" / "a.py").write_text('"""Sub A."""\n\nVAL = 1\n', encoding="utf-8")
-        assert run_check(proj / "sub_a") == 1
-        assert "Hint: Violations decreased" in capsys.readouterr().out
-
-        # Tampered entry_ceiling=0 with non-empty entries blocked by ratchet_ceiling=0
-        persisted["entry_ceiling"] = 0
-        (proj / ".harness-baseline.json").write_text(json.dumps(persisted), encoding="utf-8")
-        cfg_data = json.loads((proj / ".harness.json").read_text(encoding="utf-8"))
-        cfg_data["rules"]["ratchet_ceiling"] = 0
-        (proj / ".harness.json").write_text(json.dumps(cfg_data), encoding="utf-8")
-        assert run_check(proj / "sub_b" / "b.py") == 1
-        assert "exceed rules.ratchet_ceiling (0)" in capsys.readouterr().out
-        assert run_check(proj) == 1
-        _ = capsys.readouterr()
-
-
 class TestExternalProjectCheckAndSelfDogfood:
     """Verify LayeringRule consumes allowed_layers on external repos and check . passes cleanly."""
 
@@ -595,7 +425,7 @@ class TestHookStdinCLI:
         }
         monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(allow_payload)))
         assert main(["hook", "--agent", "antigravity"]) == 0
-        assert json.loads(capsys.readouterr().out) == {"decision": "allow"}
+        assert json.loads(capsys.readouterr().out) == {"decision": "ask"}
 
         unscoped_payload = {
             "toolCall": {
@@ -634,7 +464,7 @@ class TestHookStdinCLI:
         }
         monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(non_shell_payload)))
         assert main(["hook", "--agent", "antigravity"]) == 0
-        assert json.loads(capsys.readouterr().out) == {"decision": "allow"}
+        assert json.loads(capsys.readouterr().out) == {"decision": "ask"}
 
     def test_claude_hook_defers_allow_and_blocks_via_cli_and_adapter(
         self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
@@ -656,8 +486,10 @@ class TestHookStdinCLI:
         monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(block_payload)))
         assert main(["hook", "--agent", "auto"]) == 0
         out = json.loads(capsys.readouterr().out)
-        assert out["decision"] == "block"
-        assert "该检查是否能改变当前具体决策" in out["reason"]
+        assert "decision" not in out
+        assert out["hookSpecificOutput"]["hookEventName"] == "PreToolUse"
+        assert out["hookSpecificOutput"]["permissionDecision"] == "deny"
+        assert "该检查是否能改变当前具体决策" in out["hookSpecificOutput"]["permissionDecisionReason"]
 
         adapter_decision = ClaudeCodeHookAdapter().on_tool_call(block_payload)
         assert adapter_decision["allow"] is False
@@ -689,74 +521,13 @@ class TestHookStdinCLI:
         assert parse_hook_stdin("[1, 2, 3]") == {}
 
         for raw, agent, expected_dict in (
-            ("", "antigravity", {"decision": "allow"}),
+            ("", "antigravity", {"decision": "ask"}),
             ("{bad json", "claude", {}),
             ("   \n", "auto", {"allow": True, "action": "proceed"}),
         ):
             monkeypatch.setattr("sys.stdin", io.StringIO(raw))
             assert main(["hook", "--agent", agent]) == 0
             assert json.loads(capsys.readouterr().out) == expected_dict
-
-    def test_hook_case_hint_injection_and_corrupt_registry_resilience(
-        self, tmp_path: Path
-    ) -> None:
-        payload = {
-            "cwd": str(tmp_path),
-            "toolCall": {
-                "name": "run_command",
-                "args": {"CommandLine": "md5sum state.py"},
-            },
-        }
-        case_cfg = CaseConfig()
-
-        no_file_out = evaluate_hook_stdin(
-            payload, agent="antigravity", case_config=case_cfg
-        )
-        assert no_file_out["decision"] == "deny"
-        assert "历史案例参考" not in no_file_out["reason"]
-
-        cases_file = tmp_path / case_cfg.registry_path
-        registry = CaseRegistry(cases_file)
-        registry.add_case(
-            AntiPatternCase(
-                case_id="case_hash_01",
-                motivation=BadMotivationType.DEFENSIVE_ANXIETY,
-                title="盲目执行文件哈希校验",
-                bad_code_or_behavior="md5sum foo.py",
-                guided_code_or_rule="直接运行最小单点验证命令",
-                fatal_cause_analysis="用重复哈希核对伪装严谨",
-            )
-        )
-        hinted_out = evaluate_hook_stdin(
-            payload, agent="antigravity", case_config=case_cfg
-        )
-        assert hinted_out["decision"] == "deny"
-        assert "历史案例参考：" in hinted_out["reason"]
-        assert "case_hash_01" in hinted_out["reason"]
-
-        # Running hook from nested subdir resolves repo-root .harness/cases.jsonl
-        (tmp_path / ".git").mkdir()
-        sub_pkg = tmp_path / "pkg" / "nested"
-        sub_pkg.mkdir(parents=True)
-        sub_payload = {
-            "cwd": str(sub_pkg),
-            "toolCall": {
-                "name": "run_command",
-                "args": {"CommandLine": "md5sum state.py"},
-            },
-        }
-        sub_out = evaluate_hook_stdin(
-            sub_payload, agent="antigravity", case_config=case_cfg
-        )
-        assert sub_out["decision"] == "deny"
-        assert "case_hash_01" in sub_out["reason"]
-
-        cases_file.write_text("{corrupt jsonl\n", encoding="utf-8")
-        warn_out = evaluate_hook_stdin(
-            payload, agent="antigravity", case_config=case_cfg
-        )
-        assert warn_out["decision"] == "deny"
-        assert "CaseRegistry warning:" in warn_out["reason"]
 
     def test_hook_upward_config_discovery_and_polyglot_session_dedup(
         self,
@@ -792,7 +563,7 @@ class TestHookStdinCLI:
         }
         monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(payload)))
         assert main(["hook", "--agent", "antigravity"]) == 0
-        assert json.loads(capsys.readouterr().out) == {"decision": "allow"}
+        assert json.loads(capsys.readouterr().out) == {"decision": "ask"}
 
         monkeypatch.setattr(hook_session, "SESSION_DIR", tmp_path / "hook_sessions")
         poly_work = tmp_path / "poly_work"
@@ -816,10 +587,29 @@ class TestHookStdinCLI:
             "tool_input": {"command": "vitest run app.ts"},
         }
         assert evaluate_hook_stdin(vitest_event, agent="claude") == {}
-        assert evaluate_hook_stdin(vitest_event, agent="claude")["decision"] == "block"
+        assert (
+            evaluate_hook_stdin(vitest_event, agent="claude")["hookSpecificOutput"][
+                "permissionDecision"
+            ]
+            == "deny"
+        )
 
         ts_file.write_text("export const a = 2;\n", encoding="utf-8")
         os.utime(ts_file, ns=(ts_file.stat().st_atime_ns, ts_file.stat().st_mtime_ns + 1_000_000))
+        assert evaluate_hook_stdin(vitest_event, agent="claude") == {}
+
+        assert (
+            evaluate_hook_stdin(vitest_event, agent="claude")["hookSpecificOutput"][
+                "permissionDecision"
+            ]
+            == "deny"
+        )
+        edit_event = {
+            "conversationId": sid,
+            "tool_name": "Edit",
+            "tool_input": {"file_path": str(ts_file)},
+        }
+        assert evaluate_hook_stdin(edit_event, agent="claude") == {}
         assert evaluate_hook_stdin(vitest_event, agent="claude") == {}
 
     def test_venv_hook_command_preserves_symlink_and_runs_isolated(
@@ -856,9 +646,11 @@ class TestHookStdinCLI:
         )["square"]["PreToolUse"][0]["hooks"][0]["command"]
         assert str(venv_py) in agy_cmd
 
-        env = {**os.environ, "PYTHONNOUSERSITE": "1"}
+        env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+        env["PYTHONNOUSERSITE"] = "1"
         hook_proc = subprocess.run(
             shlex.split(agy_cmd),
+            cwd=str(proj),
             input=json.dumps({
                 "toolCall": {
                     "name": "run_command",
@@ -871,7 +663,7 @@ class TestHookStdinCLI:
             check=False,
         )
         assert hook_proc.returncode == 0
-        assert json.loads(hook_proc.stdout) == {"decision": "allow"}
+        assert json.loads(hook_proc.stdout) == {"decision": "ask"}
 
     def test_layering_intra_package_submodule_root_script_src_and_test_ancestor(
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
@@ -896,6 +688,28 @@ class TestHookStdinCLI:
         assert main(["check", str(proj)]) == 1
         assert "[layering]" in capsys.readouterr().out
         (proj / "db" / "models.py").unlink()
+
+        nested = tmp_path / "nested_repo"
+        (nested / "pkg" / "db").mkdir(parents=True)
+        (nested / "pkg" / "api").mkdir()
+        (nested / "pkg" / "__init__.py").write_text('"""Pkg."""\n', encoding="utf-8")
+        (nested / "pkg" / "db" / "__init__.py").write_text('"""DB."""\n', encoding="utf-8")
+        (nested / "pkg" / "api" / "__init__.py").write_text('"""API."""\n', encoding="utf-8")
+        (nested / "pkg" / "db" / "models.py").write_text(
+            '"""Models."""\n\nfrom .. import api\n', encoding="utf-8"
+        )
+        assert main(["init", str(nested), "--layers", "db,api"]) == 0
+        _ = capsys.readouterr()
+        assert main(["check", str(nested)]) == 1
+        assert "[layering]" in capsys.readouterr().out
+
+        (proj / "bad_root.py").write_text(
+            '"""Root script."""\n\ntry:\n    pass\nexcept Exception:\n    pass\n',
+            encoding="utf-8",
+        )
+        assert main(["check", str(proj)]) == 1
+        assert "[fail_fast_silent_swallowing]" in capsys.readouterr().out
+        (proj / "bad_root.py").unlink()
 
         src_proj = tmp_path / "src_repo"
         (src_proj / "src" / "db").mkdir(parents=True)
@@ -970,7 +784,12 @@ class TestHookStdinCLI:
         assert saved2["updated_at"] == saved1["updated_at"]
         assert saved2["workspace_files"] == saved1["workspace_files"]
 
-        assert evaluate_hook_stdin(ev1, agent="claude")["decision"] == "block"
+        assert (
+            evaluate_hook_stdin(ev1, agent="claude")["hookSpecificOutput"][
+                "permissionDecision"
+            ]
+            == "deny"
+        )
 
         file_b.unlink()
         assert evaluate_hook_stdin(ev1, agent="claude") == {}

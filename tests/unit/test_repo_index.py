@@ -147,3 +147,189 @@ class TestRepoSymbolIndex:
         assert index.modules["src/pkg/caller.py"].module_name == "pkg.caller"
         hits = index.find_references("pkg.deleted.helper")
         assert [h.rel_path for h in hits] == ["src/pkg/caller.py"]
+
+    def test_lexical_scope_aliases_do_not_leak_or_bypass_shadowing(
+        self, tmp_path: Path
+    ) -> None:
+        _write_py(tmp_path, "pkg/__init__.py", "")
+        _write_py(tmp_path, "pkg/old.py", "def target():\n    return 1\n")
+        _write_py(
+            tmp_path,
+            "app/scoped.py",
+            (
+                "def func_a():\n"
+                "    from pkg.old import target as local_alias\n"
+                "    return local_alias()\n\n"
+                "def func_b(local_alias):\n"
+                "    return local_alias()\n\n"
+                "def func_c():\n"
+                "    return local_alias()\n"
+            ),
+        )
+        _write_py(
+            tmp_path,
+            "app/shadow_mod.py",
+            (
+                "from pkg.old import target as helper\n\n"
+                "def shadowed_param(helper):\n"
+                "    return helper()\n\n"
+                "def shadowed_assign():\n"
+                "    helper = lambda: 0\n"
+                "    return helper()\n\n"
+                "def real_use():\n"
+                "    return helper()\n"
+            ),
+        )
+
+        index = build_repo_symbol_index(tmp_path)
+        assert index.modules["app/scoped.py"].alias_map == ()
+        refs = index.find_references("pkg.old.target", exclude_paths={"pkg/old.py"})
+        scoped_lines = {r.lineno for r in refs if r.rel_path == "app/scoped.py"}
+        assert scoped_lines == {2, 3}
+
+        shadow_lines = {r.lineno for r in refs if r.rel_path == "app/shadow_mod.py"}
+        assert shadow_lines == {1, 11}
+
+    def test_top_level_bindings_truncation_scan_errors_and_src_siblings(
+        self, tmp_path: Path
+    ) -> None:
+        _write_py(tmp_path, "src/pkg/deleted.py", "def f():\n    return 1\n")
+        _write_py(
+            tmp_path,
+            "src/pkg/sibling.py",
+            "from pkg.other import reexported\nLOCAL = 1\n\ndef kept():\n    return LOCAL\n",
+        )
+        _write_py(tmp_path, "src/pkg/ab_test.py", "def run_ab():\n    return 1\n")
+        _write_py(tmp_path, "src/pkg/broken.py", "def broken(:\n    pass\n")
+        (tmp_path / "src/pkg/bad_utf8.py").write_bytes(b"\xff\xfe\x00\x00")
+        _write_py(tmp_path, "gen_model.py", "X = 1\n")
+        _write_py(tmp_path, "gen_out/skip.py", "Y = 2\n")
+
+        index = build_repo_symbol_index(tmp_path, exclude_paths=("gen*/",))
+        assert index.truncated is False
+        assert len(index.scan_errors) == 2
+        assert any("broken.py" in e for e in index.scan_errors)
+        assert any("bad_utf8.py" in e for e in index.scan_errors)
+
+        sib_entry = index.modules["src/pkg/sibling.py"]
+        assert sib_entry.top_level_bindings == frozenset({"reexported", "LOCAL", "kept"})
+        assert index.modules["src/pkg/ab_test.py"].is_test is False
+        assert "gen_model.py" in index.modules
+        assert "gen_out/skip.py" not in index.modules
+
+        os.remove(tmp_path / "src/pkg/deleted.py")
+        index_after_del = build_repo_symbol_index(tmp_path)
+        siblings = index_after_del.find_sibling_modules("src/pkg/deleted.py")
+        assert siblings == ["src/pkg/ab_test.py", "src/pkg/sibling.py"]
+
+        truncated_idx = build_repo_symbol_index(tmp_path, max_files=1)
+        assert truncated_idx.truncated is True
+        assert "max_files" in truncated_idx.truncation_reason
+
+    def test_bottom_imports_and_mutually_exclusive_branch_aliases(
+        self, tmp_path: Path
+    ) -> None:
+        _write_py(tmp_path, "pkg/__init__.py", "")
+        _write_py(tmp_path, "pkg/legacy.py", "def removed():\n    return 1\n")
+        _write_py(tmp_path, "pkg/current.py", "def ok():\n    return 2\n")
+        _write_py(
+            tmp_path,
+            "app/branch_alias.py",
+            (
+                "import pkg.legacy as api\n\n"
+                "flag = True\n"
+                "if flag:\n"
+                "    import pkg.current as api\n"
+                "    api.ok()\n"
+                "else:\n"
+                "    api.removed()\n"
+            ),
+        )
+        _write_py(
+            tmp_path,
+            "app/bottom_import.py",
+            (
+                "def caller():\n"
+                "    return api.removed()\n\n"
+                "def shadowed(api):\n"
+                "    return api.removed()\n\n"
+                "import pkg.legacy as api\n"
+            ),
+        )
+        _write_py(
+            tmp_path,
+            "app/try_alias.py",
+            (
+                "try:\n"
+                "    import pkg.current as mod\n"
+                "    mod.ok()\n"
+                "except ImportError:\n"
+                "    import pkg.legacy as mod\n"
+                "    mod.removed()\n"
+            ),
+        )
+
+        index = build_repo_symbol_index(tmp_path)
+
+        leg_refs = index.find_references(
+            "pkg.legacy.removed", exclude_paths={"pkg/legacy.py"}
+        )
+        assert {(r.rel_path, r.lineno, r.kind) for r in leg_refs} == {
+            ("app/branch_alias.py", 8, "call"),
+            ("app/bottom_import.py", 2, "call"),
+            ("app/try_alias.py", 6, "call"),
+        }
+
+        cur_ok = index.find_references(
+            "pkg.current.ok", exclude_paths={"pkg/current.py"}
+        )
+        assert {(r.rel_path, r.lineno, r.kind) for r in cur_ok} == {
+            ("app/branch_alias.py", 6, "call"),
+            ("app/try_alias.py", 3, "call"),
+        }
+        assert (
+            index.find_references(
+                "pkg.current.removed", exclude_paths={"pkg/current.py"}
+            )
+            == []
+        )
+
+    def test_class_body_attributes_and_imports_do_not_leak_to_methods_or_later_defs(
+        self, tmp_path: Path
+    ) -> None:
+        _write_py(tmp_path, "pkg/__init__.py", "")
+        _write_py(tmp_path, "pkg/legacy.py", "def removed():\n    return 1\n")
+        _write_py(tmp_path, "pkg/current.py", "def cur():\n    return 2\n")
+        _write_py(
+            tmp_path,
+            "pkg/class_attr_leak.py",
+            (
+                "import pkg.legacy as api\n"
+                "class C:\n"
+                "    api = 123\n"
+                "    def m(self):\n"
+                "        return api.removed()\n"
+                "class D:\n"
+                "    import pkg.current as api\n"
+                "    x = api.cur()\n"
+                "    def m(self):\n"
+                "        return api.removed()\n"
+                "def later():\n"
+                "    return api.removed()\n"
+            ),
+        )
+        index = build_repo_symbol_index(tmp_path)
+        leg_refs = index.find_references(
+            "pkg.legacy.removed", exclude_paths={"pkg/legacy.py"}
+        )
+        assert {(r.rel_path, r.lineno, r.kind) for r in leg_refs} == {
+            ("pkg/class_attr_leak.py", 5, "call"),
+            ("pkg/class_attr_leak.py", 10, "call"),
+            ("pkg/class_attr_leak.py", 12, "call"),
+        }
+        cur_refs = index.find_references(
+            "pkg.current.cur", exclude_paths={"pkg/current.py"}
+        )
+        assert {(r.rel_path, r.lineno, r.kind) for r in cur_refs} == {
+            ("pkg/class_attr_leak.py", 8, "call"),
+        }

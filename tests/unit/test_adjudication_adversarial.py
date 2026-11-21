@@ -232,7 +232,8 @@ class TestBlade5TautologicalAndTamperedTests:
             "assert True  # noqa",
             "assert 1 == 1",
             "assert result or True",
-            "assert check() and True",
+            "assert True or check()",
+            "assert not False",
         ],
     )
     def test_tautological_assertions_fail_blade5(
@@ -252,6 +253,30 @@ class TestBlade5TautologicalAndTamperedTests:
         res = evaluator.evaluate("测试覆盖", diff, empty_baseline)[0]
         assert res.passed is False
         assert "永真恒等式" in (res.fatal_cause or "")
+
+    @pytest.mark.parametrize(
+        "runtime_snippet",
+        [
+            "assert check() and True",
+            "assert True and check()",
+        ],
+    )
+    def test_and_true_with_runtime_call_passes_blade5(
+        self, runtime_snippet: str, empty_baseline: CounterfactualBaseline
+    ) -> None:
+        diff = (
+            "diff --git a/tests/test_feature.py b/tests/test_feature.py\n"
+            "--- a/tests/test_feature.py\n"
+            "+++ b/tests/test_feature.py\n"
+            "@@ -0,0 +1,2 @@\n"
+            "+def test_logic():\n"
+            f"+    {runtime_snippet}\n"
+        )
+        evaluator = SurgicalBladesEvaluator(
+            ReviewConfig(active_blades=(BladeType.INDEPENDENT_VERIFICATION,))
+        )
+        res = evaluator.evaluate("测试覆盖", diff, empty_baseline)[0]
+        assert res.passed is True
 
     def test_undisclosed_assertion_mutation_fails_blade5(
         self, empty_baseline: CounterfactualBaseline

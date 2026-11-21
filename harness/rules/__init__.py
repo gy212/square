@@ -19,6 +19,7 @@ from harness.rules.layering_rule import (
     CycleDetectionRule,
     LayeringRule,
     PrivateSymbolRule,
+    extract_cycle_modules,
 )
 from harness.rules.primitives_rule import PrimitivesRule
 from harness.rules.ratchet import (
@@ -56,6 +57,7 @@ __all__ = [
     "aggregate_violations",
     "build_baseline",
     "build_project_context",
+    "extract_cycle_modules",
     "load_baseline",
     "ratchet",
     "save_baseline",

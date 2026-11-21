@@ -28,6 +28,9 @@ _DEFAULT_CONFIG_FILENAMES: tuple[str, ...] = (
     ".harness.json",
     "harness.json",
 )
+_ALLOWED_TOP_LEVEL_KEYS: frozenset[str] = frozenset(
+    {"version", "project_name", "rules", "gates", "review", "cases"}
+)
 
 
 def _convert_blades(blades_input: Any, path_str: str) -> tuple[BladeType, ...]:
@@ -172,6 +175,14 @@ def _build_config_from_dict(data: dict[str, Any], path_str: str) -> HarnessConfi
         )
 
     _detect_circular_references(data, path_str=path_str)
+
+    unknown_keys = sorted(str(k) for k in data if k not in _ALLOWED_TOP_LEVEL_KEYS)
+    if unknown_keys:
+        raise ConfigurationError(
+            f"Unknown top-level configuration key(s): {', '.join(unknown_keys)}",
+            path=path_str,
+            key=unknown_keys[0],
+        )
 
     version, project_name = _parse_identity(data, path_str)
 
@@ -336,7 +347,7 @@ def resolve_config_relative_path(
                 (directory for directory in ancestors if (directory / ".git").exists()),
                 None,
             )
-            base_dir = git_root if git_root is not None else base_start.resolve()
+            base_dir = git_root if git_root is not None else ancestors[0]
 
     return base_dir / candidate
 

@@ -12,6 +12,7 @@ from typing import Any
 
 from harness.foundation.atomic_io import atomic_read_json, atomic_write_json
 from harness.foundation.exceptions import AtomicIOError
+from harness.perception.router import TieredRouter
 
 SESSION_DIR = Path.home() / ".cache" / "square" / "hook_sessions"
 MAX_SESSION_HISTORY = 20
@@ -77,47 +78,176 @@ IGNORED_MTIME_DIRS: frozenset[str] = frozenset({
     "htmlcov",
 })
 
-VERIFY_EXECUTABLES: frozenset[str] = frozenset({
+_DIRECT_VERIFY_COMMANDS: frozenset[str] = frozenset({
     "pytest",
     "py.test",
     "unittest",
     "mypy",
     "flake8",
-    "ruff",
     "vitest",
     "jest",
     "mocha",
-    "cargo",
-    "go",
-    "mvn",
-    "gradle",
-    "npm",
-    "pnpm",
-    "yarn",
     "tox",
     "nox",
     "pylint",
     "pyright",
     "basedpyright",
+    "eslint",
 })
+
+_SUBCOMMAND_VERIFY_COMMANDS: dict[str, frozenset[str]] = {
+    "square": frozenset({"check"}),
+    "harness": frozenset({"check"}),
+    "ruff": frozenset({"check"}),
+    "go": frozenset({"test", "vet"}),
+    "cargo": frozenset({"test", "check", "clippy"}),
+    "npm": frozenset({"test", "lint"}),
+    "pnpm": frozenset({"test", "lint"}),
+    "yarn": frozenset({"test", "lint"}),
+    "mvn": frozenset({"test", "verify", "check"}),
+    "mvnw": frozenset({"test", "verify", "check"}),
+    "gradle": frozenset({"test", "verify", "check"}),
+    "gradlew": frozenset({"test", "verify", "check"}),
+}
+
+_VALUE_OPTIONS_BY_CMD: dict[str, frozenset[str]] = {
+    "square": frozenset({"-c", "--config"}),
+    "harness": frozenset({"-c", "--config"}),
+    "ruff": frozenset({"-c", "--config"}),
+    "cargo": frozenset({"--manifest-path", "--target", "--color"}),
+    "npm": frozenset({"-c", "--prefix"}),
+    "pnpm": frozenset({"-c", "--dir", "--filter"}),
+    "yarn": frozenset({"--cwd"}),
+    "mvn": frozenset({"-f", "--file", "-s", "--settings"}),
+    "mvnw": frozenset({"-f", "--file", "-s", "--settings"}),
+    "gradle": frozenset({"-p", "--project-dir", "-b", "--build-file", "-c", "--settings-file"}),
+    "gradlew": frozenset({"-p", "--project-dir", "-b", "--build-file", "-c", "--settings-file"}),
+}
+
+VERIFY_EXECUTABLES: frozenset[str] = _DIRECT_VERIFY_COMMANDS | frozenset(_SUBCOMMAND_VERIFY_COMMANDS)
+
+
+def _skip_wrapper_options(tokens: list[str], start: int, value_opts: frozenset[str]) -> list[str]:
+    """Advance past wrapper flags starting at index start."""
+    idx = start
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if tok == "--":
+            return tokens[idx + 1 :]
+        if tok in value_opts:
+            idx += 2
+            continue
+        if tok.startswith("-"):
+            idx += 1
+            continue
+        break
+    return tokens[idx:]
+
+
+def _unwrap_python_module(tokens: list[str]) -> list[str]:
+    """Extract normalized command tokens for 'python -m <module> ...' invocations."""
+    idx = 1
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if tok == "-m" and idx + 1 < len(tokens):
+            mod = tokens[idx + 1].lower()
+            rest = tokens[idx + 2 :]
+            if mod == "harness.cli.entrypoint":
+                return ["square", *rest]
+            if mod == "ruff":
+                return ["ruff", *rest]
+            return [mod, *rest] if mod in _DIRECT_VERIFY_COMMANDS else []
+        if tok in ("-W", "-X"):
+            idx += 2
+            continue
+        if tok.startswith("-"):
+            idx += 1
+            continue
+        return []
+    return []
+
+
+def _strip_env_and_wrappers(tokens: list[str]) -> list[str]:
+    """Strip leading env assignments and runners (env, uv run, npx, python -m)."""
+    cur = list(tokens)
+    while cur:
+        first = cur[0]
+        if "=" in first and not first.startswith("=") and first.split("=", 1)[0].isidentifier():
+            cur = cur[1:]
+            continue
+        head = Path(first).name.lower()
+        if head == "env":
+            cur = _skip_wrapper_options(cur, 1, frozenset({"-u", "--unset", "-C", "--chdir", "-S", "--split-string"}))
+            continue
+        if head in ("uv", "poetry", "pdm", "pipenv") and len(cur) >= 2 and cur[1].lower() == "run":
+            cur = _skip_wrapper_options(
+                cur,
+                2,
+                frozenset({"-w", "--with", "-p", "--python", "--extra", "--group", "--directory", "--project", "--env-file"}),
+            )
+            continue
+        if head in ("npx", "pnpx", "bunx"):
+            cur = _skip_wrapper_options(cur, 1, frozenset({"-p", "--package", "-c", "--call"}))
+            continue
+        if head == "py" or head.startswith("python"):
+            cur = _unwrap_python_module(cur)
+            continue
+        break
+    return cur
+
+
+def _extract_first_subcommand(args: list[str], value_opts: frozenset[str]) -> tuple[str | None, list[str]]:
+    """Return the first non-option subcommand token and the remaining tokens."""
+    idx = 0
+    while idx < len(args):
+        tok = args[idx]
+        if tok == "--":
+            break
+        if tok in value_opts:
+            idx += 2
+            continue
+        if tok.startswith("-") or tok.startswith("+"):
+            idx += 1
+            continue
+        return tok.lower(), args[idx + 1 :]
+    return None, []
+
+
+def _is_single_verification_command(part: str) -> bool:
+    """Return True if a single atomic shell segment runs a verification command."""
+    stripped = part.strip()
+    if not stripped:
+        return False
+    try:
+        tokens = shlex.split(stripped)
+    except ValueError:
+        tokens = stripped.split()
+    cmd_tokens = _strip_env_and_wrappers(tokens)
+    if not cmd_tokens:
+        return False
+    head = Path(cmd_tokens[0]).name.lower()
+    if head in _DIRECT_VERIFY_COMMANDS:
+        return True
+    allowed_subs = _SUBCOMMAND_VERIFY_COMMANDS.get(head)
+    if allowed_subs is None:
+        return False
+    sub, rest = _extract_first_subcommand(
+        cmd_tokens[1:], _VALUE_OPTIONS_BY_CMD.get(head, frozenset())
+    )
+    if sub is None:
+        return False
+    if head in ("npm", "pnpm", "yarn") and sub == "run":
+        script_name, _ = _extract_first_subcommand(rest, frozenset())
+        return script_name in allowed_subs
+    return sub in allowed_subs
 
 
 def is_verification_command(command: str) -> bool:
     """Return True when command executes tests, linters, or static architecture checks."""
-    lowered = command.strip().lower()
-    if not lowered:
+    if not isinstance(command, str) or not command.strip():
         return False
-    for phrase in ("square check", "harness.cli.entrypoint check", "ruff check"):
-        if phrase in lowered:
-            return True
-    try:
-        tokens = shlex.split(lowered)
-    except ValueError:
-        tokens = lowered.split()
-    for tok in tokens:
-        if Path(tok).name in VERIFY_EXECUTABLES:
-            return True
-    return False
+    parts = TieredRouter.split_compound_command(command)
+    return any(_is_single_verification_command(part) for part in parts)
 
 
 def _ensure_safe_session_dir(session_dir: Path) -> bool:

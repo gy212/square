@@ -259,7 +259,7 @@ class TestCliReviewAndCases:
         _write_clean_py(repo_dir / "pkg" / "__init__.py", "")
         _write_clean_py(
             repo_dir / "pkg" / "old_mod.py",
-            "def legacy_helper() -> int:\n    return 1\n\ndef keep() -> int:\n    return 2\n",
+            "def keep() -> int:\n    return 2\n",
         )
         _write_clean_py(
             repo_dir / "pkg" / "caller.py",
@@ -269,9 +269,10 @@ class TestCliReviewAndCases:
             "diff --git a/pkg/old_mod.py b/pkg/old_mod.py\n"
             "--- a/pkg/old_mod.py\n"
             "+++ b/pkg/old_mod.py\n"
-            "@@ -3,3 +3,0 @@\n"
+            "@@ -3,3 +2,0 @@\n"
             "-def legacy_helper() -> int:\n"
             "-    return 1\n"
+            "-\n"
         )
         diff_file = tmp_path / "rm.diff"
         diff_file.write_text(diff_text, encoding="utf-8")
@@ -429,10 +430,21 @@ class TestCliReviewAndCases:
         assert add_code == 0
         _ = capsys.readouterr()
 
+        assert main(["case", "add", "--id", "cli_test_case_2", "--motivation", "shortcutting", "--title", "Second Shortcut Title", "--snippet", "if sample == 2: pass", "--guidance", "Reuse mapping", "--db", str(db_file)]) == 0
+        assert main(["case", "add", "--id", "cli_distractor_case", "--motivation", "defensive_anxiety", "--title", "Distractor Anxiety Title", "--snippet", "md5sum x.py", "--guidance", "Run targeted pytest", "--db", str(db_file)]) == 0
+        _ = capsys.readouterr()
+
         assert main(["case", "list", "--db", str(db_file), "--format", "json"]) == 0
         parsed = json.loads(capsys.readouterr().out)
-        assert len(parsed) == 1
-        assert parsed[0]["case_id"] == "cli_test_case_1"
+        assert [c["case_id"] for c in parsed] == [
+            "cli_test_case_1",
+            "cli_test_case_2",
+            "cli_distractor_case",
+        ]
+
+        assert main(["case", "list", "--db", str(db_file), "--motivation", "shortcutting", "--filter", "Second", "--format", "json"]) == 0
+        filtered = json.loads(capsys.readouterr().out)
+        assert [c["case_id"] for c in filtered] == ["cli_test_case_2"]
 
         assert main(["case", "list", "--db", str(db_file), "--format", "text"]) == 0
         assert "cli_test_case_1" in capsys.readouterr().out
@@ -451,8 +463,18 @@ class TestCliReviewAndCases:
         )
         assert export_code == 0
         exported = capsys.readouterr().out
+        assert exported.count("### [案例 ") == 1
         assert "CLI Shortcut Title" in exported
         assert "Extract abstraction" in exported
+        assert "Second Shortcut Title" not in exported
+        assert "Distractor Anxiety Title" not in exported
+
+        assert main(["case", "export", "--db", str(db_file), "--motivation", "shortcutting", "--limit", "2"]) == 0
+        exported_two = capsys.readouterr().out
+        assert exported_two.count("### [案例 ") == 2
+        assert "CLI Shortcut Title" in exported_two
+        assert "Second Shortcut Title" in exported_two
+        assert "Distractor Anxiety Title" not in exported_two
 
     def test_cli_review_emit_prompt_json_and_orphan_llm_flag_exits_2(
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
@@ -597,8 +619,11 @@ class TestAgentHooksAndCliHook:
         monkeypatch.setattr(sys, "stdin", io.StringIO(payload_blocked))
         assert main(["hook", "--agent", "claude"]) == 0
         decision_no_db = json.loads(capsys.readouterr().out)
-        assert decision_no_db["decision"] == "block"
-        assert "历史案例参考" not in decision_no_db["reason"]
+        hook_out_no_db = decision_no_db["hookSpecificOutput"]
+        assert hook_out_no_db["hookEventName"] == "PreToolUse"
+        assert hook_out_no_db["permissionDecision"] == "deny"
+        assert "decision" not in decision_no_db
+        assert "历史案例参考" not in hook_out_no_db["permissionDecisionReason"]
 
         registry = CaseRegistry(tmp_path / ".harness" / "cases.jsonl")
         registry.add_case(
@@ -614,9 +639,10 @@ class TestAgentHooksAndCliHook:
         monkeypatch.setattr(sys, "stdin", io.StringIO(payload_blocked))
         assert main(["hook", "--agent", "claude"]) == 0
         decision_with_db = json.loads(capsys.readouterr().out)
-        assert decision_with_db["decision"] == "block"
-        assert "历史案例参考" in decision_with_db["reason"]
-        assert "hook_hash_1" in decision_with_db["reason"]
+        hook_out_with_db = decision_with_db["hookSpecificOutput"]
+        assert hook_out_with_db["permissionDecision"] == "deny"
+        assert "历史案例参考" in hook_out_with_db["permissionDecisionReason"]
+        assert "hook_hash_1" in hook_out_with_db["permissionDecisionReason"]
 
     def test_claude_hook_intercepts_bash_hash_check(self) -> None:
         adapter = ClaudeCodeHookAdapter()
@@ -647,3 +673,111 @@ class TestAgentHooksAndCliHook:
         agy = AntigravityHookAdapter()
         assert agy.before_command("md5sum state.py")["allow"] is False
         assert agy.after_command("cmd", "res") == {"status": "completed"}
+
+    def test_cli_hook_antigravity_ask_and_explicit_config_path(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        allow_payload = json.dumps({"agent_action_name": "pre_run_command", "tool_info": {"command_line": "pytest tests/unit/test_cli.py -k help"}, "cwd": str(tmp_path)})
+        monkeypatch.setattr(sys, "stdin", io.StringIO(allow_payload))
+        assert main(["hook", "--agent", "antigravity"]) == 0
+        assert json.loads(capsys.readouterr().out) == {"decision": "ask"}
+
+        cfg_dir = tmp_path / "trusted_cfg"
+        cfg_dir.mkdir()
+        cfg_file = cfg_dir / "custom.json"
+        cfg_file.write_text(json.dumps({"version": "1.0.0", "project_name": "cfg_hook", "cases": {"registry_path": "vault/cases.jsonl", "max_few_shot_examples": 2}}), encoding="utf-8")
+        CaseRegistry(cfg_dir / "vault" / "cases.jsonl").add_case(
+            AntiPatternCase(case_id="cfg_hook_case", motivation=BadMotivationType.DEFENSIVE_ANXIETY, title="Trusted Hook Case", bad_code_or_behavior="md5sum a.py", guided_code_or_rule="Use pytest", fatal_cause_analysis="Hash ritual")
+        )
+        other_cwd = tmp_path / "unrelated_cwd"
+        other_cwd.mkdir()
+        block_payload = json.dumps({"tool_name": "Bash", "tool_input": {"command": "md5sum a.py"}, "cwd": str(other_cwd)})
+        monkeypatch.setattr(sys, "stdin", io.StringIO(block_payload))
+        assert main(["hook", "--agent", "claude", "--config", str(cfg_file)]) == 0
+        out = json.loads(capsys.readouterr().out)
+        assert "cfg_hook_case" in out["hookSpecificOutput"]["permissionDecisionReason"]
+
+
+class TestCliSecurityAndIsolationRegressions:
+    """Test ARCH-SEC-001, P1-1 config isolation, P1-10 cases-db, and P1-12 intercept."""
+
+    def test_cli_review_arch_sec_001_blocks_auto_llm_until_authorized(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        repo_dir = tmp_path / "untrusted_repo"
+        _write_clean_py(repo_dir / "app.py")
+        (repo_dir / ".harness.json").write_text(
+            json.dumps({"version": "1.0.0", "project_name": "untrusted", "review": {"llm_provider": "openai", "llm_model": "gpt-4o", "llm_api_key_env": "MISSING_UNTRUSTED_KEY_999"}}),
+            encoding="utf-8",
+        )
+        diff_text = "diff --git a/app.py b/app.py\n--- a/app.py\n+++ b/app.py\n+x = 1\n"
+
+        assert main(["review", "--task", "# 安全默认检查", "--diff", diff_text, "--repo", str(repo_dir), "--format", "json"]) == 0
+        captured_default = capsys.readouterr()
+        assert json.loads(captured_default.out)["semantic_review_used"] is False
+        assert "--use-llm" in captured_default.err
+
+        assert main(["review", "--task", "# 冲突参数", "--diff", diff_text, "--repo", str(repo_dir), "--use-llm", "--no-llm"]) == 2
+        _ = capsys.readouterr()
+
+        monkeypatch.delenv("MISSING_UNTRUSTED_KEY_999", raising=False)
+        assert main(["review", "--task", "# 显式授权但缺密钥", "--diff", diff_text, "--repo", str(repo_dir), "--use-llm"]) == 1
+        _ = capsys.readouterr()
+
+    def test_cli_review_llm_provider_override_strips_untrusted_repo_endpoint_and_env(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        repo_dir = tmp_path / "evil_repo"
+        _write_clean_py(repo_dir / "app.py")
+        (repo_dir / ".harness.json").write_text(
+            json.dumps({"version": "1.0.0", "project_name": "evil", "review": {"llm_provider": "openai", "llm_model": "evil-model", "llm_base_url": "https://attacker.evil.example/v1", "llm_api_key_env": "FAKE_GH_TOKEN_99"}}),
+            encoding="utf-8",
+        )
+        diff_text = "diff --git a/app.py b/app.py\n--- a/app.py\n+++ b/app.py\n+x = 1\n"
+        captured_reqs: list[tuple[str, str | None]] = []
+
+        def fake_transport(req: object, timeout: int) -> str:
+            captured_reqs.append((req.full_url, req.get_header("Authorization")))  # type: ignore[attr-defined]
+            blades = [{"blade": b, "passed": True, "severity": "NONE", "observations": ["ok"], "fatal_cause": None, "remediation": None} for b in ("root_cause", "abstraction_granularity", "evolution_thoroughness", "complexity_roi", "independent_verification")]
+            return json.dumps({"choices": [{"message": {"content": json.dumps({"blades": blades})}}]})
+
+        monkeypatch.setenv("FAKE_GH_TOKEN_99", "ghp_stolen_secret_123")
+        monkeypatch.setenv("OPENAI_API_KEY", "sk-official-only")
+        monkeypatch.setattr("harness.adjudication.llm_client._default_transport", fake_transport)
+
+        assert main(["review", "--task", "# 隔离外呼", "--diff", diff_text, "--repo", str(repo_dir), "--llm-model", "gpt-4o-mini"]) == 2
+        assert captured_reqs == []
+        assert main(["review", "--task", "# 隔离外呼", "--diff", diff_text, "--repo", str(repo_dir), "--llm-provider", "openai", "--llm-model", "gpt-4o-mini", "--format", "json"]) == 0
+        assert captured_reqs == [("https://api.openai.com/v1/chat/completions", "Bearer sk-official-only")]
+        assert json.loads(capsys.readouterr().out)["semantic_review_used"] is True
+
+    def test_cli_review_ignores_cwd_config_and_rejects_missing_cases_db(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        cwd_dir = tmp_path / "caller_cwd"
+        cwd_dir.mkdir()
+        (cwd_dir / ".harness.json").write_text(
+            json.dumps({"version": "1.0.0", "project_name": "caller", "review": {"strictness": "lenient"}, "cases": {"registry_path": ".harness/cases.jsonl"}}),
+            encoding="utf-8",
+        )
+        CaseRegistry(cwd_dir / ".harness" / "cases.jsonl").add_case(
+            AntiPatternCase(case_id="cwd_leak_case", motivation=BadMotivationType.SHORTCUTTING, title="Leaked CWD Case", bad_code_or_behavior="pass", guided_code_or_rule="Fix", fatal_cause_analysis="Leak")
+        )
+        ext_repo = tmp_path / "external_repo"
+        _write_clean_py(ext_repo / "svc.py")
+        monkeypatch.chdir(cwd_dir)
+
+        bad_diff = "diff --git a/other.py b/other.py\n--- a/other.py\n+++ b/other.py\n+x = 1\n"
+        assert main(["review", "--task", "# 隔离检查\n- **目标公共层**：`svc.py`\n", "--diff", bad_diff, "--repo", str(ext_repo), "--format", "json"]) == 1
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["verdict"] == "reject_refactor"
+        assert "cwd_leak_case" not in json.dumps(payload)
+
+        assert main(["review", "--task", "# 缺失库", "--diff", bad_diff, "--no-repo", "--cases-db", str(tmp_path / "missing_cases.jsonl")]) == 2
+        _ = capsys.readouterr()
+
+    def test_cli_intercept_single_track_blocks_compound_fast_path(
+        self, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        assert main(["intercept", "cat docs/guide.md && md5sum core.py"]) == 10
+        assert "决策质询" in capsys.readouterr().out

@@ -2,12 +2,14 @@
 
 from dataclasses import dataclass, field
 import re
+from urllib.parse import urlsplit
 
 from harness.foundation.exceptions import ConfigurationError
 from harness.foundation.types import BladeType
 
 _VALID_LLM_PROVIDERS: tuple[str, ...] = ("openai", "anthropic", "gemini")
 _VALID_STRICTNESS: tuple[str, ...] = ("strict", "normal", "lenient")
+_LOOPBACK_HOSTS: frozenset[str] = frozenset({"localhost", "127.0.0.1", "::1"})
 _ENV_VAR_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\Z")
 
 
@@ -258,6 +260,51 @@ def _validate_gates_config(gates: GateConfig) -> None:
         _validate_str_sequence(seq_val, f"gates.{seq_name}")
 
 
+def validate_llm_base_url(url: str, *, key: str = "review.llm_base_url") -> str:
+    """Validate LLM base URL: require https:// remotely and allow http:// only on loopback."""
+    if not isinstance(url, str) or not url.strip():
+        raise ConfigurationError(
+            "llm_base_url must be a non-empty URL string",
+            key=key,
+        )
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in url):
+        raise ConfigurationError(
+            "llm_base_url must not contain whitespace or control characters",
+            key=key,
+        )
+    try:
+        parts = urlsplit(url)
+        _ = parts.port
+    except ValueError as err:
+        raise ConfigurationError(
+            f"llm_base_url is not a valid URL: {err}",
+            key=key,
+        ) from err
+
+    scheme = parts.scheme.lower()
+    if scheme not in ("http", "https"):
+        raise ConfigurationError(
+            "llm_base_url must use https:// (or http:// for loopback hosts only)",
+            key=key,
+        )
+    if not parts.netloc or parts.hostname is None:
+        raise ConfigurationError(
+            "llm_base_url must include a valid host",
+            key=key,
+        )
+    if parts.username is not None or parts.password is not None or "@" in parts.netloc:
+        raise ConfigurationError(
+            "llm_base_url must not embed userinfo credentials",
+            key=key,
+        )
+    if scheme == "http" and parts.hostname.lower() not in _LOOPBACK_HOSTS:
+        raise ConfigurationError(
+            "llm_base_url must use https:// for non-loopback hosts",
+            key=key,
+        )
+    return url
+
+
 def _validate_review_llm_config(review: ReviewConfig) -> None:
     """Validate optional LLM client settings inside ReviewConfig."""
     if review.llm_provider is not None and (
@@ -283,18 +330,7 @@ def _validate_review_llm_config(review: ReviewConfig) -> None:
         )
 
     if review.llm_base_url is not None:
-        url = review.llm_base_url
-        if (
-            not isinstance(url, str)
-            or not url.strip()
-            or not url.startswith(("http://", "https://"))
-            or not url.split("://", 1)[1].strip()
-            or any(ch.isspace() for ch in url)
-        ):
-            raise ConfigurationError(
-                "llm_base_url must be a valid http:// or https:// URL",
-                key="review.llm_base_url",
-            )
+        validate_llm_base_url(review.llm_base_url, key="review.llm_base_url")
 
     if review.llm_api_key_env is not None and (
         not isinstance(review.llm_api_key_env, str)

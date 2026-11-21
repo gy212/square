@@ -20,7 +20,10 @@ from harness.adjudication.contract_parser import (
 from harness.adjudication.diff_inspector import (
     TestDiffSummary,
     analyze_test_diff,
+    extract_deleted_files,
     extract_python_added_code,
+    extract_renamed_source_files,
+    has_constant_tautology,
     is_doc_file_path,
     split_block_hunks,
     split_diff_blocks,
@@ -87,7 +90,7 @@ def extract_diff_code_views(diff_blocks: list[tuple[str, str]]) -> DiffCodeViews
         if id_v:
             id_chunks.append(id_v)
         has_add = has_add or any(ln.strip() and not ln.strip().startswith("#") for ln in skel.splitlines())
-        has_del_file = has_del_file or ("+++ /dev/null" in blk)
+        has_del_file = has_del_file or bool(extract_deleted_files([(path, blk)]))
         has_del = has_del or any(any(tg == "-" and tx.strip() for tg, tx in hl) for _, hl in hunks)
     return DiffCodeViews(
         tuple(code_blocks), tuple(file_skel), "\n".join(s for _, s in file_skel if s),
@@ -184,7 +187,13 @@ class SurgicalBladesEvaluator:
         """Apply strictness and unanchored-baseline policy to build a BladeResult."""
         strictness = self._config.strictness
         if is_soft and strictness == "lenient":
-            return BladeResult(blade=blade, passed=True, score=0.9, observations=observations)
+            return BladeResult(
+                blade=blade,
+                passed=True,
+                score=0.9,
+                observations=observations,
+                severity="NONE",
+            )
 
         level = "P1" if (strictness == "lenient" or (is_soft and strictness == "normal")) else default_level
         clean_cause = re.sub(r"^\[P[01]\]\s*", "", fatal_cause).strip()
@@ -196,7 +205,7 @@ class SurgicalBladesEvaluator:
             score = 0.5
         return BladeResult(
             blade=blade, passed=False, score=score, observations=observations,
-            fatal_cause=f"[{level}] {clean_cause}", remediation=remediation,
+            fatal_cause=f"[{level}] {clean_cause}", remediation=remediation, severity=level,
         )
 
     def evaluate(
@@ -293,7 +302,18 @@ class SurgicalBladesEvaluator:
                     remediation="修正分层逆向依赖、循环导入、内部防御糊墙或原语绕行违规",
                 )
 
-        return BladeResult(blade=BladeType.ROOT_CAUSE, passed=True, score=1.0, observations=("作用域边界与底层分层/原语静态规则检查通过",))
+        obs_msg = (
+            "作用域边界与底层分层/原语静态规则检查通过"
+            if repo_facts is not None
+            else "作用域边界检查通过（未启用仓内扫描，跳过底层分层与原语静态规则检查）"
+        )
+        return BladeResult(
+            blade=BladeType.ROOT_CAUSE,
+            passed=True,
+            score=1.0,
+            observations=(obs_msg,),
+            severity="NONE",
+        )
 
     def _eval_abstraction_granularity(
         self,
@@ -316,7 +336,8 @@ class SurgicalBladesEvaluator:
                     remediation="消除杂物箱模块、保持 __init__.py 纯导出并声明单一职责 docstring",
                 )
 
-        soft_obs: tuple[str, ...] = ()
+        soft_obs: list[str] = []
+        final_score = 1.0
         if self._config.enforce_unanchored_baseline:
             for defect_key, msg, rem in (
                 ("同级影响范围为空", "Issue 契约中同级影响范围为空，属于局部应付", "补全同级影响范围清单，明确横向复用与同步接入范围"),
@@ -329,21 +350,27 @@ class SurgicalBladesEvaluator:
                     )
                     if not soft_res.passed:
                         return soft_res
-                    soft_obs = soft_res.observations
+                    soft_obs.extend(soft_res.observations)
+                    final_score = min(final_score, soft_res.score)
 
         return BladeResult(
-            blade=BladeType.ABSTRACTION_GRANULARITY, passed=True, score=1.0,
-            observations=("模块归属与结构洁净度检查通过", *soft_obs),
+            blade=BladeType.ABSTRACTION_GRANULARITY, passed=True, score=final_score,
+            observations=("模块归属与结构洁净度检查通过", *soft_obs), severity="NONE",
         )
 
     @staticmethod
-    def _find_missing_removals(pr_diff: str, expected_removals: tuple[str, ...]) -> list[str]:
+    def _find_missing_removals(
+        pr_diff: str,
+        expected_removals: tuple[str, ...],
+        diff_blocks: list[tuple[str, str]] | None = None,
+    ) -> list[str]:
         """Return concrete legacy identifiers or paths absent from diff deletions."""
         concrete = [item.strip() for item in expected_removals if len(item.strip()) >= 2 and _REMOVAL_IDENT_RE.match(item.strip())]
         if not concrete:
             return []
         deleted_lines = "\n".join(ln[1:] for ln in pr_diff.splitlines() if ln.startswith("-") and not ln.startswith("---"))
-        deleted_files = re.findall(r"^--- a/([^\r\n]+)\r?\n\+\+\+ /dev/null$", pr_diff, re.M)
+        blocks = diff_blocks if diff_blocks is not None else split_diff_blocks(pr_diff)
+        deleted_files = extract_deleted_files(blocks)
         missing: list[str] = []
         for target in concrete:
             candidates = {target}
@@ -371,7 +398,10 @@ class SurgicalBladesEvaluator:
         repo_facts: RepoAuditFacts | None = None,
     ) -> BladeResult:
         """Blade 3: Verify contract removals, zero cross-file residual references, and closure."""
-        missing_removals = self._find_missing_removals(pr_diff, baseline.expected_removals)
+        blocks = diff_blocks if diff_blocks is not None else split_diff_blocks(pr_diff)
+        missing_removals = self._find_missing_removals(
+            pr_diff, baseline.expected_removals, diff_blocks=blocks
+        )
         if missing_removals:
             missing_str = ", ".join(missing_removals)
             return self._fail_result(
@@ -391,7 +421,35 @@ class SurgicalBladesEvaluator:
                 remediation="同步迁移或删除仓库中所有残留调用方与导入语句，确保演进彻底闭环",
             )
 
-        soft_obs: tuple[str, ...] = ()
+        if repo_facts is not None:
+            has_removal_target = bool(
+                repo_facts.deleted_files
+                or repo_facts.deleted_symbols
+                or baseline.expected_removals
+                or extract_renamed_source_files(blocks)
+            )
+            if has_removal_target and (repo_facts.index_truncated or repo_facts.scan_errors):
+                gap_obs: list[str] = []
+                if repo_facts.index_truncated:
+                    gap_obs.append(
+                        f"仓库索引扫描截断: {repo_facts.truncation_reason or '达到扫描上限'}"
+                    )
+                if repo_facts.scan_errors:
+                    gap_obs.append(
+                        f"仓库存在 {len(repo_facts.scan_errors)} 个文件读取或语法解析失败: "
+                        + "; ".join(repo_facts.scan_errors[:5])
+                    )
+                return self._fail_result(
+                    BladeType.EVOLUTION_THOROUGHNESS,
+                    is_soft=False,
+                    default_level="P1",
+                    observations=tuple(gap_obs),
+                    fatal_cause="仓库扫描不完整，无法确认删改目标已全仓引用闭环",
+                    remediation="修复无法解析或读取的仓库文件或排除无关大目录后重审，确认无残留引用",
+                )
+
+        soft_obs: list[str] = []
+        final_score = 1.0
         if self._config.enforce_unanchored_baseline and "PR 未覆盖项与保留分支说明存在逃避或未闭环描述" in baseline.contract_defects:
             soft_res = self._fail_result(
                 BladeType.EVOLUTION_THOROUGHNESS, is_soft=True, default_level="P0",
@@ -401,14 +459,20 @@ class SurgicalBladesEvaluator:
             )
             if not soft_res.passed:
                 return soft_res
-            soft_obs = soft_res.observations
+            soft_obs.extend(soft_res.observations)
+            final_score = min(final_score, soft_res.score)
 
-        blocks = diff_blocks if diff_blocks is not None else split_diff_blocks(pr_diff)
         views = code_views if code_views is not None else extract_diff_code_views(blocks)
         if not views.has_code_additions and (views.has_code_deletions or views.has_deleted_file):
-            return BladeResult(blade=BladeType.EVOLUTION_THOROUGHNESS, passed=True, score=1.0, observations=("纯删除废弃旧代码，彻底闭环演进", *soft_obs))
+            return BladeResult(
+                blade=BladeType.EVOLUTION_THOROUGHNESS, passed=True, score=final_score,
+                observations=("纯删除废弃旧代码，彻底闭环演进", *soft_obs), severity="NONE",
+            )
 
-        return BladeResult(blade=BladeType.EVOLUTION_THOROUGHNESS, passed=True, score=1.0, observations=("演进清理与全仓引用闭环检查通过", *soft_obs))
+        return BladeResult(
+            blade=BladeType.EVOLUTION_THOROUGHNESS, passed=True, score=final_score,
+            observations=("演进清理与全仓引用闭环检查通过", *soft_obs), severity="NONE",
+        )
 
     def _eval_complexity_roi(
         self,
@@ -434,7 +498,8 @@ class SurgicalBladesEvaluator:
                     remediation="拆分超限模块/函数并消除分号拼接、嵌套三元或单行复合语句",
                 )
 
-        soft_obs: tuple[str, ...] = ()
+        soft_obs: list[str] = []
+        final_score = 1.0
         if self._config.enforce_unanchored_baseline and "熔断停手汇报未提供最小复现反例代码" in baseline.contract_defects:
             soft_res = self._fail_result(
                 BladeType.COMPLEXITY_ROI, is_soft=True, default_level="P0",
@@ -444,9 +509,13 @@ class SurgicalBladesEvaluator:
             )
             if not soft_res.passed:
                 return soft_res
-            soft_obs = soft_res.observations
+            soft_obs.extend(soft_res.observations)
+            final_score = min(final_score, soft_res.score)
 
-        return BladeResult(blade=BladeType.COMPLEXITY_ROI, passed=True, score=1.0, observations=("复杂度预算与极简约束检查通过", *soft_obs))
+        return BladeResult(
+            blade=BladeType.COMPLEXITY_ROI, passed=True, score=final_score,
+            observations=("复杂度预算与极简约束检查通过", *soft_obs), severity="NONE",
+        )
 
     def _eval_independent_verification(
         self,
@@ -459,13 +528,7 @@ class SurgicalBladesEvaluator:
         """Blade 5: Reject tautologies, undisclosed test tampering, and test-contract violations."""
         blocks = diff_blocks if diff_blocks is not None else split_diff_blocks(pr_diff)
         test_summary = analyze_test_diff(blocks)
-        exec_code = "\n".join(ln.split("#", 1)[0] for ln in test_summary.added_test_code.splitlines())
-        has_tautology = bool(
-            re.search(r"\bassert(?:\s+|\()True\b", exec_code)
-            or re.search(r"\bassert\s+.*(?:\bor\b|\band\b)\s+True\b", exec_code)
-            or re.search(r"\bassert(?:\s+|\()1\s*==\s*1\b", exec_code)
-        )
-        if has_tautology:
+        if has_constant_tautology(test_summary.added_test_code):
             return self._fail_result(
                 BladeType.INDEPENDENT_VERIFICATION, is_soft=False, default_level="P0",
                 observations=("包含 assert True 等永真恒等式无效测试",),
@@ -511,4 +574,5 @@ class SurgicalBladesEvaluator:
         return BladeResult(
             blade=BladeType.INDEPENDENT_VERIFICATION, passed=True, score=1.0,
             observations=("独立语义测试验证通过，无未披露断言篡改或永真式",),
+            severity="NONE",
         )

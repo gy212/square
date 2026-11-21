@@ -78,7 +78,7 @@ class RuleEngine:
 
     def run(self, context: ProjectContext) -> list[Violation]:
         """Execute all registered rules across the project context."""
-        violations: list[Violation] = []
+        violations: list[Violation] = list(context.scan_errors)
         for rule in self._rules:
             violations.extend(rule.check(context))
         return sorted(violations, key=lambda v: (v.path, v.lineno, v.rule_name))
@@ -112,7 +112,7 @@ class RuleEngine:
         if self._rules:
             return self.run(ctx)
 
-        violations: list[Violation] = []
+        violations: list[Violation] = list(ctx.scan_errors)
         for rule in self.default_rules():
             violations.extend(rule.check(ctx))
         return sorted(violations, key=lambda v: (v.path, v.lineno, v.rule_name))

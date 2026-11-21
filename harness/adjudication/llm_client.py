@@ -12,9 +12,9 @@ import urllib.parse
 import urllib.request
 
 from harness.adjudication.prompt_bundle import ReviewPromptBundle
-from harness.config.schema import ReviewConfig
-from harness.foundation.exceptions import AdjudicationError
-from harness.foundation.types import BladeResult, BladeType
+from harness.config.schema import ReviewConfig, validate_llm_base_url
+from harness.foundation.exceptions import AdjudicationError, ConfigurationError
+from harness.foundation.types import BladeResult, BladeType, resolve_blade_severity
 
 _DEFAULT_API_KEY_ENV: dict[str, str] = {
     "openai": "OPENAI_API_KEY",
@@ -28,18 +28,50 @@ _DEFAULT_BASE_URLS: dict[str, str] = {
 }
 _ANTHROPIC_VERSION = "2023-06-01"
 _CODE_FENCE_RE = re.compile(r"^\s*```(?:json)?\s*\n([\s\S]*?)\n\s*```\s*$", re.IGNORECASE)
+_LEADING_SEVERITY_RE = re.compile(r"^\[P[01]\]\s*")
 
 
 def _redact_secret(text: str, secret: str) -> str:
     """Scrub API key occurrences from error strings before raising exceptions."""
-    if not secret:
-        return text
-    return text.replace(secret, "[REDACTED]")
+    return text.replace(secret, "[REDACTED]") if secret else text
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Reject HTTP 3xx redirects to prevent cross-origin credential leakage."""
+
+    def http_error_302(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+    ) -> Any:
+        if fp is not None:
+            fp.close()
+        raise AdjudicationError(
+            f"LLM HTTP redirect ({code}) is disabled for credential safety"
+        ) from None
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+
+def _build_no_redirect_opener() -> urllib.request.OpenerDirector:
+    """Construct an OpenerDirector limited to HTTP/HTTPS with redirects blocked."""
+    opener = urllib.request.OpenerDirector()
+    opener.add_handler(urllib.request.HTTPHandler())
+    if hasattr(urllib.request, "HTTPSHandler"):
+        opener.add_handler(urllib.request.HTTPSHandler())
+    opener.add_handler(urllib.request.HTTPDefaultErrorHandler())
+    opener.add_handler(_NoRedirectHandler())
+    opener.add_handler(urllib.request.HTTPErrorProcessor())
+    return opener
 
 
 def _default_transport(req: urllib.request.Request, timeout: int) -> str:
-    """Execute HTTP request via standard library urllib.request."""
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    """Execute HTTP/HTTPS request via restricted non-redirecting OpenerDirector."""
+    opener = _build_no_redirect_opener()
+    with opener.open(req, timeout=timeout) as resp:
         return resp.read().decode("utf-8")
 
 
@@ -47,16 +79,45 @@ def _strip_json_fence(raw_text: str) -> str:
     """Strip optional outer markdown code fences around JSON output."""
     trimmed = raw_text.strip()
     match = _CODE_FENCE_RE.match(trimmed)
-    if match:
-        return match.group(1).strip()
-    return trimmed
+    return match.group(1).strip() if match else trimmed
+
+
+def _strip_severity_tag(cause: str) -> str:
+    """Remove only a leading [P0] or [P1] prefix tag without touching inner text."""
+    return _LEADING_SEVERITY_RE.sub("", cause.strip()).strip()
 
 
 def _to_p1_cause(cause: str) -> str:
-    """Normalize a fatal cause tag to P1 for lenient strictness capping."""
-    cleaned = re.sub(r"^\[P[01]\]\s*", "", cause.strip()).strip()
-    cleaned = cleaned.replace("P0", "P1")
+    """Normalize a fatal cause leading tag to [P1] for lenient strictness capping."""
+    cleaned = _strip_severity_tag(cause)
     return f"[P1] {cleaned}" if cleaned else "[P1] 存在待关注语义缺陷"
+
+
+def _merge_causes(causes: Sequence[str | None], *, level: str) -> str | None:
+    """Merge and deduplicate non-empty failure causes under a single canonical level tag."""
+    parts: list[str] = []
+    seen: set[str] = set()
+    for raw in causes:
+        if not raw:
+            continue
+        cleaned = _strip_severity_tag(raw)
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            parts.append(cleaned)
+    if not parts:
+        return None
+    return f"[{level}] {'；'.join(parts)}"
+
+
+def _merge_remediations(first: str | None, second: str | None) -> str | None:
+    """Merge and deduplicate non-empty remediation strings."""
+    parts: list[str] = []
+    seen: set[str] = set()
+    for raw in (first, second):
+        if raw and (cleaned := raw.strip()) and cleaned not in seen:
+            seen.add(cleaned)
+            parts.append(cleaned)
+    return "；".join(parts) if parts else None
 
 
 def _normalize_llm_blade(item: Any) -> BladeResult:
@@ -67,8 +128,8 @@ def _normalize_llm_blade(item: Any) -> BladeResult:
     raw_blade = item.get("blade")
     try:
         blade = BladeType(raw_blade)
-    except ValueError as err:
-        raise AdjudicationError(f"Unknown BladeType in LLM response: {raw_blade!r}") from err
+    except ValueError:
+        raise AdjudicationError(f"Unknown BladeType in LLM response: {raw_blade!r}") from None
 
     passed = item.get("passed")
     if not isinstance(passed, bool):
@@ -88,32 +149,42 @@ def _normalize_llm_blade(item: Any) -> BladeResult:
     if remediation is not None and not isinstance(remediation, str):
         raise AdjudicationError(f"Blade '{blade.value}' remediation must be string or null")
 
-    severity = item.get("severity", "NONE" if passed else "P0")
+    default_severity = "NONE" if passed else "P0"
+    severity = item["severity"] if "severity" in item else default_severity
     if not isinstance(severity, str) or severity not in ("NONE", "P0", "P1"):
         raise AdjudicationError(
             f"Blade '{blade.value}' invalid severity {severity!r}; expected NONE, P0, or P1"
         )
 
     if passed:
+        if severity != "NONE":
+            raise AdjudicationError(
+                f"Passing blade '{blade.value}' must have severity 'NONE', got {severity!r}"
+            )
+        if fatal_cause is not None and fatal_cause.strip():
+            raise AdjudicationError(
+                f"Passing blade '{blade.value}' must not include non-empty fatal_cause"
+            )
         return BladeResult(
             blade=blade,
             passed=True,
             score=1.0,
             observations=observations,
+            severity="NONE",
         )
 
+    if severity not in ("P0", "P1"):
+        raise AdjudicationError(
+            f"Failing blade '{blade.value}' must have severity 'P0' or 'P1', got {severity!r}"
+        )
     cause_text = (fatal_cause or "").strip()
     if not cause_text:
         raise AdjudicationError(
             f"Failing blade '{blade.value}' must provide a non-empty fatal_cause"
         )
-    is_p1 = severity == "P1" or ("[P1]" in cause_text and "P0" not in cause_text)
-    level_tag = "P1" if is_p1 else "P0"
-    if cause_text.startswith(("[P0]", "[P1]")):
-        tagged = cause_text
-    else:
-        tagged = f"[{level_tag}] {cause_text}"
-    score = 0.5 if is_p1 else 0.0
+    cleaned_cause = _strip_severity_tag(cause_text)
+    tagged = f"[{severity}] {cleaned_cause}" if cleaned_cause else f"[{severity}] {cause_text}"
+    score = 0.5 if severity == "P1" else 0.0
     return BladeResult(
         blade=blade,
         passed=False,
@@ -121,6 +192,7 @@ def _normalize_llm_blade(item: Any) -> BladeResult:
         observations=observations,
         fatal_cause=tagged,
         remediation=(remediation or "").strip() or None,
+        severity=severity,
     )
 
 
@@ -136,7 +208,7 @@ def parse_semantic_review_response(
     try:
         payload = json.loads(cleaned)
     except json.JSONDecodeError as err:
-        raise AdjudicationError(f"LLM semantic review returned invalid JSON: {err}") from err
+        raise AdjudicationError(f"LLM semantic review returned invalid JSON: {err}") from None
 
     if not isinstance(payload, dict) or not isinstance(payload.get("blades"), list):
         raise AdjudicationError("LLM semantic review JSON must contain a 'blades' list")
@@ -152,6 +224,11 @@ def parse_semantic_review_response(
             raise AdjudicationError(f"Duplicate blade '{res.blade.value}' in LLM response")
         seen.add(res.blade)
         parsed.append(res)
+
+    if allowed and seen != allowed:
+        missing = ", ".join(sorted(b.value for b in (allowed - seen)))
+        raise AdjudicationError(f"LLM semantic review omitted active blades: {missing}")
+
     return parsed
 
 
@@ -165,6 +242,40 @@ def _dedup_observations(*groups: Sequence[str]) -> tuple[str, ...]:
                 seen.add(item)
                 merged.append(item)
     return tuple(merged)
+
+
+def _merge_both_failed(
+    det: BladeResult, llm: BladeResult, obs: tuple[str, ...], strictness: str
+) -> BladeResult:
+    """Merge deterministic and LLM failures while deduplicating causes and remediations."""
+    det_sev = resolve_blade_severity(det)
+    llm_sev = resolve_blade_severity(llm)
+    raw_score = min(det.score, llm.score)
+    if strictness == "lenient":
+        level = "P1"
+        score = 0.4 if raw_score == 0.0 else raw_score
+        cause = _merge_causes((det.fatal_cause, llm.fatal_cause), level="P1")
+        remediation = _merge_remediations(det.remediation, llm.remediation)
+    elif det_sev != "P0" and (llm_sev == "P0" or llm.score < det.score):
+        level = "P0" if llm_sev == "P0" else det_sev
+        score = raw_score
+        cause = _merge_causes((llm.fatal_cause, det.fatal_cause), level=level)
+        remediation = _merge_remediations(llm.remediation, det.remediation)
+    else:
+        level = "P0" if (det_sev == "P0" or llm_sev == "P0") else "P1"
+        score = raw_score
+        cause = _merge_causes((det.fatal_cause, llm.fatal_cause), level=level)
+        remediation = _merge_remediations(det.remediation, llm.remediation)
+
+    return BladeResult(
+        blade=det.blade,
+        passed=False,
+        score=score,
+        observations=obs,
+        fatal_cause=cause,
+        remediation=remediation,
+        severity=level,
+    )
 
 
 def merge_blade_evaluations(
@@ -184,30 +295,19 @@ def merge_blade_evaluations(
             continue
 
         obs = _dedup_observations(det.observations, llm.observations)
-        if not det.passed:
+        if not det.passed and not llm.passed:
+            merged.append(_merge_both_failed(det, llm, obs, strictness))
+        elif not det.passed:
             # Deterministic failure is authoritative and cannot be overridden to pass.
-            score = min(det.score, llm.score) if not llm.passed else det.score
-            cause = det.fatal_cause
+            det_sev = resolve_blade_severity(det)
             if strictness == "lenient":
-                cause = _to_p1_cause(cause or (llm.fatal_cause or ""))
-                if score == 0.0:
-                    score = 0.4
-            elif not llm.passed:
-                det_is_p0 = det.score == 0.0 or (
-                    bool(det.fatal_cause)
-                    and "P0" in det.fatal_cause
-                    and "[P1]" not in det.fatal_cause
-                )
-                llm_is_p0 = llm.score == 0.0 or (
-                    bool(llm.fatal_cause)
-                    and "P0" in llm.fatal_cause
-                    and "[P1]" not in llm.fatal_cause
-                )
-                if not det_is_p0 and (llm_is_p0 or llm.score < det.score):
-                    if llm.fatal_cause and det.fatal_cause:
-                        cause = f"{llm.fatal_cause}；{det.fatal_cause}"
-                    else:
-                        cause = llm.fatal_cause or det.fatal_cause
+                level = "P1"
+                score = 0.4 if det.score == 0.0 else det.score
+                cause = _to_p1_cause(det.fatal_cause or "")
+            else:
+                level = det_sev
+                score = det.score
+                cause = det.fatal_cause
             merged.append(
                 BladeResult(
                     blade=det.blade,
@@ -215,16 +315,20 @@ def merge_blade_evaluations(
                     score=score,
                     observations=obs,
                     fatal_cause=cause,
-                    remediation=det.remediation or llm.remediation,
+                    remediation=det.remediation,
+                    severity=level,
                 )
             )
         elif not llm.passed:
+            llm_sev = resolve_blade_severity(llm)
             if strictness == "lenient":
-                cause = _to_p1_cause(llm.fatal_cause or "")
+                level = "P1"
                 score = max(0.4, llm.score) if llm.score == 0.0 else llm.score
+                cause = _to_p1_cause(llm.fatal_cause or "")
             else:
-                cause = llm.fatal_cause
+                level = llm_sev
                 score = llm.score
+                cause = llm.fatal_cause
             merged.append(
                 BladeResult(
                     blade=det.blade,
@@ -233,6 +337,7 @@ def merge_blade_evaluations(
                     observations=obs,
                     fatal_cause=cause,
                     remediation=llm.remediation,
+                    severity=level,
                 )
             )
         else:
@@ -242,6 +347,7 @@ def merge_blade_evaluations(
                     passed=True,
                     score=min(det.score, llm.score),
                     observations=obs,
+                    severity="NONE",
                 )
             )
 
@@ -255,6 +361,7 @@ def merge_blade_evaluations(
                     observations=extra.observations,
                     fatal_cause=_to_p1_cause(extra.fatal_cause or ""),
                     remediation=extra.remediation,
+                    severity="P1",
                 )
             )
         else:
@@ -300,9 +407,21 @@ class LlmReviewClient:
         bundle: ReviewPromptBundle,
     ) -> urllib.request.Request:
         """Build provider-specific HTTP Request without putting secrets into URLs."""
-        base = (self._config.llm_base_url or _DEFAULT_BASE_URLS[provider]).rstrip("/")
+        raw_base = self._config.llm_base_url or _DEFAULT_BASE_URLS[provider]
+        try:
+            validated_base = validate_llm_base_url(raw_base)
+        except ConfigurationError as err:
+            raise AdjudicationError(str(err)) from None
+
+        parts = urllib.parse.urlsplit(validated_base)
+        base_path = parts.path.rstrip("/")
+
         if provider == "openai":
-            url = base if base.endswith("/chat/completions") else f"{base}/chat/completions"
+            new_path = (
+                base_path
+                if base_path.endswith("/chat/completions")
+                else f"{base_path}/chat/completions"
+            )
             headers = {
                 "Content-Type": "application/json",
                 "Authorization": f"Bearer {api_key}",
@@ -317,12 +436,12 @@ class LlmReviewClient:
                 ],
             }
         elif provider == "anthropic":
-            if base.endswith("/v1/messages"):
-                url = base
-            elif base.endswith("/v1"):
-                url = f"{base}/messages"
+            if base_path.endswith("/v1/messages"):
+                new_path = base_path
+            elif base_path.endswith("/v1"):
+                new_path = f"{base_path}/messages"
             else:
-                url = f"{base}/v1/messages"
+                new_path = f"{base_path}/v1/messages"
             headers = {
                 "Content-Type": "application/json",
                 "x-api-key": api_key,
@@ -335,11 +454,11 @@ class LlmReviewClient:
                 "messages": [{"role": "user", "content": bundle.user_prompt}],
             }
         else:
-            if ":generateContent" in base:
-                url = base
+            if ":generateContent" in base_path:
+                new_path = base_path
             else:
-                encoded_model = urllib.parse.quote(model, safe="")
-                url = f"{base}/models/{encoded_model}:generateContent"
+                encoded_model = urllib.parse.quote(model.removeprefix("models/"), safe="")
+                new_path = f"{base_path}/models/{encoded_model}:generateContent"
             headers = {
                 "Content-Type": "application/json",
                 "x-goog-api-key": api_key,
@@ -353,6 +472,7 @@ class LlmReviewClient:
                 },
             }
 
+        url = urllib.parse.urlunsplit((parts.scheme, parts.netloc, new_path, parts.query, ""))
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         return urllib.request.Request(url=url, data=data, headers=headers, method="POST")
 
@@ -364,7 +484,7 @@ class LlmReviewClient:
         except json.JSONDecodeError as err:
             raise AdjudicationError(
                 f"Provider '{provider}' returned non-JSON HTTP body: {err}"
-            ) from err
+            ) from None
 
         try:
             if provider == "openai":
@@ -385,12 +505,16 @@ class LlmReviewClient:
                 )
             parts = data["candidates"][0]["content"]["parts"]
             return "".join(
-                p.get("text", "") for p in parts if isinstance(p, dict) and "text" in p
+                p.get("text", "")
+                for p in parts
+                if isinstance(p, dict)
+                and p.get("thought") is not True
+                and isinstance(p.get("text"), str)
             )
         except (KeyError, IndexError, TypeError) as err:
             raise AdjudicationError(
                 f"Unexpected response structure from provider '{provider}': {err}"
-            ) from err
+            ) from None
 
     def review(self, bundle: ReviewPromptBundle) -> list[BladeResult]:
         """Send prompt bundle to configured LLM provider and return validated BladeResults."""
@@ -415,14 +539,15 @@ class LlmReviewClient:
                 )
         except urllib.error.HTTPError as err:
             safe_reason = _redact_secret(str(err.reason), api_key)
+            err.close()
             raise AdjudicationError(
                 f"LLM HTTP request failed for '{provider}' with status {err.code}: {safe_reason}"
-            ) from err
+            ) from None
         except (urllib.error.URLError, TimeoutError, OSError, UnicodeDecodeError) as err:
             safe_msg = _redact_secret(str(err), api_key)
             raise AdjudicationError(
                 f"LLM request failed for '{provider}': {safe_msg}"
-            ) from err
+            ) from None
 
         assistant_text = self._extract_provider_text(provider, body)
         return parse_semantic_review_response(

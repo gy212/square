@@ -166,6 +166,7 @@ class BladeResult:
     observations: tuple[str, ...] = ()
     fatal_cause: str | None = None
     remediation: str | None = None
+    severity: str | None = None
 
 
 @dataclass(frozen=True)
@@ -209,3 +210,21 @@ class AdjudicationReport:
     semantic_review_used: bool = False
     llm_provider: str | None = None
     llm_model: str | None = None
+
+
+def resolve_blade_severity(result: BladeResult) -> str:
+    """Resolve canonical severity ('NONE', 'P0', or 'P1') for a BladeResult."""
+    if result.severity in ("NONE", "P0", "P1"):
+        return result.severity
+    if result.severity is not None:
+        raise ValueError(f"Invalid BladeResult severity: {result.severity!r}")
+    if result.passed:
+        return "NONE"
+    cause = (result.fatal_cause or "").lstrip()
+    if cause.startswith("[P1]"):
+        return "P1"
+    if cause.startswith("[P0]"):
+        return "P0"
+    if result.score == 0.0:
+        return "P0"
+    return "P1"

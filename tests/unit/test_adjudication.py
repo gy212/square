@@ -154,13 +154,13 @@ class TestDiffInspectorAndSurgicalBlades:
             "deleted file mode 100644\n"
             "--- a/pkg/dead.py\n"
             "+++ /dev/null\n"
-            "@@ -1,3 +0,0 @@\n"
+            "@@ -1,2 +0,0 @@\n"
             "-def old_mod_fn():\n"
             "-    return 1\n"
             "diff --git a/pkg/live.py b/pkg/live.py\n"
             "--- a/pkg/live.py\n"
             "+++ b/pkg/live.py\n"
-            "@@ -1,6 +1,4 @@\n"
+            "@@ -1,7 +1,2 @@\n"
             "-def removed_fn():\n"
             "-    return 2\n"
             "-class OldConn:\n"
@@ -220,7 +220,7 @@ class TestDiffInspectorAndSurgicalBlades:
             "diff --git a/legacy.py b/legacy.py\n"
             "--- a/legacy.py\n"
             "+++ /dev/null\n"
-            "@@ -1,5 +0,0 @@\n"
+            "@@ -1,1 +0,0 @@\n"
             "-def old_func(): return 1\n"
         )
         res = evaluator.evaluate("彻底清退废弃模块", diff, baseline)[0]
@@ -452,11 +452,11 @@ class TestAdjudicationEngine:
         )
         unrelated_diff = (
             "diff --git a/harness/config/loader.py b/harness/config/loader.py\n"
-            "@@ -1,3 +1,3 @@\n-TIMEOUT = 30\n+TIMEOUT = 60\n"
+            "@@ -1,1 +1,1 @@\n-TIMEOUT = 30\n+TIMEOUT = 60\n"
         )
         real_removal_diff = (
             "diff --git a/harness/config/loader.py b/harness/config/loader.py\n"
-            "@@ -1,4 +1,3 @@\n-def legacy_yaml_fallback():\n-    return None\n"
+            "@@ -1,2 +1,2 @@\n-def legacy_yaml_fallback():\n-    return None\n"
             "+def load_default():\n+    return HarnessConfig()\n"
         )
         engine = AdjudicationEngine()
@@ -467,7 +467,7 @@ class TestAdjudicationEngine:
         engine = AdjudicationEngine()
         two_test_diff = (
             "diff --git a/tests/unit/test_pair.py b/tests/unit/test_pair.py\n"
-            "@@ -1,6 +1,6 @@\n"
+            "@@ -1,4 +1,4 @@\n"
             " def test_a():\n-    assert calc(1) == 10\n+    assert calc(1) == 20\n"
             " def test_b():\n-    assert calc(2) == 30\n+    assert calc(2) == 40\n"
         )
@@ -480,7 +480,7 @@ class TestAdjudicationEngine:
 
         pure_delete_diff = (
             "diff --git a/tests/test_obsolete.py b/tests/test_obsolete.py\n"
-            "@@ -1,3 +0,0 @@\n-def test_obsolete_case():\n-    assert run() == 1\n"
+            "@@ -1,2 +0,0 @@\n-def test_obsolete_case():\n-    assert run() == 1\n"
         )
         none_spec = "## 3. 测试与验证说明\n\n- **变更测试断言说明**：无\n"
         assert engine.adjudicate(none_spec, pure_delete_diff).verdict == Verdict.HOLD
@@ -580,7 +580,7 @@ class TestAdjudicationEngine:
         none_spec = "## 3. 测试与验证说明\n\n- **变更测试断言说明**：无\n"
         weakened_raises_diff = (
             "diff --git a/tests/unit/test_exc.py b/tests/unit/test_exc.py\n"
-            "@@ -1,3 +1,3 @@\n"
+            "@@ -1,4 +1,4 @@\n"
             " def test_invalid_input():\n"
             "-    with pytest.raises(ValueError):\n"
             "+    with pytest.raises(Exception):\n"
@@ -590,7 +590,7 @@ class TestAdjudicationEngine:
 
         preserved_raises_diff = (
             "diff --git a/tests/unit/test_exc.py b/tests/unit/test_exc.py\n"
-            "@@ -1,4 +1,5 @@\n"
+            "@@ -1,3 +1,4 @@\n"
             " def test_invalid_input():\n"
             "-    with pytest.raises( ValueError ):\n-        parse_item('')\n"
             "+    for bad in ('', ' '):\n+        with pytest.raises(ValueError):\n+            parse_item(bad)\n"
@@ -599,6 +599,6 @@ class TestAdjudicationEngine:
 
         prod_diff = (
             "diff --git a/harness/config/loader.py b/harness/config/loader.py\n"
-            "@@ -10,3 +10,4 @@\n-    assert raw is not None\n+    if raw is None:\n+        return {}\n"
+            "@@ -10,1 +10,2 @@\n-    assert raw is not None\n+    if raw is None:\n+        return {}\n"
         )
         assert analyze_test_diff(split_diff_blocks(prod_diff)).modified_tests == frozenset()

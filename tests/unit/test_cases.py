@@ -355,3 +355,96 @@ class TestCaseRegistryPersistence:
             assert not lock_file.exists()
         finally:
             ro_dir.chmod(0o755)
+
+    def test_unicode_line_separators_preserved_in_jsonl(self, tmp_path: Path) -> None:
+        registry = CaseRegistry(tmp_path / "unicode_sep.jsonl")
+        c1 = AntiPatternCase(
+            case_id="u2028_01",
+            motivation=BadMotivationType.SHORTCUTTING,
+            title="Contains U+2028\u2028and U+2029\u2029",
+            bad_code_or_behavior="x = '\u2028'",
+            guided_code_or_rule="x = ''",
+            fatal_cause_analysis="Line separator\u2029must not split JSONL",
+        )
+        c2 = AntiPatternCase(
+            case_id="u2028_02",
+            motivation=BadMotivationType.DEFENSIVE_ANXIETY,
+            title="Second Record",
+            bad_code_or_behavior="md5sum a.py",
+            guided_code_or_rule="single check",
+            fatal_cause_analysis="redundant",
+        )
+        registry.add_case(c1)
+        registry.add_case(c2)
+        fetched = registry.get_case("u2028_01")
+        assert fetched is not None
+        assert "\u2028" in fetched.title
+        assert len(registry.list_cases()) == 2
+
+    def test_list_cases_intersects_motivation_and_filter_by(
+        self, tmp_path: Path
+    ) -> None:
+        registry = CaseRegistry(tmp_path / "intersect.jsonl")
+        registry.add_case(
+            AntiPatternCase(
+                "s1",
+                BadMotivationType.SHORTCUTTING,
+                "Alpha Shortcut",
+                "bad",
+                "good",
+                "cause",
+            )
+        )
+        registry.add_case(
+            AntiPatternCase(
+                "d1",
+                BadMotivationType.DEFENSIVE_ANXIETY,
+                "Alpha Anxiety",
+                "bad",
+                "good",
+                "cause",
+            )
+        )
+        assert (
+            registry.list_cases(
+                motivation=BadMotivationType.SHORTCUTTING,
+                filter_by=BadMotivationType.DEFENSIVE_ANXIETY,
+            )
+            == []
+        )
+        matched = registry.list_cases(
+            motivation=BadMotivationType.SHORTCUTTING, filter_by="Alpha"
+        )
+        assert [c.case_id for c in matched] == ["s1"]
+
+    def test_msvcrt_lock_fallback_used_when_fcntl_absent(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import harness.cases.registry as reg_mod
+
+        calls: list[tuple[int, int]] = []
+
+        class _FakeMsvcrt:
+            LK_LOCK = 1
+            LK_UNLCK = 2
+
+            @staticmethod
+            def locking(fd: int, mode: int, nbytes: int) -> None:
+                calls.append((mode, nbytes))
+
+        monkeypatch.setattr(reg_mod, "fcntl", None)
+        monkeypatch.setattr(reg_mod, "msvcrt", _FakeMsvcrt)
+
+        registry = CaseRegistry(tmp_path / "win.jsonl")
+        registry.add_case(
+            AntiPatternCase(
+                "win_01",
+                BadMotivationType.SHORTCUTTING,
+                "Win Lock",
+                "bad()",
+                "good()",
+                "cause",
+            )
+        )
+        assert calls == [(1, 1), (2, 1)]
+        assert registry.get_case("win_01") is not None

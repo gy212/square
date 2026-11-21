@@ -574,5 +574,8 @@ def test_t5_cli_case_export_and_hook_hint_e2e(
     hook_decision = evaluate_hook_stdin(
         hook_payload, agent="claude", case_config=CaseConfig()
     )
-    assert hook_decision["decision"] == "block"
-    assert "Stop Hashing Files" in hook_decision["reason"]
+    hook_out = hook_decision["hookSpecificOutput"]
+    assert hook_out["hookEventName"] == "PreToolUse"
+    assert hook_out["permissionDecision"] == "deny"
+    assert "decision" not in hook_decision
+    assert "Stop Hashing Files" in hook_out["permissionDecisionReason"]

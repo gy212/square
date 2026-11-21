@@ -6,19 +6,44 @@ from harness.foundation.types import Severity, Violation
 from harness.rules.engine import ArchitectureRule, ProjectContext
 
 _TRY_TYPES = (ast.Try, getattr(ast, "TryStar", ast.Try))
+_BLANKET_EXC_NAMES = ("Exception", "BaseException")
+
+
+def _is_single_private_name(name: str) -> bool:
+    """Return True for single-underscore private names, excluding dunder attributes."""
+    return name.startswith("_") and not (name.startswith("__") and name.endswith("__"))
 
 
 def _is_private_attr_node(node: ast.AST) -> tuple[bool, str]:
-    """Check if AST node resolves to a private attribute name starting with underscore."""
+    """Check if AST node resolves to a private attribute name starting with single underscore."""
     if isinstance(node, ast.Constant) and isinstance(node.value, str):
-        return node.value.startswith("_"), node.value
+        return _is_single_private_name(node.value), node.value
     if isinstance(node, ast.JoinedStr) and node.values:
         first = node.values[0]
         if isinstance(first, ast.Constant) and isinstance(first.value, str):
-            return first.value.startswith("_"), "<f-string>"
+            last = node.values[-1]
+            is_dunder = (
+                len(node.values) >= 2
+                and first.value.startswith("__")
+                and isinstance(last, ast.Constant)
+                and isinstance(last.value, str)
+                and last.value.endswith("__")
+            )
+            if first.value.startswith("_") and not is_dunder:
+                return True, "<f-string>"
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
         if isinstance(node.left, ast.Constant) and isinstance(node.left.value, str):
-            return node.left.value.startswith("_"), "<binop>"
+            if isinstance(node.right, ast.Constant) and isinstance(node.right.value, str):
+                combined = node.left.value + node.right.value
+                return _is_single_private_name(combined), combined
+            is_dunder = (
+                node.left.value.startswith("__")
+                and isinstance(node.right, ast.Constant)
+                and isinstance(node.right.value, str)
+                and node.right.value.endswith("__")
+            )
+            if node.left.value.startswith("_") and not is_dunder:
+                return True, "<binop>"
     return False, ""
 
 
@@ -84,24 +109,57 @@ def _detect_defensive_getattr(node: ast.Call, rel_path: str) -> Violation | None
     )
 
 
-def _detect_silent_swallowing(node: ast.AST, rel_path: str) -> list[Violation]:
+def _collect_builtin_exc_aliases(tree: ast.AST) -> tuple[set[str], set[str]]:
+    """Collect module and symbol aliases referencing builtins Exception/BaseException."""
+    builtin_mods: set[str] = {"builtins"}
+    blanket_names: set[str] = set(_BLANKET_EXC_NAMES)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "builtins":
+                    builtin_mods.add(alias.asname or "builtins")
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module == "builtins":
+            for alias in node.names:
+                if alias.name in _BLANKET_EXC_NAMES:
+                    blanket_names.add(alias.asname or alias.name)
+    return builtin_mods, blanket_names
+
+
+def _is_blanket_exc_type(
+    expr: ast.AST | None,
+    builtin_mods: set[str],
+    blanket_names: set[str],
+) -> bool:
+    """Return True when except clause type catches Exception, BaseException, or bare except."""
+    if expr is None:
+        return True
+    if isinstance(expr, ast.Name):
+        return expr.id in blanket_names
+    if isinstance(expr, ast.Attribute):
+        return (
+            isinstance(expr.value, ast.Name)
+            and expr.value.id in builtin_mods
+            and expr.attr in _BLANKET_EXC_NAMES
+        )
+    if isinstance(expr, ast.Tuple):
+        return any(
+            _is_blanket_exc_type(elt, builtin_mods, blanket_names) for elt in expr.elts
+        )
+    return False
+
+
+def _detect_silent_swallowing(
+    node: ast.AST,
+    rel_path: str,
+    builtin_mods: set[str] | None = None,
+    blanket_names: set[str] | None = None,
+) -> list[Violation]:
     """Return Violations for blanket except handlers that silently swallow errors."""
+    mods = builtin_mods if builtin_mods is not None else {"builtins"}
+    names = blanket_names if blanket_names is not None else set(_BLANKET_EXC_NAMES)
     violations: list[Violation] = []
     for handler in getattr(node, "handlers", []):
-        is_blanket = False
-        if handler.type is None:
-            is_blanket = True
-        elif isinstance(handler.type, ast.Name) and handler.type.id in (
-            "Exception",
-            "BaseException",
-        ):
-            is_blanket = True
-        elif isinstance(handler.type, ast.Tuple) and any(
-            isinstance(elt, ast.Name) and elt.id in ("Exception", "BaseException")
-            for elt in handler.type.elts
-        ):
-            is_blanket = True
-
+        is_blanket = _is_blanket_exc_type(handler.type, mods, names)
         if is_blanket and handler.body and all(
             _is_swallow_stmt(stmt) for stmt in handler.body
         ):
@@ -139,6 +197,11 @@ class FailFastRule(ArchitectureRule):
             if mod_ctx.is_test:
                 continue
 
+            builtin_mods, blanket_names = (
+                _collect_builtin_exc_aliases(mod_ctx.tree)
+                if ban_swallow
+                else (set(), set())
+            )
             for node in ast.walk(mod_ctx.tree):
                 if ban_getattr and isinstance(node, ast.Call):
                     found = _detect_defensive_getattr(node, mod_ctx.rel_path)
@@ -146,7 +209,9 @@ class FailFastRule(ArchitectureRule):
                         violations.append(found)
                 if ban_swallow and isinstance(node, _TRY_TYPES):
                     violations.extend(
-                        _detect_silent_swallowing(node, mod_ctx.rel_path)
+                        _detect_silent_swallowing(
+                            node, mod_ctx.rel_path, builtin_mods, blanket_names
+                        )
                     )
 
         return violations

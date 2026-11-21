@@ -60,8 +60,8 @@ class PureInitRule(ArchitectureRule):
             return []
         violations: list[Violation] = []
 
-        for mod_ctx in context.modules.values():
-            if not mod_ctx.is_pkg or mod_ctx.is_test:
+        for mod_ctx in (*context.modules.values(), *context.test_modules.values()):
+            if not mod_ctx.is_pkg:
                 continue
 
             for stmt in mod_ctx.tree.body:
@@ -73,10 +73,10 @@ class PureInitRule(ArchitectureRule):
                     continue
 
                 if isinstance(stmt, ast.Assign):
-                    target_names = [
-                        t.id for t in stmt.targets if isinstance(t, ast.Name)
-                    ]
-                    if all(name in ("__all__", "__version__") for name in target_names):
+                    if stmt.targets and all(
+                        isinstance(t, ast.Name) and t.id in ("__all__", "__version__")
+                        for t in stmt.targets
+                    ):
                         continue
 
                 if isinstance(stmt, ast.AnnAssign) and isinstance(

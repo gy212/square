@@ -160,18 +160,26 @@ def _resolve_review_inputs(
     repo: str | None,
     no_repo: bool,
     no_llm: bool,
+    use_llm: bool,
     llm_provider: str | None,
     llm_model: str | None,
     llm_base_url: str | None,
     llm_api_key_env: str | None,
+    cases_db: str | None,
     config_path: str | Path | None,
 ) -> tuple[str, str, Path | None] | int:
     """Validate review arguments and load task specification, diff, and repository root."""
-    if config_path is not None and not Path(config_path).is_file():
+    if config_path is not None and not _safe_is_file(Path(config_path)):
         sys.stderr.write(f"Error: Configuration file not found: {config_path}\n")
+        return 2
+    if cases_db is not None and (not cases_db.strip() or not _safe_is_file(Path(cases_db))):
+        sys.stderr.write(f"Error: Cases database file not found: {cases_db}\n")
         return 2
     if repo is not None and no_repo:
         sys.stderr.write("Error: --repo and --no-repo cannot be used together.\n")
+        return 2
+    if no_llm and use_llm:
+        sys.stderr.write("Error: --no-llm and --use-llm cannot be used together.\n")
         return 2
     if no_llm and any(
         val is not None
@@ -211,6 +219,27 @@ def _resolve_review_inputs(
     return task_content, diff_content, effective_repo_root
 
 
+def _resolve_engine_use_llm(
+    *,
+    emit_prompt: bool,
+    no_llm: bool,
+    use_llm: bool,
+    llm_authorized: bool,
+    configured_provider: str | None,
+) -> bool | None:
+    """Determine effective LLM activation flag honoring explicit authorization boundary."""
+    if emit_prompt or no_llm:
+        return False
+    if not llm_authorized:
+        if configured_provider is not None:
+            sys.stderr.write(
+                "Security notice: Skipping automatic LLM review from discovered "
+                "repository config; pass --use-llm or --config to enable.\n"
+            )
+        return False
+    return True if use_llm else None
+
+
 def _execute_and_render_review(
     *,
     task_content: str,
@@ -221,6 +250,9 @@ def _execute_and_render_review(
     config_path: str | Path | None,
     emit_prompt: bool,
     no_llm: bool,
+    use_llm: bool,
+    llm_authorized: bool,
+    discovered_llm_provider: str | None,
     output_format: str,
     output: str | None,
 ) -> int:
@@ -241,7 +273,13 @@ def _execute_and_render_review(
             few_shot_prompt=few_shot_prompt,
         )
         engine = AdjudicationEngine(effective_config)
-        use_llm_flag: bool | None = False if (emit_prompt or no_llm) else None
+        use_llm_flag = _resolve_engine_use_llm(
+            emit_prompt=emit_prompt,
+            no_llm=no_llm,
+            use_llm=use_llm,
+            llm_authorized=llm_authorized,
+            configured_provider=discovered_llm_provider,
+        )
         report = engine.adjudicate(
             task_spec=task_content,
             pr_diff=diff_content,
@@ -303,6 +341,7 @@ def run_review(
     llm_base_url: str | None = None,
     llm_api_key_env: str | None = None,
     no_llm: bool = False,
+    use_llm: bool = False,
     cases_db: str | None = None,
     output: str | None = None,
     config_path: str | Path | None = None,
@@ -314,10 +353,12 @@ def run_review(
         repo=repo,
         no_repo=no_repo,
         no_llm=no_llm,
+        use_llm=use_llm,
         llm_provider=llm_provider,
         llm_model=llm_model,
         llm_base_url=llm_base_url,
         llm_api_key_env=llm_api_key_env,
+        cases_db=cases_db,
         config_path=config_path,
     )
     if isinstance(resolved, int):
@@ -325,12 +366,25 @@ def run_review(
     task_content, diff_content, effective_repo_root = resolved
 
     search_dirs = (
-        [effective_repo_root, Path.cwd()]
+        [effective_repo_root]
         if effective_repo_root is not None
         else [Path.cwd()]
     )
     try:
         config = load_config(config_path, search_dirs=search_dirs)
+        discovered_llm_provider = config.review.llm_provider
+        if config_path is None and not use_llm:
+            # Strip untrusted discovered LLM endpoints/credentials before applying CLI overrides.
+            config = replace(
+                config,
+                review=replace(
+                    config.review,
+                    llm_provider=None,
+                    llm_model=None,
+                    llm_base_url=None,
+                    llm_api_key_env=None,
+                ),
+            )
         effective_config = _apply_review_overrides(
             config,
             llm_provider=llm_provider,
@@ -342,6 +396,11 @@ def run_review(
         sys.stderr.write(f"Configuration error: {err}\n")
         return 2
 
+    llm_authorized = (
+        config_path is not None
+        or llm_provider is not None
+        or use_llm
+    )
     return _execute_and_render_review(
         task_content=task_content,
         diff_content=diff_content,
@@ -351,6 +410,9 @@ def run_review(
         config_path=config_path,
         emit_prompt=emit_prompt,
         no_llm=no_llm,
+        use_llm=use_llm,
+        llm_authorized=llm_authorized,
+        discovered_llm_provider=discovered_llm_provider,
         output_format=output_format,
         output=output,
     )

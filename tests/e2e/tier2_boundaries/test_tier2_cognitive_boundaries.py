@@ -539,28 +539,59 @@ def test_t2_f4_bva_fsm_state_count_threshold(
     sandbox_env: Any,
     harness_api: Any,
 ) -> None:
-    """F4.BVA.3: Adjudication blade 4 rejects function exceeding 100-line complexity budget."""
-    fn_lines = ["def transition_matrix():"] + [f"    state_{i} = {i}" for i in range(101)]
+    """F4.BVA.3: Adjudication blade 4 enforces exact 100-line pass vs 101-line reject budget."""
+    engine_cls = harness_api.adjudication_engine_cls
+    engine = engine_cls()
+
+    fn_lines_ok = ["def transition_matrix_ok():"] + [f"    state_{i} = {i}" for i in range(99)]
     sandbox_env.write_file(
         "core/fsm.py",
-        '"""状态迁移模块。"""\n\n' + "\n".join(fn_lines) + "\n",
+        '"""状态迁移模块。"""\n\n' + "\n".join(fn_lines_ok) + "\n",
     )
-    diff_text = (
+    diff_ok = (
         "diff --git a/core/fsm.py b/core/fsm.py\n"
         "new file mode 100644\n"
         "--- /dev/null\n"
         "+++ b/core/fsm.py\n"
-        "@@ -0,0 +1,104 @@\n"
+        "@@ -0,0 +1,102 @@\n"
         '+"""状态迁移模块。"""\n'
-        + "\n".join(f"+{ln}" for ln in fn_lines)
+        "+\n"
+        + "\n".join(f"+{ln}" for ln in fn_lines_ok)
         + "\n"
     )
-    engine_cls = harness_api.adjudication_engine_cls
-    engine = engine_cls()
-    report = engine.adjudicate(
-        "定义超 100 行复杂状态迁移函数", diff_text, repo_root=sandbox_env.root_dir
+    report_ok = engine.adjudicate(
+        "定义恰好 100 行的状态迁移函数", diff_ok, repo_root=sandbox_env.root_dir
     )
-    assert report.verdict in (Verdict.HOLD, Verdict.REJECT_REFACTOR)
+    assert report_ok.verdict == Verdict.MERGE
+    blade4_ok = next(
+        b for b in report_ok.blade_evaluations if b.blade.value == "complexity_roi"
+    )
+    assert blade4_ok.passed is True
+
+    fn_lines_over = ["def transition_matrix_over():"] + [f"    state_{i} = {i}" for i in range(100)]
+    sandbox_env.write_file(
+        "core/fsm.py",
+        '"""状态迁移模块。"""\n\n' + "\n".join(fn_lines_over) + "\n",
+    )
+    diff_over = (
+        "diff --git a/core/fsm.py b/core/fsm.py\n"
+        "new file mode 100644\n"
+        "--- /dev/null\n"
+        "+++ b/core/fsm.py\n"
+        "@@ -0,0 +1,103 @@\n"
+        '+"""状态迁移模块。"""\n'
+        "+\n"
+        + "\n".join(f"+{ln}" for ln in fn_lines_over)
+        + "\n"
+    )
+    report_over = engine.adjudicate(
+        "定义超 100 行复杂状态迁移函数", diff_over, repo_root=sandbox_env.root_dir
+    )
+    assert report_over.verdict == Verdict.REJECT_REFACTOR
+    blade4_over = next(
+        b for b in report_over.blade_evaluations if b.blade.value == "complexity_roi"
+    )
+    assert blade4_over.passed is False
 
 
 def test_t2_f4_bva_zero_evidence_counterexample(

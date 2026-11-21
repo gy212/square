@@ -124,9 +124,16 @@ def _format_repo_facts_section(repo_facts: RepoAuditFacts | None) -> list[str]:
         f"- **Diff 触及路径**：{', '.join(f'`{p}`' for p in repo_facts.diff_paths) or '无'}",
         f"- **物理删除文件**：{', '.join(f'`{p}`' for p in repo_facts.deleted_files) or '无'}",
         f"- **Diff 移除的 Python 符号**：{', '.join(f'`{p}::{s}`' for p, s in repo_facts.deleted_symbols) or '无'}",
-        "",
-        "### 1. 跨文件残留引用（未改文件对已删目标的引用）",
     ]
+    if repo_facts.index_truncated:
+        reason = repo_facts.truncation_reason or "仓库索引达到扫描上限，未全量覆盖"
+        lines.append(f"- **扫描完整性告警（截断）**：{reason}")
+    if repo_facts.scan_errors:
+        preview = "; ".join(f"`{e}`" for e in repo_facts.scan_errors[:10])
+        lines.append(
+            f"- **扫描读取/解析失败文件（{len(repo_facts.scan_errors)} 个）**：{preview}"
+        )
+    lines.extend(["", "### 1. 跨文件残留引用（未改文件对已删目标的引用）"])
     if repo_facts.residual_references:
         for ref in repo_facts.residual_references[:30]:
             lines.append(

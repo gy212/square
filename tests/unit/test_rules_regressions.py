@@ -1,0 +1,416 @@
+"""Regression tests for wave-2 L2 rules, context builder, and ratchet edge cases."""
+
+import ast
+import os
+from pathlib import Path
+import tempfile
+
+import pytest
+
+from harness.ast.standard_parser import StandardAstParser
+from harness.config.schema import RuleConfig
+from harness.foundation.exceptions import ConfigurationError
+from harness.foundation.types import Severity
+from harness.rules import (
+    CycleDetectionRule,
+    FailFastRule,
+    FunctionBudgetRule,
+    LayeringRule,
+    PrimitivesRule,
+    PrivateSymbolRule,
+    ProjectContext,
+    PureInitRule,
+    RuleEngine,
+    build_project_context,
+    extract_cycle_modules,
+    ratchet,
+)
+from harness.rules.context_builder import ModuleContext
+
+
+def _make_mod(
+    rel_path: str,
+    module_name: str,
+    code: str,
+    *,
+    is_pkg: bool = False,
+    is_test: bool = False,
+) -> ModuleContext:
+    """Create a ModuleContext from source code for isolated rule testing."""
+    tree = ast.parse(code, filename=rel_path)
+    lines = code.count("\n") + (0 if code.endswith("\n") else 1)
+    tokens = tuple(StandardAstParser().get_tokens_from_source(code))
+    return ModuleContext(
+        rel_path=rel_path,
+        module_name=module_name,
+        is_pkg=is_pkg,
+        tree=tree,
+        lines=lines,
+        raw_code=code,
+        tokens=tokens,
+        is_test=is_test,
+    )
+
+
+def _make_ctx(
+    modules: dict[str, ModuleContext],
+    *,
+    config: RuleConfig | None = None,
+    test_modules: dict[str, ModuleContext] | None = None,
+    project_roots: frozenset[str] = frozenset(),
+) -> ProjectContext:
+    """Create a ProjectContext for unit tests."""
+    return ProjectContext(
+        root_path=Path("/virtual_project"),
+        modules=modules,
+        config=config or RuleConfig(),
+        test_modules=test_modules or {},
+        project_roots=project_roots,
+    )
+
+
+class TestContextBuilderRegressions:
+    """Verify ancestor ignore handling, /tmp ascent guard, project_roots, and scan_errors."""
+
+    def test_ignored_ancestor_dir_and_explicit_migrations_target_remain_scannable(
+        self, tmp_path: Path
+    ) -> None:
+        """Scanning inside an ignored ancestor dir or targeting migrations/custom.py directly works."""
+        repo = tmp_path / "build" / "myproj"
+        (repo / "pyproject.toml").parent.mkdir(parents=True)
+        (repo / "pyproject.toml").write_text("[project]\nname='demo'\n", encoding="utf-8")
+        (repo / "app" / "migrations").mkdir(parents=True)
+        (repo / "app" / "svc.py").write_text('"""Svc."""\nx = 1\n', encoding="utf-8")
+        (repo / "app" / "migrations" / "0001.py").write_text("x = 1\n", encoding="utf-8")
+        (repo / "app" / "migrations" / "custom.py").write_text('"""Custom."""\ny = 2\n', encoding="utf-8")
+
+        repo_ctx = build_project_context(repo)
+        assert set(repo_ctx.modules) == {"app.svc"}
+
+        single_mig = build_project_context(repo / "app" / "migrations" / "custom.py")
+        assert list(single_mig.modules) == ["app.migrations.custom"]
+
+        dir_mig = build_project_context(repo / "app" / "migrations")
+        assert set(dir_mig.modules) == {"app.migrations.0001", "app.migrations.custom"}
+
+    def test_resolve_project_root_never_escapes_to_temp_root(self) -> None:
+        """Scanning a tests directory directly beneath tempdir does not escape to /tmp."""
+        temp_base = Path(tempfile.gettempdir()).resolve()
+        test_dir = Path(tempfile.mkdtemp(dir=temp_base, prefix="square_test_root_"))
+        nested_tests = test_dir / "tests"
+        unit_sub = nested_tests / "unit"
+        unit_sub.mkdir(parents=True)
+        (unit_sub / "test_sample.py").write_text("def test_ok():\n    assert True\n", encoding="utf-8")
+        try:
+            ctx_nested = build_project_context(unit_sub)
+            assert ctx_nested.root_path != temp_base
+            assert ctx_nested.root_path == test_dir
+        finally:
+            (unit_sub / "test_sample.py").unlink(missing_ok=True)
+            unit_sub.rmdir()
+            nested_tests.rmdir()
+            test_dir.rmdir()
+
+    def test_scan_errors_recorded_for_syntax_error_and_unreadable_dir(
+        self, tmp_path: Path
+    ) -> None:
+        """Syntax errors and unreadable directories produce ERROR Violations via RuleEngine.run."""
+        (tmp_path / "pyproject.toml").write_text("[project]\nname='demo'\n", encoding="utf-8")
+        (tmp_path / "app").mkdir()
+        (tmp_path / "app" / "ok.py").write_text('"""Ok."""\nx = 1\n', encoding="utf-8")
+        (tmp_path / "app" / "broken.py").write_text("def broken(:\n    pass\n", encoding="utf-8")
+
+        locked_dir = tmp_path / "app" / "locked"
+        locked_dir.mkdir()
+        (locked_dir / "hidden.py").write_text('"""Hidden."""\nx = 1\n', encoding="utf-8")
+
+        skip_broken = tmp_path / "fixtures" / "bad_syntax.py"
+        skip_broken.parent.mkdir()
+        skip_broken.write_text("def legacy_py2(:\n", encoding="utf-8")
+
+        is_root = hasattr(os, "geteuid") and os.geteuid() == 0
+        if not is_root:
+            locked_dir.chmod(0o000)
+        try:
+            cfg = RuleConfig(allowed_layers=(), exclude_paths=("fixtures/",))
+            ctx = build_project_context(tmp_path, rule_config=cfg)
+            rules_found = {v.rule_name for v in ctx.scan_errors}
+            assert "parse_error" in rules_found
+            assert all(v.severity == Severity.ERROR for v in ctx.scan_errors)
+            if not is_root:
+                assert "scan_error" in rules_found
+
+            engine = RuleEngine(config=cfg)
+            engine.register_rules(engine.default_rules())
+            run_violations = engine.run(ctx)
+            assert any(v.rule_name == "parse_error" and v.path == "app/broken.py" for v in run_violations)
+            assert not any(v.path == "fixtures/bad_syntax.py" for v in run_violations)
+        finally:
+            if not is_root:
+                locked_dir.chmod(0o755)
+
+
+class TestCycleAndLayeringRegressions:
+    """Verify extract_cycle_modules, directed cycle display, LayeringRule, and PrivateSymbolRule."""
+
+    def test_extract_cycle_modules_and_directed_cycle_message(self) -> None:
+        """CycleDetectionRule preserves sorted symbol and reports real directed cycle path."""
+        assert extract_cycle_modules("cycle:a -> b -> c") == ("a", "b", "c")
+        assert extract_cycle_modules("import:a.b") == ()
+
+        mods = {
+            "app.a": _make_mod("app/a.py", "app.a", "import app.c\n"),
+            "app.b": _make_mod("app/b.py", "app.b", "import app.a\n"),
+            "app.c": _make_mod("app/c.py", "app.c", "import app.b\n"),
+        }
+        violations = CycleDetectionRule().check(_make_ctx(mods))
+        assert len(violations) == 1
+        assert violations[0].symbol == "cycle:app.a -> app.b -> app.c"
+        assert extract_cycle_modules(violations[0].symbol) == ("app.a", "app.b", "app.c")
+        assert "app.a -> app.c -> app.b -> app.a" in violations[0].message
+
+    def test_cycle_detection_ignores_non_from_import_alias_as_submodule(self) -> None:
+        """import pkg as b must not fabricate a dependency edge to pkg.b."""
+        pkg_init = _make_mod("pkg/__init__.py", "pkg", "", is_pkg=True)
+        pkg_a = _make_mod("pkg/a.py", "pkg.a", "import pkg as b\n")
+        pkg_b = _make_mod("pkg/b.py", "pkg.b", "import pkg.a\n")
+        ctx_ok = _make_ctx({"pkg": pkg_init, "pkg.a": pkg_a, "pkg.b": pkg_b})
+        assert CycleDetectionRule().check(ctx_ok) == []
+
+        pkg_a_real = _make_mod("pkg/a.py", "pkg.a", "import pkg.b\n")
+        ctx_cycle = _make_ctx({"pkg": pkg_init, "pkg.a": pkg_a_real, "pkg.b": pkg_b})
+        v_cycle = CycleDetectionRule().check(ctx_cycle)
+        assert len(v_cycle) == 1
+        assert v_cycle[0].symbol == "cycle:pkg.a -> pkg.b"
+
+    def test_layering_slashes_short_names_non_from_multi_targets_and_l1_bidirectional(
+        self,
+    ) -> None:
+        """Verify slash layers, api/db.py, import harness as cli, multi-import, and config->ast."""
+        cfg_custom = RuleConfig(allowed_layers=("db/", "domain", "api/"))
+        m_api_db = _make_mod("api/db.py", "api.db", "import domain.svc\n")
+        m_my_db = _make_mod("myapp/db/models.py", "myapp.db.models", "import myapp.api.views\n")
+        violations = LayeringRule().check(
+            _make_ctx({"api.db": m_api_db, "myapp.db.models": m_my_db}, config=cfg_custom)
+        )
+        assert [v.path for v in violations] == ["myapp/db/models.py"]
+
+        m_slash_src = _make_mod("app/db/repo.py", "app.db.repo", "import app.api.routes\n")
+        cfg_slash = RuleConfig(allowed_layers=("app/db", "app/api"))
+        assert len(LayeringRule().check(_make_ctx({"app.db.repo": m_slash_src}, config=cfg_slash))) == 1
+
+        m_alias = _make_mod("harness/foundation/ok.py", "harness.foundation.ok", "import harness as cli\n")
+        assert LayeringRule().check(_make_ctx({"harness.foundation.ok": m_alias})) == []
+
+        m_multi = _make_mod("harness/ast/bad.py", "harness.ast.bad", "from harness import config, cli\n")
+        v_multi = LayeringRule().check(_make_ctx({"harness.ast.bad": m_multi}))
+        assert {v.symbol for v in v_multi} == {"peer:harness.config", "import:harness.cli"}
+
+        m_cfg_to_ast = _make_mod(
+            "harness/config/bad.py", "harness.config.bad", "from harness.ast.standard_parser import StandardAstParser\n"
+        )
+        v_peer = LayeringRule().check(_make_ctx({"harness.config.bad": m_cfg_to_ast}))
+        assert len(v_peer) == 1
+        assert "Layer 1 peer isolation violation" in v_peer[0].message
+
+    def test_layering_relative_parent_and_root_module_regressions(self) -> None:
+        """Relative parent imports (from .. import api) and root modules are checked properly."""
+        cfg = RuleConfig(allowed_layers=("db", "api"))
+        m_rel = _make_mod("myapp/db/mod.py", "myapp.db.mod", "from .. import api\n")
+        v_rel = LayeringRule().check(_make_ctx({"myapp.db.mod": m_rel}, config=cfg))
+        assert len(v_rel) == 1
+        assert v_rel[0].symbol == "import:myapp.api"
+
+        m_root = _make_mod("bad_root.py", "bad_root", "from app.api import routes\n")
+        cfg_root = RuleConfig(allowed_layers=("bad_root", "app.api"))
+        v_root = LayeringRule().check(_make_ctx({"bad_root": m_root}, config=cfg_root))
+        assert len(v_root) == 1
+
+    def test_private_symbol_roots_lexical_scoping_and_four_missed_syntaxes(
+        self, tmp_path: Path
+    ) -> None:
+        """PrivateSymbolRule works on single-file scans, isolates scopes, and catches 4 syntaxes."""
+        (tmp_path / "pyproject.toml").write_text("[project]\nname='demo'\n", encoding="utf-8")
+        (tmp_path / "api").mkdir()
+        (tmp_path / "db").mkdir()
+        (tmp_path / "api" / "routes.py").write_text('"""API."""\ndef _helper():\n    pass\n', encoding="utf-8")
+        (tmp_path / "db" / "models.py").write_text('"""DB."""\nfrom api.routes import _helper\n', encoding="utf-8")
+
+        single_ctx = build_project_context(tmp_path / "db" / "models.py")
+        assert "api" in single_ctx.project_roots
+        v_single = PrivateSymbolRule().check(single_ctx)
+        assert len(v_single) == 1
+        assert v_single[0].symbol == "priv_import:api.routes._helper"
+
+        code_scoped = (
+            "import myapp.other as other\n"
+            "def safe_param(other):\n"
+            "    return other._local_ok\n"
+            "def local_imp():\n"
+            "    import myapp.sub as sub\n"
+            "    return sub._secret\n"
+            "def sibling_safe(sub):\n"
+            "    return sub._also_ok\n"
+        )
+        code_four = (
+            "import myapp.sub\n"
+            "from myapp._internal import pub\n"
+            "from myapp.svc import Svc\n"
+            "x = myapp.sub._priv\n"
+            "svc: Svc = Svc()\n"
+            "y = svc._priv\n"
+            "z = Svc()._priv\n"
+        )
+        code_internal_ok = "from myapp._internal.helpers import pub\n"
+        mods = {
+            "myapp.scoped": _make_mod("myapp/scoped.py", "myapp.scoped", code_scoped),
+            "myapp.four": _make_mod("myapp/four.py", "myapp.four", code_four),
+            "myapp._internal.user": _make_mod("myapp/_internal/user.py", "myapp._internal.user", code_internal_ok),
+        }
+        v_priv = PrivateSymbolRule().check(_make_ctx(mods, project_roots=frozenset({"myapp"})))
+        by_path = [(v.path, v.lineno, v.symbol) for v in v_priv]
+        assert ("myapp/scoped.py", 6, "priv_attr:sub._secret") in by_path
+        assert len([v for v in v_priv if v.path == "myapp/scoped.py"]) == 1
+        assert {v.symbol for v in v_priv if v.path == "myapp/four.py"} == {
+            "priv_attr:myapp.sub._priv",
+            "priv_import:myapp._internal",
+            "priv_attr:Svc._priv",
+        }
+        assert [v for v in v_priv if v.path == "myapp/_internal/user.py"] == []
+
+
+class TestPrimitivesAndMinorRuleRegressions:
+    """Verify PrimitivesRule flow/annotations/scopes and budget/cleanliness/fail_fast/ratchet fixes."""
+
+    _CFG = RuleConfig(atomic_io_allowed_paths=("app/atomic.py",))
+
+    def test_primitives_control_flow_may_union_and_two_arg_class_and_rebind(self) -> None:
+        """May-Union merges branches, 2-arg Path.replace/rename caught, and p = p.rename('b') tracks."""
+        code = (
+            "import pathlib\n"
+            "from pathlib import Path\n"
+            "def flow(cond: bool, flag: int) -> None:\n"
+            "    tmp = None\n"
+            "    if cond:\n"
+            "        tmp = Path('a')\n"
+            "    if tmp:\n"
+            "        tmp.replace('b')\n"
+            "    p = Path('x')\n"
+            "    p = p.rename('y')\n"
+            "    p.replace('z')\n"
+            "    with open('f'):\n"
+            "        w = Path('w')\n"
+            "    w.replace('w2')\n"
+            "    try:\n"
+            "        t = Path('t')\n"
+            "    except Path('e').replace('e2'):\n"
+            "        pass\n"
+            "    t.rename('t2')\n"
+            "    match flag:\n"
+            "        case 1 if p.replace('g'):\n"
+            "            m = Path('m')\n"
+            "        case _:\n"
+            "            m = 'str'\n"
+            "    m.replace('m2')\n"
+            "    Path.replace('s', 'd')\n"
+            "    pathlib.Path.rename('s2', 'd2')\n"
+        )
+        m = _make_mod("app/flow.py", "app.flow", code)
+        violations = PrimitivesRule().check(_make_ctx({"app.flow": m}, config=self._CFG))
+        lines = [v.lineno for v in violations]
+        assert lines == [8, 10, 11, 14, 17, 19, 21, 25, 26, 27]
+
+    def test_primitives_scoped_shadow_generics_and_relative_imports(self) -> None:
+        """Local class Path stays scoped, generic Box[Path]/list[Path] ignored, relative imports safe."""
+        code = (
+            "from typing import Annotated, ClassVar, Final, Optional, Union\n"
+            "from pathlib import Path\n"
+            "from .os import replace\n"
+            "def fake() -> None:\n"
+            "    class Path:\n"
+            "        def replace(self, t: str) -> None:\n"
+            "            pass\n"
+            "    Path().replace('x')\n"
+            "def real(\n"
+            "    p_opt: Optional[Path],\n"
+            "    p_ann: Annotated[Path, 'meta'],\n"
+            "    box: list[Path],\n"
+            "    tup: tuple[Path, str],\n"
+            ") -> None:\n"
+            "    replace('a', 'b')\n"
+            "    p_opt.replace('b')\n"
+            "    p_ann.rename('c')\n"
+            "    box.replace('x', 'y')\n"
+            "    tup.replace('x', 'y')\n"
+            "    Path('a').replace('b')\n"
+        )
+        m = _make_mod("app/scoped.py", "app.scoped", code)
+        violations = PrimitivesRule().check(_make_ctx({"app.scoped": m}, config=self._CFG))
+        assert [v.lineno for v in violations] == [16, 17, 20]
+
+    def test_primitives_catches_module_qualified_path_cwd_and_home_chains(self) -> None:
+        """pathlib.Path.cwd().replace(...) and pathlib.Path.home().rename(...) are caught."""
+        code = (
+            "import pathlib\n"
+            "import pathlib as pl\n"
+            "def f() -> None:\n"
+            "    pathlib.Path.cwd().replace('x')\n"
+            "    pl.Path.home().rename('y')\n"
+        )
+        m = _make_mod("app/cwd_ops.py", "app.cwd_ops", code)
+        violations = PrimitivesRule().check(_make_ctx({"app.cwd_ops": m}, config=self._CFG))
+        assert [(v.lineno, v.symbol) for v in violations] == [
+            (4, "atomic:Path.replace"),
+            (5, "atomic:Path.rename"),
+        ]
+
+    def test_budget_cleanliness_fail_fast_and_ratchet_regressions(self) -> None:
+        """Verify FunctionBudgetRule qualname, PureInitRule tuple/tests, FailFastRule dunder/builtins, ratchet float."""
+        long_body = "\n".join(f"        x_{i} = {i}" for i in range(105))
+        m_budget = _make_mod("app/svc.py", "app.svc", f"class Svc:\n    def work(self):\n{long_body}\n")
+        v_budget = FunctionBudgetRule().check(_make_ctx({"app.svc": m_budget}))
+        assert len(v_budget) == 1
+        assert v_budget[0].symbol == "fn:Svc.work"
+
+        m_init_bad = _make_mod(
+            "app/__init__.py", "app", '"""Pkg."""\nimport sys\na, b = 1, 2\nsys.modules["x"] = None\n', is_pkg=True
+        )
+        m_tests_init_bad = _make_mod(
+            "tests/__init__.py", "tests", '"""Tests."""\nx = 1\n', is_pkg=True, is_test=True
+        )
+        v_init = PureInitRule().check(
+            _make_ctx({"app": m_init_bad}, test_modules={"tests/__init__.py": m_tests_init_bad})
+        )
+        assert len(v_init) == 3
+
+        code_ff = (
+            "import builtins\n"
+            "import builtins as b\n"
+            "from builtins import Exception as E\n"
+            "def ok(obj):\n"
+            "    return getattr(obj, '__name__', ''), getattr(obj, '__dict__', None)\n"
+            "def bad():\n"
+            "    try:\n"
+            "        x = 1\n"
+            "    except builtins.Exception:\n"
+            "        pass\n"
+            "    try:\n"
+            "        y = 1\n"
+            "    except b.BaseException:\n"
+            "        pass\n"
+            "    try:\n"
+            "        z = 1\n"
+            "    except (ValueError, E):\n"
+            "        pass\n"
+        )
+        v_ff = FailFastRule().check(_make_ctx({"app.ff": _make_mod("app/ff.py", "app.ff", code_ff)}))
+        assert [v.rule_name for v in v_ff] == [
+            "fail_fast_silent_swallowing",
+            "fail_fast_silent_swallowing",
+            "fail_fast_silent_swallowing",
+        ]
+
+        assert ratchet("rule", {"k": 7}, {"k": "7"}) == []
+        with pytest.raises(ConfigurationError) as exc_float:
+            ratchet("rule", {"k": 1}, {"k": 1.9})
+        assert "got float" in str(exc_float.value)
