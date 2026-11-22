@@ -69,7 +69,7 @@
 
 ### `R-COMM` 与 `R-WORKFLOW` 跨契约衔接
 - 日常对话、受阻汇报与纠错回应遵循常驻契约 `specs/communication_contract.md`（`R-COMM`）。
-- 提 Issue、写 PR 与执行独立审查分别按需读取 `specs/issue_contract.md`、`specs/pr_contract.md`、`specs/review_contract.md`（`R-WORKFLOW`），日常编码严禁预读。
+- 提 Issue、写 PR 与执行独立审查前必须先完整读取对应的 `specs/issue_contract.md`、`specs/pr_contract.md`、`specs/review_contract.md`（`R-WORKFLOW`），未读严禁执行对应操作；日常编码严禁预读。
 
 ---
 

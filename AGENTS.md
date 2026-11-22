@@ -4,12 +4,12 @@
 
 ## 一、规范文档索引
 
-- **常驻遵循契约**（需求分析、沟通、编码与写测时遵循）：
+- **强制必读契约**（开展任何需求分析、沟通、编码或写测前，必须先完整读取并常驻遵循）：
   - 工程与测试核心契约：[specs/engineering_contract.md](specs/engineering_contract.md)
   - 人机协作与沟通契约：[specs/communication_contract.md](specs/communication_contract.md)
 - **可插拔技术栈样例包**（排查 Python / CLI / AST 静态分析边界时查阅）：
   - Python / CLI / 静态分析边界样例包：[specs/packs/python_cli.md](specs/packs/python_cli.md)
-- **按需读取契约**（仅进入对应环节时按需读取，日常编码与问答严禁预读）：
+- **按需必读契约**（日常编码与问答严禁预读；执行 Issue、PR、Review 等操作前**必须先完整读取对应契约，未读严禁执行对应操作**）：
   - Issue 编写与分诊：[specs/issue_contract.md](specs/issue_contract.md)
   - PR 描述与变更验证：[specs/pr_contract.md](specs/pr_contract.md)
   - 独立代码审查与五维手术刀：[specs/review_contract.md](specs/review_contract.md)
