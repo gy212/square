@@ -1,11 +1,13 @@
 """Unit tests for P0-2 shell lexical boundaries and P1-1 single-pass explicit-stack scanner."""
 
+import gc
 import time
 
 import pytest
 
 from harness import perception
 from harness.cli.hook_session import is_verification_command
+from harness.cli.hooks import evaluate_hook_stdin
 from harness.foundation.types import ExecutionContext, GateStatus
 from harness.perception import shell_lexer, shell_parser
 from harness.perception.classifier import CommandClassifier, CommandInterceptor
@@ -291,3 +293,129 @@ class TestSinglePassExplicitStackLexer:
         assert not hasattr(shell_lexer, "skip_word_start_comment")
         assert not hasattr(shell_parser, "advance_shell_quote")
         assert not hasattr(perception, "advance_shell_quote")
+
+    def test_param_literal_brace_does_not_swallow_following_commands(
+        self, classifier: CommandClassifier
+    ) -> None:
+        """Literal '{' inside ${...} (e.g. ${a:-{}, ${a//{/x}) closes at '}' without swallowing compound commands."""
+        blocked = (
+            ("black ${a:-{} ; pytest # }", "unconstrained_test_run", True),
+            ('black "${a:-{}" && pytest # " } "', "unconstrained_test_run", True),
+            ("black ${a:-{} ; sha256sum README.md # }", "purposeless_hash_check", False),
+            ("black ${a:-{} ; while true; do :; done # }", "unconstrained_sweep", False),
+            ("ruff format . ${a:-{} ; pytest # }", "unconstrained_test_run", True),
+            ("glow README.md ${a:-{} ; pytest # }", "unconstrained_test_run", True),
+            ("echo ${a:-{} && pytest", "unconstrained_test_run", True),
+            ('echo "${a:-{}" && pytest', "unconstrained_test_run", True),
+            ('echo "${a//{/x}" && pytest', "unconstrained_test_run", True),
+            ("echo ${a:-{} && sha256sum README.md", "purposeless_hash_check", False),
+            ("echo ${a:-{} && while true; do :; done", "unconstrained_sweep", False),
+            ('echo "${a:-${b:-{}}}" && pytest', "unconstrained_test_run", True),
+        )
+        interceptor = CommandInterceptor()
+        for cmd, expected_rule, expect_verify in blocked:
+            assert classifier.classify(cmd)[0] == expected_rule, f"Missed {cmd!r}"
+            assert interceptor.intercept(cmd).status == GateStatus.INTERCEPT_WITH_QUESTION
+            assert is_verification_command(cmd) is expect_verify
+
+        hook_resp = evaluate_hook_stdin(
+            {"tool_input": {"command": "black ${a:-{} ; pytest # }"}}, agent="claude"
+        )
+        assert hook_resp["hookSpecificOutput"]["permissionDecision"] == "deny"
+        assert classifier.classify('echo "${a//{/x}"')[0] is None
+
+    def test_compound_closers_redirs_func_bodies_for_arith_and_arith_fallback(
+        self, classifier: CommandClassifier
+    ) -> None:
+        """Redirected }/esac, semicolon-less compound closers, func bodies, for((...)), and arith fallback parse cleanly."""
+        blocked = (
+            ("{ pytest; }>/dev/null", "unconstrained_test_run", True),
+            ("{ pytest; }</dev/null", "unconstrained_test_run", True),
+            ("{ sha256sum README.md; }>/dev/null", "purposeless_hash_check", False),
+            ("case x in a) echo ok ;; esac>/dev/null && pytest", "unconstrained_test_run", True),
+            ("case x in a) echo ok ;; esac</dev/null && sha256sum README.md", "purposeless_hash_check", False),
+            ('echo "$(case x in a) pytest ;; esac>/dev/null)"', "unconstrained_test_run", True),
+            ("{ (echo ok) } && pytest", "unconstrained_test_run", True),
+            ("{ if true; then echo ok; fi } && pytest", "unconstrained_test_run", True),
+            ("{ for i in 1; do echo $i; done } && pytest", "unconstrained_test_run", True),
+            ("{ while false; do :; done } && pytest", "unconstrained_test_run", True),
+            ('echo "$(f() case a in a) pytest ;; esac; f)"', "unconstrained_test_run", True),
+            ("f() if { pytest; }; then :; fi; f", "unconstrained_test_run", True),
+            ("f() if pytest; then :; fi; f", "unconstrained_test_run", True),
+            ("function f case a in a) pytest ;; esac; f", "unconstrained_test_run", True),
+            ("for ((i=0; i<1; i++)) do pytest; done", "unconstrained_test_run", True),
+            ("for ((i=0; i<1; i++)) { pytest; }", "unconstrained_test_run", True),
+            ("for((i=0; i<1; i++)) do pytest; done", "unconstrained_test_run", True),
+            ("echo $(( (pytest) ) )", "unconstrained_test_run", True),
+            ("echo $(( (echo 1; pytest) ); echo 2)", "unconstrained_test_run", True),
+            ("echo $(( { pytest; } ); echo AFTER)", "unconstrained_test_run", True),
+            ("echo $(( (echo 1); (pytest) ) )", "unconstrained_test_run", True),
+            ("echo $(( (echo 1) && (pytest) ) )", "unconstrained_test_run", True),
+        )
+        for cmd, expected_rule, expect_verify in blocked:
+            assert classifier.classify(cmd)[0] == expected_rule, f"Missed {cmd!r}"
+            assert is_verification_command(cmd) is expect_verify, f"Verify mismatch on {cmd!r}"
+
+        assert classifier.classify("ls @(a|b) { pytest; }")[0] is None
+        assert classifier.classify("echo $(( (1 + 2) * 3 ))")[0] is None
+
+    def test_backtick_dollar_unescape_word_close_hash_and_continued_openers(
+        self, classifier: CommandClassifier
+    ) -> None:
+        """Backtick \\$, $(...)# / $((...))#, word-tail a\\\\n# ', and $\\\\n openers match POSIX/Bash semantics."""
+        blocked = (
+            (r'echo `echo "\$(pytest)"`', "unconstrained_test_run", True),
+            (r'echo "`echo \"\$(pytest)\"`"', "unconstrained_test_run", True),
+            (r'echo `echo "\$(sha256sum README.md)"`', "purposeless_hash_check", False),
+            (r'echo `echo "\$(while true; do :; done)"`', "unconstrained_sweep", False),
+            (r"echo `\$'pytest'`", "unconstrained_test_run", True),
+            (r'echo `\$"pytest"`', "unconstrained_test_run", True),
+            ("echo $(echo a)# && pytest", "unconstrained_test_run", True),
+            ("echo $(echo a)#; pytest", "unconstrained_test_run", True),
+            ("echo $(echo a)# && sha256sum README.md", "purposeless_hash_check", False),
+            ("echo $(echo a)# && while true; do :; done", "unconstrained_sweep", False),
+            ("echo $((1+1))# && pytest", "unconstrained_test_run", True),
+            ("echo <(echo a)# && pytest", "unconstrained_test_run", True),
+            ("echo a\\\n# '\n' ; wh\\\nile true; do :; done", "unconstrained_sweep", False),
+            ("black a\\\n# '\n' ; wh\\\nile true; do :; done", "unconstrained_sweep", False),
+            ('echo "$\\\n(echo "don\'t")" && wh\\\nile true; do :; done', "unconstrained_sweep", False),
+            ("echo $\\\n'a\\'' ; wh\\\nile true; do :; done", "unconstrained_sweep", False),
+        )
+        for cmd, expected_rule, expect_verify in blocked:
+            assert classifier.classify(cmd)[0] == expected_rule, f"Missed {cmd!r}"
+            assert is_verification_command(cmd) is expect_verify
+
+        assert "wh\\\nile" not in strip_line_continuations("echo a\\\n# '\n' ; wh\\\nile true; do :; done")
+        assert split_compound_command("echo $(echo a)# && pytest") == ["echo $(echo a)#", "pytest"]
+        assert classifier.classify("(echo a)# && pytest")[0] is None
+        assert classifier.classify("echo $(echo a) # && pytest")[0] is None
+        assert classifier.classify(r'echo `echo "\\$(pytest)"`')[0] is None
+        assert is_verification_command(r'echo `echo "\\$(pytest)"`') is False
+
+    def test_linear_scaling_guards_for_case_subshell_and_nested_arith(self) -> None:
+        """All three former O(N^2) lexical shapes scale linearly (<10x for 5x input, <0.15s at k=5000)."""
+        cases = (
+            ("case_rparen", mask_quoted_literals, lambda k: "case x in a) " * k + ")" * k),
+            ("subshell_cmdsub", extract_subshells, lambda k: "(" + "$(x)" * k + ")"),
+            ("subshell_ws_cmdsub", extract_subshells, lambda k: "(" + " " * (k // 2) + "$(x)" * (k // 2) + ")"),
+            ("nested_arith", extract_subshells, lambda k: "$((a+" * k + "1" + "))" * k),
+        )
+        for label, fn, mk in cases:
+            payload_1k, payload_5k = mk(1000), mk(5000)
+            fn(mk(100))
+            gc.collect()
+            samples_1k: list[float] = []
+            for _ in range(3):
+                t0 = time.perf_counter()
+                fn(payload_1k)
+                samples_1k.append(time.perf_counter() - t0)
+            gc.collect()
+            samples_5k: list[float] = []
+            for _ in range(3):
+                t0 = time.perf_counter()
+                fn(payload_5k)
+                samples_5k.append(time.perf_counter() - t0)
+            d1, d5 = min(samples_1k), min(samples_5k)
+            ratio = d5 / max(d1, 1e-9)
+            assert ratio < 10.0, f"{label} scaled super-linearly: {ratio:.2f}x (d1={d1:.4f}s, d5={d5:.4f}s)"
+            assert d5 < 0.15, f"{label} too slow at k=5000: {d5:.4f}s"

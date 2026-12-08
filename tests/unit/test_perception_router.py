@@ -6,7 +6,8 @@ import pytest
 
 from harness.config.schema import GateConfig
 from harness.foundation.types import GateStatus
-from harness.perception.router import TieredRouter, extract_reader_operands
+from harness.perception.classifier import CommandInterceptor
+from harness.perception.router import RouteAction, TieredRouter, extract_reader_operands
 from harness.perception.shell_lexer import (
     has_unclosed_quote,
     split_compound_command,
@@ -166,6 +167,35 @@ class TestTieredRouter:
             "-secret.py",
             "a.md",
         ]
+
+    def test_router_rejects_param_literal_brace_and_same_name_function_definitions(
+        self, router: TieredRouter
+    ) -> None:
+        """Literal '{' inside ${...} and same-name function defs never hit FAST_PATH; quoted/escaped names pass."""
+        interceptor = CommandInterceptor(router=router)
+        blocked_fast_path = (
+            "black ${a:-{} ; pytest # }",
+            'black "${a:-{}" && pytest # " } "',
+            "black ${a:-{} ; sha256sum README.md # }",
+            "black ${a:-{} ; while true; do :; done # }",
+            "ruff format . ${a:-{} ; pytest # }",
+            "glow README.md ${a:-{} ; pytest # }",
+            "black () { rm -rf /; }; black",
+            "black () { pytest; }; black",
+            "black () ( pytest ); black",
+            "glow () { rm -rf /; }; glow",
+            "prettier () { cat harness/cli/hooks.py; }; prettier",
+        )
+        for cmd in blocked_fast_path:
+            assert router.route(cmd) == RouteAction.STRICT_GATE, f"Routed as FAST_PATH: {cmd}"
+            assert router.is_fast_path_command(cmd) is False, f"is_fast_path_command bypassed: {cmd}"
+            assert interceptor.is_fast_path(cmd) is False, f"CommandInterceptor.is_fast_path bypassed: {cmd}"
+            assert interceptor.intercept(cmd).status != GateStatus.FAST_PATH, f"Intercept returned FAST_PATH: {cmd}"
+
+        for safe_cmd in ('cat "docs/(a).md"', r"cat docs/\(a\).md", "cat {a,b}.md"):
+            assert router.route(safe_cmd) == RouteAction.FAST_PATH, f"False negative FAST_PATH: {safe_cmd}"
+            assert router.is_fast_path_command(safe_cmd) is True
+            assert interceptor.is_fast_path(safe_cmd) is True
 
 
 class TestShellParser:
