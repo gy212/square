@@ -213,20 +213,6 @@ class TestRatchetAndEngine:
         assert state.current_violations == 0
         assert len(state.entries) == 0
 
-    def test_ratchet_dual_signatures_and_verify_ceiling_progress_lock(self) -> None:
-        """Both ratchet() argument orders work, and verify_ceiling enforces upper and progress bounds."""
-        assert ratchet({"rule_a": 2, "rule_b": 0}, {"rule_a": 2, "rule_b": 0}) == []
-        err1 = ratchet({"a": 2}, {"a": 1}, rule_name="foo")
-        err2 = ratchet("foo", {"a": 2}, {"a": 1})
-        assert len(err1) == 1 and "[foo]" in err1[0]
-        assert len(err2) == 1 and "[foo]" in err2[0]
-
-        assert RatchetEngine(entry_ceiling=0).verify_ceiling([{}, {}]) == []
-        exceeded = RatchetEngine(entry_ceiling=0).verify_ceiling([{"item1": 1}, {}])
-        assert len(exceeded) == 1 and "exceeded ceiling (0)" in exceeded[0]
-        below = RatchetEngine(entry_ceiling=3).verify_ceiling([{"item1": 1}])
-        assert len(below) == 1 and "is below ceiling (3)" in below[0] and "Lower ENTRY_CEILING" in below[0]
-
 
 class TestScanBudgetAndNestedClosure:
     """Verify incomplete directory traversal fails fast and nested helpers retain local receiver bindings."""

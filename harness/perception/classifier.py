@@ -2,7 +2,6 @@
 
 import ast
 import os
-from pathlib import Path
 import re
 from typing import Sequence
 
@@ -12,10 +11,6 @@ from harness.foundation.types import BadMotivationType, ExecutionContext, GateSt
 from harness.perception.questions import QuestionGenerator
 from harness.perception.router import TieredRouter
 from harness.perception.shell_parser import (
-    ENV_VAR_PATTERN,
-    RE_ATTACHED_REDIR,
-    RE_SELF_CONTAINED_REDIR,
-    RE_STANDALONE_REDIR,
     CommandInvocation,
     collect_command_layers,
     extract_python_inline_code,
