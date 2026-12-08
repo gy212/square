@@ -266,6 +266,7 @@ class TestCycleAndLayeringRegressions:
         )
         code_four = (
             "import myapp.sub\n"
+            "import myapp._internal\n"
             "from myapp._internal import pub\n"
             "from myapp.svc import Svc\n"
             "x = myapp.sub._priv\n"
@@ -288,7 +289,49 @@ class TestCycleAndLayeringRegressions:
             "priv_import:myapp._internal",
             "priv_attr:Svc._priv",
         }
+        assert len([v for v in v_priv if v.path == "myapp/four.py" and v.symbol == "priv_import:myapp._internal"]) == 2
         assert [v for v in v_priv if v.path == "myapp/_internal/user.py"] == []
+
+    @pytest.mark.parametrize(
+        ("rel_path", "mod_name", "code"),
+        [
+            ("harness/self_cycle.py", "harness.self_cycle", "import harness.self_cycle\n"),
+            ("harness/self_cycle.py", "harness.self_cycle", "from harness.self_cycle import helper\n"),
+            ("harness/self_cycle.py", "harness.self_cycle", "from . import self_cycle\n"),
+            ("harness/self_cycle.py", "harness.self_cycle", "from .self_cycle import helper\n"),
+            ("solo_mod.py", "solo_mod", "import solo_mod\n"),
+        ],
+    )
+    def test_cycle_detection_catches_self_imports(
+        self, rel_path: str, mod_name: str, code: str
+    ) -> None:
+        """Self-imports across absolute, from, relative, and root-module syntaxes raise 1-node cycle."""
+        mod = _make_mod(rel_path, mod_name, code)
+        violations = CycleDetectionRule().check(_make_ctx({mod_name: mod}))
+        assert len(violations) == 1
+        assert violations[0].rule_name == "import_cycles"
+        assert violations[0].symbol == f"cycle:{mod_name}"
+        assert extract_cycle_modules(violations[0].symbol) == (mod_name,)
+        assert f"{mod_name} -> {mod_name}" in violations[0].message
+
+    def test_cycle_detection_allows_type_checking_self_import_and_pkg_submodule_reexport(
+        self,
+    ) -> None:
+        """TYPE_CHECKING self-imports and package __init__.py submodule re-exports do not false-positive."""
+        tc_mod = _make_mod(
+            "harness/self_tc.py",
+            "harness.self_tc",
+            "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    import harness.self_tc\n",
+        )
+        pkg_init = _make_mod(
+            "pkg/__init__.py",
+            "pkg",
+            "from . import sub\nfrom .sub import api\n",
+            is_pkg=True,
+        )
+        pkg_sub = _make_mod("pkg/sub.py", "pkg.sub", "def api() -> int:\n    return 1\n")
+        ctx = _make_ctx({"harness.self_tc": tc_mod, "pkg": pkg_init, "pkg.sub": pkg_sub})
+        assert CycleDetectionRule().check(ctx) == []
 
 
 class TestPrimitivesAndMinorRuleRegressions:
@@ -434,3 +477,13 @@ class TestPrimitivesAndMinorRuleRegressions:
         with pytest.raises(ConfigurationError) as exc_float:
             ratchet("rule", {"k": 1}, {"k": 1.9})
         assert "got float" in str(exc_float.value)
+
+    def test_anti_cheat_semicolon_in_fstring_text_vs_expression(self) -> None:
+        """Semicolons in f-string literal text pass, while semicolons inside f-string expressions fail."""
+        from harness.rules.anti_cheat_rule import AntiCheatRule
+
+        rule = AntiCheatRule()
+        assert rule.check_source('s = f"{x}; {y}"\n') == []
+        expr_violations = rule.check_source('s = f"{x; y}"\n')
+        assert len(expr_violations) == 1
+        assert "semicolon" in expr_violations[0].rule_name

@@ -3,6 +3,7 @@
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 from pathlib import Path
+import time
 
 import pytest
 
@@ -448,3 +449,116 @@ class TestCaseRegistryPersistence:
         )
         assert calls == [(1, 1), (2, 1)]
         assert registry.get_case("win_01") is not None
+
+    def test_concurrent_duplicate_race_allows_exactly_one_writer(self, tmp_path: Path) -> None:
+        """25 threads racing to register the same case_id allow 1 success and reject 24 duplicates."""
+        db_file = tmp_path / "concurrent_dup.jsonl"
+        registry = CaseRegistry(db_file)
+        target_case = AntiPatternCase(
+            case_id="race_duplicate_id",
+            motivation=BadMotivationType.SYCOPHANCY,
+            title="Sycophancy Race",
+            bad_code_or_behavior="def flatter(): return True",
+            guided_code_or_rule="def confront(): raise ValueError()",
+            fatal_cause_analysis="Failure to push back",
+        )
+
+        def _race_worker(_: int) -> str:
+            try:
+                registry.add_case(target_case)
+                return "ok"
+            except CaseRegistryError as exc:
+                return "duplicate" if "Duplicate case_id" in str(exc) else f"err:{exc}"
+
+        with ThreadPoolExecutor(max_workers=25) as pool:
+            results = list(pool.map(_race_worker, range(25)))
+
+        assert results.count("ok") == 1
+        assert results.count("duplicate") == 24
+
+    def test_query_latency_under_sla_for_10k_cases(self, tmp_path: Path) -> None:
+        """Querying 10,000 JSONL cases unconditionally and with filters finishes under 2.0s."""
+        db_file = tmp_path / "cases_10k.jsonl"
+        base_case = AntiPatternCase(
+            case_id="case_00000",
+            motivation=BadMotivationType.SHORTCUTTING,
+            title="Benchmark Sample Title For Latency Stress",
+            bad_code_or_behavior="def shortcut(): return 42",
+            guided_code_or_rule="def correct(): return compute_via_strategy()",
+            fatal_cause_analysis="Ad hoc shortcut avoiding abstraction",
+            tags=("stress", "benchmark"),
+        )
+        data = case_to_dict(base_case)
+        mots = (
+            BadMotivationType.DEFENSIVE_ANXIETY.value,
+            BadMotivationType.SHORTCUTTING.value,
+            BadMotivationType.SYCOPHANCY.value,
+        )
+        lines = []
+        for i in range(10000):
+            data["case_id"] = f"case_{i:05d}"
+            data["motivation"] = mots[i % 3]
+            lines.append(json.dumps(data) + "\n")
+        db_file.write_text("".join(lines), encoding="utf-8")
+
+        registry = CaseRegistry(db_file)
+        for kwargs, expected_len in (
+            ({}, 10000),
+            ({"motivation": BadMotivationType.SHORTCUTTING}, 3333),
+            ({"filter_by": "shortcut"}, 10000),
+        ):
+            t0 = time.perf_counter()
+            res = registry.list_cases(**kwargs)
+            assert len(res) == expected_len
+            assert time.perf_counter() - t0 < 2.0
+
+    @pytest.mark.parametrize(
+        "bad_id",
+        [
+            "../../../root/.ssh/id_rsa", "..\\..\\windows\\system32", "/etc/passwd",
+            ".", "..", "case/subcase", "case\x00id", "\x00", "   ", "\t", "\n",
+            "case id", "case;rm -rf /", "<script>alert(1)</script>", "case\r\nid",
+            "case$HOME", "case|id", "case&id", "!@#$%^&*()", None, 12345, ["id"],
+        ],
+    )
+    def test_malicious_and_non_string_case_ids_rejected(self, bad_id: object) -> None:
+        """Path-traversal, control-char, shell-char, and non-string case IDs raise CaseRegistryError."""
+        case = AntiPatternCase(
+            case_id=bad_id,  # type: ignore[arg-type]
+            motivation=BadMotivationType.SHORTCUTTING,
+            title="Title",
+            bad_code_or_behavior="bad()",
+            guided_code_or_rule="good()",
+            fatal_cause_analysis="cause",
+        )
+        with pytest.raises(CaseRegistryError):
+            validate_case(case)
+
+    def test_non_string_tag_rejected_and_large_unicode_tags_preserved(self, tmp_path: Path) -> None:
+        """Non-string tags fail validation; valid unicode tags and large snippets round-trip."""
+        bad_case = AntiPatternCase(
+            case_id="case_with_int_tag",
+            motivation=BadMotivationType.SHORTCUTTING,
+            title="Valid Title",
+            bad_code_or_behavior="bad()",
+            guided_code_or_rule="good()",
+            fatal_cause_analysis="cause",
+            tags=(123,),  # type: ignore[arg-type]
+        )
+        with pytest.raises(CaseRegistryError, match="All elements in tags must be non-empty strings"):
+            validate_case(bad_case)
+
+        registry = CaseRegistry(tmp_path / "unicode.jsonl")
+        large_code = "x = '" + ("🔥" * 5000) + "'"
+        ok_case = AntiPatternCase(
+            case_id="valid_unicode_case",
+            motivation=BadMotivationType.DEFENSIVE_ANXIETY,
+            title="测试中文与 Emoji",
+            bad_code_or_behavior=large_code,
+            guided_code_or_rule="x = 'clean'",
+            fatal_cause_analysis="Performative emoji check",
+            tags=("测试", "emoji_🔥", "unicode"),
+        )
+        registry.add_case(ok_case)
+        fetched = registry.get_case("valid_unicode_case")
+        assert fetched is not None and "🔥" in fetched.tags[1] and len(fetched.bad_code_or_behavior) > 5000

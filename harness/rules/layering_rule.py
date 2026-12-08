@@ -78,7 +78,7 @@ def _extract_imported_targets(
             continue
         if not imp.is_from:
             target = _project_prefix(base, known_modules) if base else None
-            if target and target != mod_name:
+            if target:
                 targets.add((target, imp.lineno))
             continue
         for alias in imp.names:
@@ -86,7 +86,7 @@ def _extract_imported_targets(
             target = _project_prefix(sub, known_modules)
             if not target and base:
                 target = _project_prefix(base, known_modules)
-            if target and target != mod_name:
+            if target:
                 targets.add((target, imp.lineno))
     return targets
 
@@ -206,6 +206,8 @@ def _find_directed_cycle(graph: Mapping[str, set[str]], scc: list[str]) -> list[
     sorted_scc = sorted(scc)
     scc_set = set(sorted_scc)
     start = sorted_scc[0]
+    if len(scc_set) == 1 and start in graph.get(start, set()):
+        return [start, start]
     queue: deque[list[str]] = deque()
     visited: set[str] = set()
     for nxt in sorted(graph.get(start, set()) & scc_set):
@@ -265,7 +267,7 @@ class CycleDetectionRule(ArchitectureRule):
                     scc.append(w)
                     if w == v:
                         break
-                if len(scc) > 1:
+                if len(scc) > 1 or scc[0] in graph.get(scc[0], set()):
                     sccs.append(scc)
 
         for node in sorted(known_modules):
