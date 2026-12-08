@@ -1,20 +1,40 @@
-"""Session history persistence and workspace mtime tracking for lifecycle hooks."""
+"""Session history persistence, file locking, and workspace mtime tracking for lifecycle hooks."""
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
+import logging
 import os
 from pathlib import Path
-import shlex
 import stat
+import threading
 import time
 from typing import Any
 
 from harness.foundation.atomic_io import atomic_read_json, atomic_write_json
 from harness.foundation.exceptions import AtomicIOError
-from harness.perception.router import TieredRouter
+from harness.perception.shell_parser import (
+    CommandInvocation,
+    extract_python_module,
+    is_python_executable,
+    iter_command_invocations,
+    normalize_executable_name,
+)
 
-SESSION_DIR = Path.home() / ".cache" / "square" / "hook_sessions"
+try:
+    import fcntl
+except ImportError:
+    fcntl = None  # type: ignore[assignment]
+
+try:
+    import msvcrt
+except ImportError:
+    msvcrt = None  # type: ignore[assignment]
+
+_logger = logging.getLogger(__name__)
+_DEFAULT_SESSION_DIR = Path.home() / ".cache" / "square" / "hook_sessions"
+SESSION_DIR = _DEFAULT_SESSION_DIR
 MAX_SESSION_HISTORY = 20
 
 SOURCE_EXTENSIONS: frozenset[str] = frozenset({
@@ -25,6 +45,12 @@ SOURCE_EXTENSIONS: frozenset[str] = frozenset({
     ".toml",
     ".sh",
     ".md",
+    ".txt",
+    ".ini",
+    ".cfg",
+    ".env",
+    ".xml",
+    ".csv",
     ".ts",
     ".tsx",
     ".js",
@@ -127,76 +153,133 @@ _VALUE_OPTIONS_BY_CMD: dict[str, frozenset[str]] = {
 VERIFY_EXECUTABLES: frozenset[str] = _DIRECT_VERIFY_COMMANDS | frozenset(_SUBCOMMAND_VERIFY_COMMANDS)
 
 
-def _skip_wrapper_options(tokens: list[str], start: int, value_opts: frozenset[str]) -> list[str]:
-    """Advance past wrapper flags starting at index start."""
-    idx = start
-    while idx < len(tokens):
-        tok = tokens[idx]
-        if tok == "--":
-            return tokens[idx + 1 :]
-        if tok in value_opts:
-            idx += 2
-            continue
-        if tok.startswith("-"):
-            idx += 1
-            continue
-        break
-    return tokens[idx:]
+class _SessionLockState:
+    """Per-lock-path reentrant lock and nesting depth tracker."""
+
+    def __init__(self) -> None:
+        self.rlock = threading.RLock()
+        self.depth = 0
 
 
-def _unwrap_python_module(tokens: list[str]) -> list[str]:
-    """Extract normalized command tokens for 'python -m <module> ...' invocations."""
-    idx = 1
-    while idx < len(tokens):
-        tok = tokens[idx]
-        if tok == "-m" and idx + 1 < len(tokens):
-            mod = tokens[idx + 1].lower()
-            rest = tokens[idx + 2 :]
-            if mod == "harness.cli.entrypoint":
-                return ["square", *rest]
-            if mod == "ruff":
-                return ["ruff", *rest]
-            return [mod, *rest] if mod in _DIRECT_VERIFY_COMMANDS else []
-        if tok in ("-W", "-X"):
-            idx += 2
-            continue
-        if tok.startswith("-"):
-            idx += 1
-            continue
-        return []
-    return []
+_LOCK_REGISTRY_GUARD = threading.Lock()
+_SESSION_LOCKS: dict[Path, _SessionLockState] = {}
 
 
-def _strip_env_and_wrappers(tokens: list[str]) -> list[str]:
-    """Strip leading env assignments and runners (env, uv run, npx, python -m)."""
-    cur = list(tokens)
-    while cur:
-        first = cur[0]
-        if "=" in first and not first.startswith("=") and first.split("=", 1)[0].isidentifier():
-            cur = cur[1:]
-            continue
-        head = Path(first).name.lower()
-        if head == "env":
-            cur = _skip_wrapper_options(cur, 1, frozenset({"-u", "--unset", "-C", "--chdir", "-S", "--split-string"}))
-            continue
-        if head in ("uv", "poetry", "pdm", "pipenv") and len(cur) >= 2 and cur[1].lower() == "run":
-            cur = _skip_wrapper_options(
-                cur,
-                2,
-                frozenset({"-w", "--with", "-p", "--python", "--extra", "--group", "--directory", "--project", "--env-file"}),
-            )
-            continue
-        if head in ("npx", "pnpx", "bunx"):
-            cur = _skip_wrapper_options(cur, 1, frozenset({"-p", "--package", "-c", "--call"}))
-            continue
-        if head == "py" or head.startswith("python"):
-            cur = _unwrap_python_module(cur)
-            continue
-        break
-    return cur
+def _get_session_dir() -> Path:
+    """Return active session directory, honoring monkeypatches and dynamic HOME."""
+    if SESSION_DIR != _DEFAULT_SESSION_DIR:
+        return SESSION_DIR
+    try:
+        return Path.home() / ".cache" / "square" / "hook_sessions"
+    except RuntimeError:
+        return SESSION_DIR
 
 
-def _extract_first_subcommand(args: list[str], value_opts: frozenset[str]) -> tuple[str | None, list[str]]:
+def _is_valid_session_id(session_id: str) -> bool:
+    """Return True when session_id is a non-empty single path component."""
+    return bool(
+        session_id
+        and "/" not in session_id
+        and "\\" not in session_id
+        and session_id not in (".", "..")
+    )
+
+
+def _get_lock_state(lock_path: Path) -> _SessionLockState:
+    """Return or create the per-process reentrant lock entry for lock_path."""
+    with _LOCK_REGISTRY_GUARD:
+        entry = _SESSION_LOCKS.get(lock_path)
+        if entry is None:
+            entry = _SessionLockState()
+            _SESSION_LOCKS[lock_path] = entry
+        return entry
+
+
+@contextmanager
+def _acquire_os_lock(session_dir: Path, lock_path: Path) -> Iterator[None]:
+    """Acquire cross-process flock/msvcrt lock on lock_path, failing open on lock IO errors."""
+    if (
+        (fcntl is None and msvcrt is None)
+        or not _ensure_safe_session_dir(session_dir)
+        or not _is_safe_session_file(lock_path)
+    ):
+        yield
+        return
+    fd: int | None = None
+    lock_file: Any = None
+    try:
+        flags = (
+            os.O_RDWR
+            | os.O_CREAT
+            | getattr(os, "O_BINARY", 0)
+            | getattr(os, "O_NOFOLLOW", 0)
+        )
+        fd = os.open(lock_path, flags, 0o600)
+        lock_file = os.fdopen(fd, "r+b")
+        fd = None
+    except OSError as err:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError as close_err:
+                _logger.debug("Ignoring lock fd close error for %s: %s", lock_path, close_err)
+        _logger.debug("Lock file unavailable for %s, failing open: %s", lock_path, err)
+        yield
+        return
+
+    with lock_file:
+        try:
+            if fcntl is not None:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+            else:
+                if lock_file.seek(0, 2) == 0:
+                    lock_file.write(b"\0")
+                    lock_file.flush()
+                lock_file.seek(0)
+                msvcrt.locking(lock_file.fileno(), msvcrt.LK_LOCK, 1)
+        except OSError as err:
+            _logger.debug("Cross-process lock failed for %s, failing open: %s", lock_path, err)
+            yield
+            return
+        try:
+            yield
+        finally:
+            try:
+                if fcntl is not None:
+                    fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+                else:
+                    lock_file.seek(0)
+                    msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)
+            except OSError as err:
+                _logger.debug("Cross-process unlock error for %s: %s", lock_path, err)
+
+
+@contextmanager
+def session_lock(session_id: str) -> Iterator[None]:
+    """Acquire reentrant thread and cross-process lock for session_id, failing open on IO errors."""
+    if not _is_valid_session_id(session_id):
+        yield
+        return
+    session_dir = _get_session_dir()
+    lock_path = session_dir / f"{session_id}.json.lock"
+    state = _get_lock_state(lock_path)
+    with state.rlock:
+        if state.depth > 0:
+            state.depth += 1
+            try:
+                yield
+            finally:
+                state.depth -= 1
+            return
+        state.depth = 1
+        try:
+            with _acquire_os_lock(session_dir, lock_path):
+                yield
+        finally:
+            state.depth = 0
+
+
+def _extract_first_subcommand(args: Sequence[str], value_opts: frozenset[str]) -> tuple[str | None, list[str]]:
     """Return the first non-option subcommand token and the remaining tokens."""
     idx = 0
     while idx < len(args):
@@ -209,23 +292,31 @@ def _extract_first_subcommand(args: list[str], value_opts: frozenset[str]) -> tu
         if tok.startswith("-") or tok.startswith("+"):
             idx += 1
             continue
-        return tok.lower(), args[idx + 1 :]
+        return tok.lower(), list(args[idx + 1 :])
     return None, []
 
 
-def _is_single_verification_command(part: str) -> bool:
-    """Return True if a single atomic shell segment runs a verification command."""
-    stripped = part.strip()
-    if not stripped:
-        return False
-    try:
-        tokens = shlex.split(stripped)
-    except ValueError:
-        tokens = stripped.split()
-    cmd_tokens = _strip_env_and_wrappers(tokens)
+def _resolve_verify_tokens(tokens: Sequence[str]) -> list[str]:
+    """Resolve unwrapped command tokens (including python -m modules) for verification checks."""
+    if not tokens:
+        return []
+    if is_python_executable(tokens[0]):
+        mod_info = extract_python_module(tokens)
+        if mod_info is None:
+            return []
+        mod, rest = mod_info
+        if mod == "harness.cli.entrypoint":
+            return ["square", *rest]
+        return [mod, *rest] if mod in VERIFY_EXECUTABLES else []
+    return list(tokens)
+
+
+def _is_verification_invocation(inv: CommandInvocation) -> bool:
+    """Return True if a single unwrapped CommandInvocation executes a verification tool."""
+    cmd_tokens = _resolve_verify_tokens(inv.tokens)
     if not cmd_tokens:
         return False
-    head = Path(cmd_tokens[0]).name.lower()
+    head = normalize_executable_name(cmd_tokens[0])
     if head in _DIRECT_VERIFY_COMMANDS:
         return True
     allowed_subs = _SUBCOMMAND_VERIFY_COMMANDS.get(head)
@@ -246,8 +337,7 @@ def is_verification_command(command: str) -> bool:
     """Return True when command executes tests, linters, or static architecture checks."""
     if not isinstance(command, str) or not command.strip():
         return False
-    parts = TieredRouter.split_compound_command(command)
-    return any(_is_single_verification_command(part) for part in parts)
+    return any(_is_verification_invocation(inv) for inv in iter_command_invocations(command))
 
 
 def _ensure_safe_session_dir(session_dir: Path) -> bool:
@@ -303,7 +393,10 @@ def scan_workspace_state(cwd: str) -> dict[str, int]:
         )
         cur_dir = Path(dirpath)
         for filename in sorted(filenames):
-            if Path(filename).suffix.lower() not in SOURCE_EXTENSIONS:
+            ext = Path(filename).suffix.lower()
+            if ext not in SOURCE_EXTENSIONS and not (
+                ".env" in SOURCE_EXTENSIONS and filename.lower() == ".env"
+            ):
                 continue
             file_path = cur_dir / filename
             if file_path.is_symlink():
@@ -353,36 +446,48 @@ def load_session_state(
     current_files: Mapping[str, int] | None = None,
 ) -> tuple[list[str], float | None, dict[str, int] | None]:
     """Load validated history and baseline metadata for a hook session."""
-    if not session_id or not _ensure_safe_session_dir(SESSION_DIR):
+    if not _is_valid_session_id(session_id):
         return [], None, None
-    session_path = SESSION_DIR / f"{session_id}.json"
-    if not session_path.exists() or not _is_safe_session_file(session_path):
-        return [], None, None
-    try:
-        data = atomic_read_json(session_path)
-    except (AtomicIOError, OSError):
-        return [], None, None
-    if not isinstance(data, dict):
-        return [], None, None
+    session_dir = _get_session_dir()
+    with session_lock(session_id):
+        if not _ensure_safe_session_dir(session_dir):
+            return [], None, None
+        session_path = session_dir / f"{session_id}.json"
+        if not session_path.exists() or not _is_safe_session_file(session_path):
+            return [], None, None
+        try:
+            data = atomic_read_json(session_path)
+        except (AtomicIOError, OSError):
+            return [], None, None
+        if not isinstance(data, dict):
+            return [], None, None
 
-    raw_ts = data.get("updated_at")
-    session_ts = (
-        float(raw_ts)
-        if isinstance(raw_ts, (int, float)) and not isinstance(raw_ts, bool)
-        else None
-    )
-    session_files = _parse_workspace_files(data.get("workspace_files"))
-    if (session_ts is not None or session_files is not None) and _has_workspace_edits_since(
-        cwd, session_ts or 0.0, expected_files=session_files, current_files=current_files
-    ):
-        save_session_history(session_id, ())
-        return [], None, None
+        raw_history = data.get("history")
+        if not isinstance(raw_history, list):
+            return [], None, None
+        history = [item for item in raw_history if isinstance(item, str) and item.strip()]
+        if not history:
+            return [], None, None
 
-    raw_history = data.get("history")
-    if not isinstance(raw_history, list):
-        return [], None, None
-    history = [item for item in raw_history if isinstance(item, str) and item.strip()]
-    return (history, session_ts, session_files) if history else ([], None, None)
+        raw_ts = data.get("updated_at")
+        session_ts = (
+            float(raw_ts)
+            if isinstance(raw_ts, (int, float)) and not isinstance(raw_ts, bool)
+            else None
+        )
+        session_files = _parse_workspace_files(data.get("workspace_files"))
+        if (session_ts is not None or session_files is not None) and _has_workspace_edits_since(
+            cwd, session_ts or 0.0, expected_files=session_files, current_files=current_files
+        ):
+            try:
+                save_session_history(session_id, ())
+            except (AtomicIOError, OSError) as err:
+                _logger.debug(
+                    "Failed to reset invalidated hook session %s: %s", session_id, err
+                )
+            return [], None, None
+
+        return history, session_ts, session_files
 
 
 def load_session_history(session_id: str, cwd: str = "") -> list[str]:
@@ -401,31 +506,39 @@ def save_session_history(
     """Persist bounded command history and baseline state atomically for a hook session."""
     if not session_id:
         return
-    if not _ensure_safe_session_dir(SESSION_DIR):
+    if not _is_valid_session_id(session_id):
         raise AtomicIOError(
-            "Refusing unsafe hook session directory.",
-            target_path=str(SESSION_DIR),
+            "Refusing invalid hook session identifier.",
+            target_path=str(session_id),
             action="write",
         )
-    session_path = SESSION_DIR / f"{session_id}.json"
-    if not _is_safe_session_file(session_path):
-        raise AtomicIOError(
-            "Refusing symlink or unowned hook session file.",
-            target_path=str(session_path),
-            action="write",
-        )
-    payload: dict[str, Any] = {
-        "history": list(history[-MAX_SESSION_HISTORY:]),
-        "updated_at": float(updated_at) if updated_at is not None else time.time(),
-    }
-    if workspace_files is not None:
-        payload["workspace_files"] = dict(workspace_files)
-    try:
-        atomic_write_json(session_path, payload)
-        os.chmod(session_path, 0o600)
-    except (AtomicIOError, OSError) as err:
-        raise AtomicIOError(
-            f"Failed to persist hook session history: {err}",
-            target_path=str(session_path),
-            action="write",
-        ) from err
+    session_dir = _get_session_dir()
+    with session_lock(session_id):
+        if not _ensure_safe_session_dir(session_dir):
+            raise AtomicIOError(
+                "Refusing unsafe hook session directory.",
+                target_path=str(session_dir),
+                action="write",
+            )
+        session_path = session_dir / f"{session_id}.json"
+        if not _is_safe_session_file(session_path):
+            raise AtomicIOError(
+                "Refusing symlink or unowned hook session file.",
+                target_path=str(session_path),
+                action="write",
+            )
+        payload: dict[str, Any] = {
+            "history": list(history[-MAX_SESSION_HISTORY:]),
+            "updated_at": float(updated_at) if updated_at is not None else time.time(),
+        }
+        if workspace_files is not None:
+            payload["workspace_files"] = dict(workspace_files)
+        try:
+            atomic_write_json(session_path, payload)
+            os.chmod(session_path, 0o600)
+        except (AtomicIOError, OSError) as err:
+            raise AtomicIOError(
+                f"Failed to persist hook session history: {err}",
+                target_path=str(session_path),
+                action="write",
+            ) from err

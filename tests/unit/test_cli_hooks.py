@@ -8,6 +8,7 @@ import sys
 import pytest
 
 from harness.cases.registry import CaseRegistry
+from harness.cli import hook_session
 from harness.cli.entrypoint import main
 from harness.cli.hooks import (
     AntigravityHookAdapter,
@@ -133,3 +134,32 @@ class TestAgentHooksAndCliHook:
             {"tool": "sh", "input": {"command": "sha256sum secret.txt"}},
         ):
             assert adapter.on_tool_call(intercept_event)["action"] == "intercept"
+
+    def test_antigravity_adapter_before_command_forwards_context(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """AntigravityHookAdapter.before_command propagates cwd, session_id, modified_files, and history_commands."""
+        monkeypatch.setattr(hook_session, "SESSION_DIR", tmp_path / "hook_sessions")
+        work = tmp_path / "work"
+        work.mkdir()
+        (work / "a.py").write_text("x = 1\n", encoding="utf-8")
+
+        agy = AntigravityHookAdapter()
+        ctx = {"cwd": str(work), "session_id": "agy_ctx_sess"}
+        assert agy.before_command("pytest a.py", context=ctx)["allow"] is True
+        dup = agy.before_command("pytest a.py", context=ctx)
+        assert dup["allow"] is False
+        assert dup["action"] == "intercept"
+
+        reset_ctx = {"working_dir": str(work), "session_id": "agy_ctx_sess", "modified_files": ["a.py"]}
+        assert agy.before_command("pytest a.py", context=reset_ctx)["allow"] is True
+
+        stateless_dup = agy.before_command(
+            "pytest a.py",
+            context={"history_commands": ["pytest a.py"], "modified_files": ()},
+        )
+        assert stateless_dup["allow"] is False
+        assert agy.before_command(
+            "md5sum a.py",
+            context={"tool": "read_file", "cwd": str(work)},
+        )["allow"] is False
