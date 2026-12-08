@@ -3,7 +3,7 @@
 """E2E 测试套件独立执行器 (tests/e2e/test_runner.py).
 
 核心职责：
-1. 依据命令行参数 (--tier 1~4, --all, --feature) 调度分层并分级执行 E2E 测试。
+1. 依据命令行参数 (--tier 1~5, --all, --feature) 调度分层并分级执行 E2E 测试。
 2. 提供完全零外部依赖的 AST 静态测试用例发现与审计器 (--dry-run)。
 3. 自动探测、适配并分发至系统或虚拟环境中的 pytest 测试引擎。
 4. 提供美观清晰的测试执行汇总、耗时统计与标准进程退出码 (0=成功, 1=失败, 2=参数错误)。
@@ -36,12 +36,13 @@ TIER_DIRS: Dict[int, Path] = {
 }
 
 TIER_DESCRIPTIONS: Dict[int, str] = {
-    1: "Tier 1: Category-Partition Feature Coverage (F1~F20, 100 tests)",
-    2: "Tier 2: Boundary Value Analysis & Edge Cases (F1~F20, 100 tests)",
-    3: "Tier 3: Pairwise Combinatorial Interactions (20 tests)",
-    4: "Tier 4: Realistic Workload Scenarios (10 tests)",
-    5: "Tier 5: Adversarial Coverage Hardening & Remediation (23 tests)",
+    1: "Tier 1: Category-Partition Feature Coverage (F1~F20)",
+    2: "Tier 2: Boundary Value Analysis & Edge Cases (F1~F20)",
+    3: "Tier 3: Pairwise Combinatorial Interactions",
+    4: "Tier 4: Realistic Workload Scenarios",
+    5: "Tier 5: Adversarial Coverage Hardening & Remediation",
 }
+ALL_TIERS: Tuple[int, ...] = tuple(sorted(TIER_DIRS.keys()))
 
 
 # ---------------------------------------------------------------------------
@@ -126,7 +127,7 @@ def static_discover_tests(
     """通过 AST 静态扫描指定 Tier 目录中的测试用例，不执行代码，零依赖。
 
     Args:
-        tier_ids: 待扫描的 Tier ID 序列 (1, 2, 3, 4)。
+        tier_ids: 待扫描的 Tier ID 序列 (1~5)。
         feature_filter: 可选的特性过滤标识 (如 'F11', '11', 'f11')。
 
     Returns:
@@ -234,8 +235,6 @@ def locate_pytest_executable(custom_path: Optional[str] = None) -> Optional[str]
 
     # 2. 探测常见虚拟环境路径
     candidates = [
-        Path("/home/CodeProject/vision/new/.venv/wsl/bin/pytest"),
-        Path("/home/CodeProject/vision/new/.venv/bin/pytest"),
         PROJECT_ROOT / ".venv" / "bin" / "pytest",
         Path(sys.prefix) / "bin" / "pytest",
     ]
@@ -291,8 +290,8 @@ def execute_tier_pytest(
         )
 
     # 组装命令行
-    if pytest_bin == sys.executable:
-        cmd = [sys.executable, "-m", "pytest", str(target_dir)]
+    if pytest_bin == sys.executable or Path(pytest_bin).name.startswith("python"):
+        cmd = [pytest_bin, "-m", "pytest", str(target_dir)]
     else:
         cmd = [pytest_bin, str(target_dir)]
 
@@ -383,12 +382,12 @@ def parse_arguments(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         "--tier",
         type=str,
         default="all",
-        help="执行指定分层 (可选 1, 2, 3, 4 或 all，支持逗号分隔如 '1,2')",
+        help="执行指定分层 (可选 1, 2, 3, 4, 5 或 all，支持逗号分隔如 '1,2')",
     )
     parser.add_argument(
         "--all",
         action="store_true",
-        help="全量执行 Tier 1~4 全部测试套件 (等效于 --tier all)",
+        help="全量执行 Tier 1~5 全部测试套件 (等效于 --tier all)",
     )
     parser.add_argument(
         "--dry-run",
@@ -424,21 +423,22 @@ def parse_arguments(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
 def resolve_tier_selection(tier_arg: str, all_flag: bool) -> List[int]:
     """解析并校验用户指定的 Tier 列表。非法输入抛出 ValueError。"""
     if all_flag or tier_arg.strip().lower() == "all":
-        return [1, 2, 3, 4]
+        return list(ALL_TIERS)
 
     selected: List[int] = []
     for part in tier_arg.split(","):
         clean = part.strip()
         if not clean:
             continue
-        if not clean.isdigit() or int(clean) not in (1, 2, 3, 4, 5):
+        if not clean.isdigit() or int(clean) not in TIER_DIRS:
+            allowed = ", ".join(str(t) for t in ALL_TIERS)
             raise ValueError(
-                f"非法的 Tier 分层选项: '{clean}'。允许的值为 1, 2, 3, 4, 5 或 'all' (例如 --tier 1 或 --tier 1,2)"
+                f"非法的 Tier 分层选项: '{clean}'。允许的值为 {allowed} 或 'all' (例如 --tier 1 或 --tier 1,2)"
             )
         selected.append(int(clean))
 
     if not selected:
-        return [1, 2, 3, 4]
+        return list(ALL_TIERS)
     return sorted(list(set(selected)))
 
 
@@ -490,13 +490,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
         total_discovered = len(tests)
         print(f"\n总计发现测试用例数: {total_discovered}")
-        if not args.feature:
-            if total_discovered >= 230:
-                print("✔ 发现用例总数达标 (>= 230)")
-            else:
-                print(
-                    f"ℹ 当前已就绪用例数: {total_discovered} / 全套规划目标 230 (后续里程碑将持续补充)"
-                )
 
         return 0
 

@@ -12,10 +12,8 @@ This module implements boundary value analysis (BVA) and corner case tests for:
 
 from __future__ import annotations
 
-import ast
 import concurrent.futures
 import json
-import os
 import subprocess
 import sys
 import time
@@ -97,13 +95,7 @@ def test_t2_f15_bva_cli_broken_pipe_handling(
 ) -> None:
     """F15.BVA.5: CLI handles broken pipe gracefully when output is piped to head."""
     _ = harness_api.cli_entrypoint
-    project_root = Path(__file__).resolve().parents[2]
-    python_bin = sys.executable
-    venv_python = Path("/home/CodeProject/vision/new/.venv/wsl/bin/python")
-    if venv_python.is_file() and os.access(str(venv_python), os.X_OK):
-        python_bin = str(venv_python)
-
-    cmd = f'PYTHONPATH="{project_root}" {python_bin} -m harness.cli.entrypoint --help | head -n 1'
+    cmd = f'PYTHONPATH="{_REPO_ROOT}" "{sys.executable}" -m harness.cli.entrypoint --help | head -n 1'
     proc = subprocess.run(
         cmd,
         shell=True,
@@ -470,23 +462,27 @@ def test_t2_f18_bva_concurrent_case_adds(
 # ===========================================================================
 
 
-def test_t2_f19_bva_framework_root_init_clean() -> None:
-    """F19.BVA.1: Framework root harness/__init__.py contains zero executable logic or functions."""
+def test_t2_f19_bva_framework_root_init_clean(
+    harness_api: Any,
+) -> None:
+    """F19.BVA.1: Framework root harness/__init__.py passes PureInitRule with zero executable definitions."""
     init_path = _REPO_ROOT / "harness" / "__init__.py"
     assert init_path.is_file()
-    tree = ast.parse(init_path.read_text(encoding="utf-8"))
 
-    for node in tree.body:
-        assert isinstance(
-            node,
-            (
-                ast.Import,
-                ast.ImportFrom,
-                ast.Expr,
-                ast.Assign,
-                ast.AnnAssign,
-            ),
-        ), f"Unexpected node in root __init__.py: {type(node).__name__}"
+    parser = harness_api.ast_parser_cls()
+    parsed = parser.parse_file(init_path)
+    assert parsed.syntax_valid is True
+    assert parsed.is_pkg is True
+    assert parser.extract_definitions(parsed.tree) == []
+
+    build_ctx_fn = harness_api.get_attr("harness.rules.engine", "build_project_context")
+    pure_init_cls = harness_api.get_attr("harness.rules.cleanliness_rule", "PureInitRule")
+    ctx = build_ctx_fn(_REPO_ROOT, scan_dirs=("harness",))
+    assert "harness" in ctx.modules
+    assert ctx.modules["harness"].rel_path == "harness/__init__.py"
+    assert ctx.modules["harness"].is_pkg is True
+    violations = pure_init_cls().check(ctx)
+    assert not [v for v in violations if v.path == "harness/__init__.py"]
 
 
 def test_t2_f19_bva_circular_import_detection_on_framework(
@@ -530,7 +526,9 @@ def test_t2_f19_bva_framework_exception_inheritance() -> None:
             )
 
 
-def test_t2_f19_bva_framework_no_tk_dependency() -> None:
+def test_t2_f19_bva_framework_no_tk_dependency(
+    harness_api: Any,
+) -> None:
     """F19.BVA.5: Framework codebase has zero imports of GUI or Tkinter dependencies."""
     banned_gui_modules = {
         "tkinter",
@@ -541,21 +539,17 @@ def test_t2_f19_bva_framework_no_tk_dependency() -> None:
         "wx",
         "kivy",
     }
-    harness_dir = _REPO_ROOT / "harness"
-    for py_file in harness_dir.rglob("*.py"):
-        tree = ast.parse(py_file.read_text(encoding="utf-8"))
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                for alias in node.names:
-                    root_mod = alias.name.split(".")[0]
-                    assert root_mod not in banned_gui_modules, (
-                        f"Banned GUI module {root_mod} imported in {py_file}"
-                    )
-            elif isinstance(node, ast.ImportFrom) and node.module:
-                root_mod = node.module.split(".")[0]
-                assert root_mod not in banned_gui_modules, (
-                    f"Banned GUI module {root_mod} imported in {py_file}"
-                )
+    build_ctx_fn = harness_api.get_attr("harness.rules.engine", "build_project_context")
+    parser_cls = harness_api.ast_parser_cls
+    ctx = build_ctx_fn(_REPO_ROOT, scan_dirs=("harness",))
+    assert len(ctx.modules) > 0
+
+    for mod_ctx in ctx.modules.values():
+        for imp in parser_cls.extract_imports(mod_ctx.tree):
+            root_mod = imp.module.split(".")[0]
+            assert root_mod not in banned_gui_modules, (
+                f"Banned GUI module {root_mod} imported in {mod_ctx.rel_path}"
+            )
 
 
 # ===========================================================================
