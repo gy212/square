@@ -25,9 +25,6 @@ __all__ = [
     "FULL_TEST_ALLOW_ENV",
     "NODE_EXEC_RUNNERS",
     "PACKAGE_RUNNERS",
-    "RE_ATTACHED_REDIR",
-    "RE_SELF_CONTAINED_REDIR",
-    "RE_STANDALONE_REDIR",
     "SHELL_EXECUTABLES",
     "UnwrappedCommand",
     "advance_shell_quote",
@@ -36,7 +33,6 @@ __all__ = [
     "extract_python_module",
     "extract_shell_c_payload",
     "extract_subshells",
-    "filter_redirections",
     "has_unclosed_quote",
     "is_full_test_allowed",
     "is_full_test_allowed_in_env",
@@ -52,9 +48,6 @@ __all__ = [
 ]
 
 ENV_VAR_PATTERN: re.Pattern[str] = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$", re.DOTALL)
-RE_SELF_CONTAINED_REDIR: re.Pattern[str] = re.compile(r"^[0-9]*(?:>&|<&)[0-9\-]+$")
-RE_STANDALONE_REDIR: re.Pattern[str] = re.compile(r"^(?:[0-9]*(?:>>|>&|>\||>|<<<|<<-|<<|<>|<)|&>>|&>)$")
-RE_ATTACHED_REDIR: re.Pattern[str] = re.compile(r"^(?:[0-9]*(?:>>|>&|>\||>|<<<|<<-|<<|<>|<&|<)|&>>|&>)\S+")
 FULL_TEST_ALLOW_ENV: str = "SQUARE_ALLOW_FULL_TEST"
 _FULL_TEST_TRUTHY: frozenset[str] = frozenset({"1", "true"})
 
@@ -62,11 +55,9 @@ SHELL_EXECUTABLES: frozenset[str] = frozenset({"bash", "sh", "zsh", "dash", "ksh
 PACKAGE_RUNNERS: frozenset[str] = frozenset({"uv", "poetry", "pdm", "pipenv"})
 NODE_EXEC_RUNNERS: frozenset[str] = frozenset({"npx", "pnpx", "bunx"})
 _PYTHON_BIN_RE: re.Pattern[str] = re.compile(r"^(?:py|python(?:\d+(?:\.\d+)*)?)$")
-_SHELL_PREFIX_KEYWORDS: frozenset[str] = frozenset({"if", "then", "elif", "else", "do", "!"})
+_SHELL_PREFIX_KEYWORDS: frozenset[str] = frozenset({"if", "then", "elif", "else", "do", "while", "until", "!"})
 
-_ENV_VALUE_OPTS: frozenset[str] = frozenset(
-    {"-C", "--chdir", "-P", "-a", "--argv0", "--block-signal", "--default-signal", "--ignore-signal"}
-)
+_ENV_VALUE_OPTS: frozenset[str] = frozenset({"-C", "--chdir", "-P", "-a", "--argv0"})
 _PRE_RUN_VALUE_OPTS: frozenset[str] = frozenset(
     {"-C", "--directory", "--project", "--python", "-p", "--config-file", "--cache-dir"}
 )
@@ -84,7 +75,6 @@ _SHELL_VALUE_OPTS: frozenset[str] = frozenset({"-o", "+o", "-O", "+O", "--rcfile
 _SIMPLE_WRAPPERS: dict[str, tuple[frozenset[str], str]] = {
     "nice": (frozenset({"-n", "--adjustment"}), "n"),
     "nohup": (frozenset(), ""),
-    "exec": (frozenset({"-a"}), "a"),
     "time": (frozenset({"-f", "--format", "-o", "--output"}), "fo"),
 }
 
@@ -128,22 +118,6 @@ def normalize_executable_name(token: str) -> str:
 def is_python_executable(token: str) -> bool:
     """Return True if token refers to a Python interpreter executable."""
     return bool(_PYTHON_BIN_RE.match(normalize_executable_name(token)))
-
-
-def filter_redirections(args: Sequence[str]) -> list[str]:
-    """Filter out shell redirection operators and their target file operands."""
-    filtered: list[str] = []
-    idx = 0
-    while idx < len(args):
-        arg = args[idx]
-        if RE_STANDALONE_REDIR.match(arg):
-            idx += 2
-        elif RE_SELF_CONTAINED_REDIR.match(arg) or RE_ATTACHED_REDIR.match(arg):
-            idx += 1
-        else:
-            filtered.append(arg)
-            idx += 1
-    return filtered
 
 
 def _consume_short_cluster_arg(
@@ -269,6 +243,35 @@ def _unwrap_env(
     return tokens[idx:], cleared
 
 
+def _unwrap_exec(
+    tokens: Sequence[str], assigned: dict[str, str], unset_from_base: set[str], cleared: bool
+) -> tuple[list[str], bool]:
+    """Unwrap Bash 'exec [-cl] [-a name] [--] <cmd...>', clearing env when -c is active."""
+    idx, n = 1, len(tokens)
+    while idx < n:
+        tok = tokens[idx]
+        if tok == "--":
+            idx += 1
+            break
+        if not tok.startswith("-") or tok == "-":
+            break
+        if tok.startswith("--"):
+            idx += 1
+            continue
+        chars = tok[1:]
+        next_idx = idx + 1
+        for pos, ch in enumerate(chars):
+            if ch == "a":
+                _, next_idx = _consume_short_cluster_arg(tokens, idx, pos, chars)
+                break
+            if ch == "c":
+                cleared = True
+                assigned.clear()
+                unset_from_base.clear()
+        idx = next_idx
+    return list(tokens[idx:]), cleared
+
+
 def _unwrap_package_runner(tokens: list[str]) -> list[str] | None:
     """Unwrap '<runner> [global_opts] run [run_opts] [-m mod] <cmd...>'; return None if not 'run'."""
     head = normalize_executable_name(tokens[0])
@@ -301,7 +304,7 @@ def _unwrap_node_runner(tokens: list[str]) -> tuple[list[str], str | None]:
             return list(tokens[idx + 1 :]), None
         matched_c, call_val, _ = _extract_named_opt(tokens, idx, "c", "--call", "pw")
         if matched_c:
-            return list(tokens), call_val
+            return (list(tokens), call_val) if call_val is not None else ([], None)
         if tok.startswith("-") and len(tok) > 1:
             idx = _advance_flag_token(tokens, idx, _NODE_RUNNER_VALUE_OPTS, "pw")
             continue
@@ -397,6 +400,7 @@ def unwrap_command_tokens(tokens: Sequence[str]) -> UnwrappedCommand:
             assigned[name] = val
             cur = cur[1:]
             continue
+        prev = list(cur)
         head = normalize_executable_name(first)
         if head == "env":
             cur, cleared = _unwrap_env(cur, assigned, unset_from_base, cleared)
@@ -409,6 +413,8 @@ def unwrap_command_tokens(tokens: Sequence[str]) -> UnwrappedCommand:
             cur, node_payload = _unwrap_node_runner(cur)
             if node_payload is not None:
                 break
+        elif head == "exec":
+            cur, cleared = _unwrap_exec(cur, assigned, unset_from_base, cleared)
         elif head in _SIMPLE_WRAPPERS:
             val_opts, short_chars = _SIMPLE_WRAPPERS[head]
             cur = _skip_opts(cur, 1, val_opts, short_value_chars=short_chars)
@@ -421,6 +427,8 @@ def unwrap_command_tokens(tokens: Sequence[str]) -> UnwrappedCommand:
                 break
             cur = unwrapped_cmd
         else:
+            break
+        if cur == prev and node_payload is None:
             break
     return UnwrappedCommand(
         tokens=tuple(cur),
