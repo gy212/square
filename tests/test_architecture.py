@@ -11,7 +11,12 @@ from harness.foundation.types import Severity
 from harness.perception.router import TieredRouter
 from harness.rules.anti_cheat_rule import AntiCheatRule
 from harness.rules.budget_rule import FunctionBudgetRule, ModuleBudgetRule
-from harness.rules.cleanliness_rule import CleanlinessRule, DocstringRule, PureInitRule
+from harness.rules.cleanliness_rule import (
+    CleanlinessRule,
+    DocstringRule,
+    MechanicalSlicingRule,
+    PureInitRule,
+)
 from harness.rules.engine import ProjectContext, build_project_context
 from harness.rules.fail_fast_rule import FailFastRule
 from harness.rules.layering_rule import (
@@ -31,6 +36,16 @@ def project_context() -> ProjectContext:
     root = Path(__file__).resolve().parents[1]
     config = load_config(root / ".harness.json").rules
     return build_project_context(root, scan_dirs=("harness",), rule_config=config)
+
+
+@pytest.fixture(scope="module")
+def repo_test_context() -> ProjectContext:
+    """Build and cache the project context spanning harness and tests."""
+    root = Path(__file__).resolve().parents[1]
+    config = load_config(root / ".harness.json").rules
+    return build_project_context(
+        root, scan_dirs=("harness", "tests"), rule_config=config
+    )
 
 
 def test_entry_ceiling_is_zero() -> None:
@@ -140,6 +155,15 @@ def test_head_docstring_core_responsibility(project_context: ProjectContext) -> 
     rule = DocstringRule()
     violations = rule.check(project_context)
     assert len(violations) == 0, f"Found {len(violations)} docstring violations: {violations}"
+
+
+def test_no_mechanical_slicing(project_context: ProjectContext) -> None:
+    """Zero mechanical slicing modules (part2, step1, _impl) across the framework."""
+    rule = MechanicalSlicingRule()
+    violations = rule.check(project_context)
+    assert len(violations) == 0, (
+        f"Found {len(violations)} mechanical slicing violations: {violations}"
+    )
 
 
 def test_fail_fast_and_no_defensive_getattr(project_context: ProjectContext) -> None:
@@ -258,13 +282,42 @@ def test_project_code_layout_matches_disk(project_context: ProjectContext) -> No
     )
 
 
-def test_test_contract_zero_blocking_violations() -> None:
+def _collect_test_contract_violations(
+    ctx: ProjectContext, severities: tuple[Severity, ...]
+) -> list[str]:
+    """Run TestContractRule and format violations matching severities."""
+    assert ctx.config.enforce_test_contract, (
+        "enforce_test_contract must remain enabled in .harness.json"
+    )
+    violations = TestContractRule().check(ctx)
+    return [
+        f"{v.path}:{v.lineno} [{v.rule_name}] {v.message}"
+        for v in violations
+        if v.severity in severities
+    ]
+
+
+def test_test_contract_zero_blocking_violations(
+    repo_test_context: ProjectContext,
+) -> None:
     """Enforce TestContractRule zero blocking violations across repository tests."""
-    root = Path(__file__).resolve().parents[1]
-    ctx = build_project_context(root, scan_dirs=("harness", "tests"))
-    rule = TestContractRule()
-    violations = rule.check(ctx)
-    blocking = [v for v in violations if v.severity in (Severity.ERROR, Severity.FATAL)]
-    assert len(blocking) == 0, (
-        f"Found {len(blocking)} test contract blocking violations: {blocking}"
+    assert not repo_test_context.scan_errors, (
+        f"Scan errors detected across repository: {repo_test_context.scan_errors}"
+    )
+    blocking = _collect_test_contract_violations(
+        repo_test_context, (Severity.ERROR, Severity.FATAL)
+    )
+    assert not blocking, (
+        f"Found {len(blocking)} test contract blocking violations:\n"
+        + "\n".join(blocking)
+    )
+
+
+def test_test_contract_zero_warnings(repo_test_context: ProjectContext) -> None:
+    """Enforce TestContractRule zero warnings across repository tests."""
+    warnings = _collect_test_contract_violations(
+        repo_test_context, (Severity.WARNING,)
+    )
+    assert not warnings, (
+        f"Found {len(warnings)} test contract warnings:\n" + "\n".join(warnings)
     )
