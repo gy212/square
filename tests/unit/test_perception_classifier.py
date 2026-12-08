@@ -701,3 +701,46 @@ class TestCommandClassifier:
         for cmd in allowed:
             rule, _, _ = classifier.classify(cmd)
             assert rule is None, f"False positive on {cmd}: {rule}"
+
+    def test_event_stream_loop_command_position_and_buck_passing_continuations(
+        self, classifier: CommandClassifier
+    ) -> None:
+        """Unquoted substitutions never trigger loop false positives; time -- and continued queries block."""
+        for allowed_cmd in (
+            "echo $(echo ok) while true",
+            "echo $(echo ok) until false",
+            "echo $(echo ok) while :",
+            "echo $((1+1)) while true",
+            "echo `echo ok` while true",
+            'echo `echo "ok"` while true',
+            "echo a=$(pwd) while true",
+            "echo $(case x in a) echo hi ;; esac) while true",
+            "rg $(echo -n) while true",
+            "git log $(echo -n) while true",
+            "cat <(echo a) while true",
+            "$(echo ok) while true",
+            '"echo" while true',
+            "time -- -p while true; do :; done",
+            "case x in while) echo hi ;; esac",
+        ):
+            assert classifier.classify(allowed_cmd)[0] is None, f"False positive on {allowed_cmd!r}"
+
+        for blocked_loop in (
+            "time -- while true; do :; done",
+            "time -p -- while true; do :; done",
+            "f() while true; do :; done; f",
+            "cat <(while true; do :; done)",
+            "echo $(( (while true; do :; done) ) )",
+            "echo ${a:-{} && while true; do :; done",
+            r'echo `echo "\$(while true; do :; done)"`',
+        ):
+            assert classifier.classify(blocked_loop)[0] == "unconstrained_sweep", f"Missed {blocked_loop!r}"
+
+        for buck_cmd in (
+            'echo "May\\\n I proceed?"',
+            'echo "Should\\\n I proceed?"',
+            'echo "需要\\\n我继续吗？"',
+        ):
+            assert classifier.classify(buck_cmd)[0] == "buck_passing_query", f"Missed {buck_cmd!r}"
+        assert classifier.classify("echo 'May\\\n I proceed?'")[0] is None
+        assert classifier.classify('echo "May\\\n I proceed?" > msg.txt')[0] is None

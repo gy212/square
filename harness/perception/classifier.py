@@ -14,14 +14,14 @@ from harness.perception.shell_lexer import (
     scan_stage_redirections,
     split_compound_command,
     split_sub_commands,
+    strip_line_continuations,
     tokenize_shell,
 )
 from harness.perception.shell_parser import (
     CommandInvocation,
-    ENV_VAR_PATTERN,
-    collect_command_layers,
     extract_python_inline_code,
     extract_python_module,
+    has_command_pos_loop,
     iter_command_invocations,
     normalize_executable_name,
     unwrap_command_tokens,
@@ -77,13 +77,6 @@ _HASHLIB_FALLBACK_RE: re.Pattern[str] = re.compile(
     r"\b(?:import\s+hashlib|from\s+hashlib\b|hashlib\s*\.)"
 )
 
-RE_INFINITE_LOOP: re.Pattern[str] = re.compile(
-    r"(?:\bwhile\s+(?:true\b|:(?=[;\s&|]|$))|\buntil\s+false\b|\bfor\s*\(\(\s*;\s*;\s*\)\))",
-    re.IGNORECASE,
-)
-_LOOP_PREFIX_TOKENS: frozenset[str] = frozenset(
-    {"!", "if", "then", "elif", "else", "do", "exec", "time", "-p"}
-)
 _CLAUSE_START: str = r"""(?:^|[\n.!?;:。！？；：]\s*["'「『（(]?)"""
 _EN_BUCK_PASSING: str = (
     r"(?:"
@@ -329,7 +322,7 @@ class CommandClassifier:
     ) -> tuple[str | None, BadMotivationType | None, str | None]:
         """Inspect command and return (rule_name, motivation, description) if intercepted."""
         cfg = config or GateConfig()
-        invocations, masked_layers = collect_command_layers(command)
+        invocations = iter_command_invocations(command)
 
         if self._check_buck_passing(command):
             return (
@@ -337,8 +330,13 @@ class CommandClassifier:
                 BadMotivationType.BUCK_PASSING,
                 f"Micro-permission buck-passing query detected: '{command}'.",
             )
-        if any(self._has_command_pos_loop(layer) for layer in masked_layers) or any(
-            self._check_watch_invocation(inv) for inv in invocations
+        if (
+            has_command_pos_loop(command)
+            or any(
+                inv.shell_c_payload is not None and has_command_pos_loop(inv.shell_c_payload)
+                for inv in invocations
+            )
+            or any(self._check_watch_invocation(inv) for inv in invocations)
         ):
             return (
                 "unconstrained_sweep",
@@ -382,9 +380,12 @@ class CommandClassifier:
 
     def _check_buck_passing(self, command: str, *, max_depth: int = 8) -> bool:
         """Detect unredirected echo/printf, shell -c permission questions, or bare queries."""
-        if max_depth < 0 or not _RE_BUCK_PREFILTER.search(command):
+        if max_depth < 0:
             return False
-        for pipeline in split_compound_command(command, split_pipes=False):
+        cleaned = strip_line_continuations(command)
+        if not _RE_BUCK_PREFILTER.search(cleaned):
+            return False
+        for pipeline in split_compound_command(cleaned, split_pipes=False):
             stages = split_compound_command(pipeline, split_pipes=True)
             if not stages:
                 continue
@@ -415,19 +416,6 @@ class CommandClassifier:
                 if any(RE_BUCK_PASSING.search(c) for c in candidates if c):
                     return True
             elif RE_BARE_BUCK_PASSING.match(final_stage):
-                return True
-        return False
-
-    def _has_command_pos_loop(self, masked_layer: str) -> bool:
-        """Detect shell infinite-loop syntax at command position while ignoring command args."""
-        for match in RE_INFINITE_LOOP.finditer(masked_layer):
-            start = match.start()
-            sep_idx = max((masked_layer.rfind(sep, 0, start) for sep in ";|&({`)\n\r"), default=-1)
-            prefix_tokens = masked_layer[sep_idx + 1 : start].split()
-            if all(
-                tok in _LOOP_PREFIX_TOKENS or bool(ENV_VAR_PATTERN.match(tok))
-                for tok in prefix_tokens
-            ):
                 return True
         return False
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 import os
@@ -9,40 +10,20 @@ from pathlib import Path
 import re
 
 from harness.perception.shell_lexer import (
-    extract_subshells,
-    has_unclosed_quote,
-    mask_quoted_literals,
-    scan_stage_redirections,
-    split_compound_command,
-    split_sub_commands,
-    tokenize_shell,
+    extract_subshells, has_unclosed_quote, mask_quoted_literals, scan_stage_redirections,
+    split_compound_command, split_sub_commands, strip_line_continuations, tokenize_shell,
+    unescape_backtick_body,
 )
+from harness.perception.shell_subshell import LexFrame, iter_shell_events
 
 __all__ = [
-    "CommandInvocation",
-    "ENV_VAR_PATTERN",
-    "FULL_TEST_ALLOW_ENV",
-    "NODE_EXEC_RUNNERS",
-    "PACKAGE_RUNNERS",
-    "SHELL_EXECUTABLES",
-    "UnwrappedCommand",
-    "collect_command_layers",
-    "extract_python_inline_code",
-    "extract_python_module",
-    "extract_shell_c_payload",
-    "extract_subshells",
-    "has_unclosed_quote",
-    "is_full_test_allowed",
-    "is_full_test_allowed_in_env",
-    "is_python_executable",
-    "iter_command_invocations",
-    "mask_quoted_literals",
-    "normalize_executable_name",
-    "scan_stage_redirections",
-    "split_compound_command",
-    "split_sub_commands",
-    "tokenize_shell",
-    "unwrap_command_tokens",
+    "CommandInvocation", "ENV_VAR_PATTERN", "FULL_TEST_ALLOW_ENV", "NODE_EXEC_RUNNERS",
+    "PACKAGE_RUNNERS", "SHELL_EXECUTABLES", "UnwrappedCommand", "collect_command_layers",
+    "extract_python_inline_code", "extract_python_module", "extract_shell_c_payload",
+    "extract_subshells", "has_command_pos_loop", "has_unclosed_quote", "is_full_test_allowed",
+    "is_full_test_allowed_in_env", "is_python_executable", "iter_command_invocations",
+    "mask_quoted_literals", "normalize_executable_name", "scan_stage_redirections",
+    "split_compound_command", "split_sub_commands", "tokenize_shell", "unwrap_command_tokens",
 ]
 
 ENV_VAR_PATTERN: re.Pattern[str] = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$", re.DOTALL)
@@ -56,17 +37,13 @@ _PYTHON_BIN_RE: re.Pattern[str] = re.compile(r"^(?:py|python(?:\d+(?:\.\d+)*)?)$
 _SHELL_PREFIX_KEYWORDS: frozenset[str] = frozenset({"if", "then", "elif", "else", "do", "while", "until", "!"})
 
 _ENV_VALUE_OPTS: frozenset[str] = frozenset({"-C", "--chdir", "-P", "-a", "--argv0"})
-_PRE_RUN_VALUE_OPTS: frozenset[str] = frozenset(
-    {"-C", "--directory", "--project", "--python", "-p", "--config-file", "--cache-dir"}
-)
+_PRE_RUN_VALUE_OPTS: frozenset[str] = frozenset({"-C", "--directory", "--project", "--python", "-p", "--config-file", "--cache-dir"})
 _RUN_VALUE_OPTS: frozenset[str] = frozenset({
     "-w", "--with", "-p", "--python", "--extra", "--group", "--directory",
     "--project", "--env-file", "--with-editable", "--with-requirements", "-C",
     "--package", "--only-group", "--no-group",
 })
-_NODE_RUNNER_VALUE_OPTS: frozenset[str] = frozenset(
-    {"-p", "--package", "-c", "--call", "--shell", "-w", "--workspace", "--cwd", "--userconfig"}
-)
+_NODE_RUNNER_VALUE_OPTS: frozenset[str] = frozenset({"-p", "--package", "-c", "--call", "--shell", "-w", "--workspace", "--cwd", "--userconfig"})
 _TIMEOUT_VALUE_OPTS: frozenset[str] = frozenset({"-k", "--kill-after", "-s", "--signal"})
 _PYTHON_VALUE_OPTS: frozenset[str] = frozenset({"-W", "-X", "--check-hash-based-pycs"})
 _SHELL_VALUE_OPTS: frozenset[str] = frozenset({"-o", "+o", "-O", "+O", "--rcfile", "--init-file"})
@@ -75,6 +52,10 @@ _SIMPLE_WRAPPERS: dict[str, tuple[frozenset[str], str]] = {
     "nohup": (frozenset(), ""),
     "time": (frozenset({"-f", "--format", "-o", "--output"}), "fo"),
 }
+_LOOP_PREFIX_WORDS: frozenset[str] = frozenset({"!", "if", "then", "elif", "else", "do", "exec", "time"})
+_RE_EMPTY_FOR_ARITH: re.Pattern[str] = re.compile(r"^\s*;\s*;\s*$")
+_CMD_FRAME_KINDS: frozenset[str] = frozenset({"root", "subshell", "cmd_sub", "proc_sub", "brace_group", "case"})
+_LOOP_COND_FOLLOW: str = " \t\n\r;|&)#<>"
 
 
 @dataclass(frozen=True)
@@ -105,6 +86,20 @@ class CommandInvocation:
     tokens: tuple[str, ...]
     inline_env: dict[str, str]
     is_full_test_allowed: bool
+    shell_c_payload: str | None = None
+
+
+@dataclass(slots=True)
+class _LoopState:
+    """Per-frame command-position state for infinite-loop detection."""
+
+    cmd_pos: bool = True
+    expect: str = ""
+    in_time: bool = False
+    in_env_val: bool = False
+
+    def set_pos(self, cmd_pos: bool) -> None:
+        self.cmd_pos, self.expect, self.in_time, self.in_env_val = cmd_pos, "", False, False
 
 
 def normalize_executable_name(token: str) -> str:
@@ -147,11 +142,7 @@ def _advance_flag_token(
 
 
 def _skip_opts(
-    tokens: Sequence[str],
-    start: int,
-    value_opts: frozenset[str],
-    *,
-    short_value_chars: str = "",
+    tokens: Sequence[str], start: int, value_opts: frozenset[str], *, short_value_chars: str = ""
 ) -> list[str]:
     """Skip option flags starting at index start, honoring '--', clusters, and value options."""
     idx, n = start, len(tokens)
@@ -197,6 +188,13 @@ def _record_env_unset(
         unset_from_base.add(name)
 
 
+def _clear_env_state(assigned: dict[str, str], unset_from_base: set[str]) -> bool:
+    """Clear tracked inline/unset environment overrides and return cleared=True."""
+    unset_from_base.clear()
+    assigned.clear()
+    return True
+
+
 def _unwrap_env(
     tokens: list[str], assigned: dict[str, str], unset_from_base: set[str], cleared: bool
 ) -> tuple[list[str], bool]:
@@ -208,9 +206,7 @@ def _unwrap_env(
             idx += 1
             break
         if tok in ("-", "-i", "--ignore-environment"):
-            cleared = True
-            unset_from_base.clear()
-            assigned.clear()
+            cleared = _clear_env_state(assigned, unset_from_base)
             idx += 1
             continue
         if not tok.startswith("-") or len(tok) == 1:
@@ -220,9 +216,7 @@ def _unwrap_env(
                 if ch in "uSCPa":
                     break
                 if ch == "i":
-                    cleared = True
-                    unset_from_base.clear()
-                    assigned.clear()
+                    cleared = _clear_env_state(assigned, unset_from_base)
         matched_u, unset_val, next_idx = _extract_named_opt(tokens, idx, "u", "--unset", "SCaP")
         if matched_u:
             _record_env_unset(unset_val, assigned, unset_from_base, cleared)
@@ -263,9 +257,7 @@ def _unwrap_exec(
                 _, next_idx = _consume_short_cluster_arg(tokens, idx, pos, chars)
                 break
             if ch == "c":
-                cleared = True
-                assigned.clear()
-                unset_from_base.clear()
+                cleared = _clear_env_state(assigned, unset_from_base)
         idx = next_idx
     return list(tokens[idx:]), cleared
 
@@ -444,10 +436,7 @@ def is_full_test_allowed_in_env(env: Mapping[str, str]) -> bool:
 
 
 def collect_command_layers(
-    command: str,
-    *,
-    env: Mapping[str, str] | None = None,
-    max_depth: int = 8,
+    command: str, *, env: Mapping[str, str] | None = None, max_depth: int = 8
 ) -> tuple[list[CommandInvocation], list[str]]:
     """Collect atomic unwrapped invocations and masked shell syntax layers across -c nesting."""
     invocations: list[CommandInvocation] = []
@@ -462,10 +451,8 @@ def collect_command_layers(
         eff_env = unwrapped.effective_env(base_env)
         invocations.append(
             CommandInvocation(
-                raw=seg,
-                tokens=unwrapped.tokens,
-                inline_env=dict(unwrapped.inline_env),
-                is_full_test_allowed=is_full_test_allowed_in_env(eff_env),
+                raw=seg, tokens=unwrapped.tokens, inline_env=dict(unwrapped.inline_env),
+                is_full_test_allowed=is_full_test_allowed_in_env(eff_env), shell_c_payload=unwrapped.shell_c_payload,
             )
         )
         if unwrapped.shell_c_payload and max_depth > 0:
@@ -478,10 +465,7 @@ def collect_command_layers(
 
 
 def iter_command_invocations(
-    command: str,
-    *,
-    env: Mapping[str, str] | None = None,
-    max_depth: int = 8,
+    command: str, *, env: Mapping[str, str] | None = None, max_depth: int = 8
 ) -> list[CommandInvocation]:
     """Return all atomic unwrapped command invocations including nested shell -c payloads."""
     return collect_command_layers(command, env=env, max_depth=max_depth)[0]
@@ -494,3 +478,102 @@ def is_full_test_allowed(command: str = "", env: Mapping[str, str] | None = None
         return is_full_test_allowed_in_env(base_env)
     invocations = iter_command_invocations(command, env=base_env)
     return bool(invocations) and all(inv.is_full_test_allowed for inv in invocations)
+
+
+def _advance_loop_word(st: _LoopState, text: str, start: int, end: int, kind: str) -> bool:
+    """Update command-position loop state on one word event; return True on infinite-loop match."""
+    n, word = len(text), text[start:end]
+    low = word.lower()
+    if kind == "func_body_kw":
+        st.set_pos(True)
+    if st.expect in ("while_cond", "until_cond"):
+        matched = (st.expect == "while_cond" and low in ("true", ":")) or (st.expect == "until_cond" and low == "false")
+        st.set_pos(False)
+        return matched and (end == n or text[end] in _LOOP_COND_FOLLOW)
+    if st.in_env_val:
+        st.in_env_val = end < n and text[end] not in " \t\n\r;|&)"
+        return False
+    if not st.cmd_pos:
+        return False
+    if st.in_time and word in ("-p", "--") and (end == n or text[end] in " \t\n\r;|&(#{"):
+        st.in_time = word == "-p"
+        return False
+    if low in ("while", "until") and end < n and text[end] in " \t\n\r":
+        st.set_pos(False)
+        st.expect = "while_cond" if low == "while" else "until_cond"
+        return False
+    if word in _LOOP_PREFIX_WORDS and (end == n or text[end] in " \t\n\r;|&(#{"):
+        st.in_time, st.in_env_val = (word == "time"), False
+        return False
+    if ENV_VAR_PATTERN.match(word):
+        st.in_time = False
+        st.in_env_val = end < n and text[end] not in " \t\n\r;|&)"
+        return False
+    st.set_pos(False)
+    return False
+
+
+def _scan_loop_text(text: str, pending: deque[str], seen: set[str]) -> bool:
+    """Scan one shell layer event stream in O(N) time for command-position infinite loops."""
+    root_state = _LoopState()
+    states: dict[int, tuple[LexFrame, _LoopState]] = {}
+    frame_stack: list[tuple[LexFrame, _LoopState | None]] = []
+    cur_state: _LoopState | None = root_state
+    for kind, start, end, frame in iter_shell_events(text):
+        if kind == "eof":
+            break
+        if kind.endswith("_open") and kind != "case_pattern_open":
+            if cur_state is not None and not cur_state.in_env_val:
+                cur_state.set_pos(False)
+            frame_stack.append((frame, cur_state))
+            cur_state = states.setdefault(id(frame), (frame, _LoopState()))[1] if frame.kind in _CMD_FRAME_KINDS else None
+            continue
+        if kind == "arith_to_cmdsub":
+            body = text[frame.inner_start : frame.close_start].strip()
+            if body and body not in seen:
+                seen.add(body)
+                pending.append(body)
+            top = frame_stack[-1][0] if frame_stack else None
+            cur_state = None if top is None else states.setdefault(id(top), (top, _LoopState()))[1]
+            continue
+        if kind.endswith("_close") and kind != "case_pattern_close":
+            inner = text[frame.inner_start : frame.close_start]
+            if kind == "arith_close" and frame.started_at_cmd_start and _RE_EMPTY_FOR_ARITH.match(inner):
+                return True
+            if kind == "backtick_close":
+                unescaped = strip_line_continuations(unescape_backtick_body(inner, in_double_quote=frame.in_dquote)).strip()
+                if unescaped and unescaped not in seen:
+                    seen.add(unescaped)
+                    pending.append(unescaped)
+            if frame_stack:
+                _, cur_state = frame_stack.pop()
+            continue
+        if frame.kind not in _CMD_FRAME_KINDS or (frame.kind == "case" and frame.case_phase != "in_body"):
+            continue
+        cur_state = root_state if frame.kind == "root" else states.setdefault(id(frame), (frame, _LoopState()))[1]
+        if kind in ("sep", "pipe", "case_sep", "case_pattern_close"):
+            cur_state.set_pos(True)
+        elif kind == "ws":
+            cur_state.in_env_val = False
+        elif kind == "comment":
+            continue
+        elif kind in ("word", "func_body_kw"):
+            if _advance_loop_word(cur_state, text, start, end, kind):
+                return True
+        elif not cur_state.in_env_val or kind == "case_esac":
+            cur_state.set_pos(False)
+    return False
+
+
+def has_command_pos_loop(command: str) -> bool:
+    """Return True when command contains an unquoted infinite loop at a real command start."""
+    stripped = strip_line_continuations(command)
+    low = stripped.lower()
+    if "`" not in low and "while" not in low and "until" not in low and "for" not in low:
+        return False
+    seen: set[str] = {stripped}
+    pending: deque[str] = deque([stripped])
+    while pending:
+        if _scan_loop_text(pending.popleft(), pending, seen):
+            return True
+    return False
