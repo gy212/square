@@ -78,15 +78,15 @@ def _extract_imported_targets(
             continue
         if not imp.is_from:
             target = _project_prefix(base, known_modules) if base else None
-            if target:
+            if target and (target != mod_name or base == mod_name):
                 targets.add((target, imp.lineno))
             continue
         for alias in imp.names:
             sub = f"{base}.{alias}" if base else alias
             target = _project_prefix(sub, known_modules)
-            if not target and base:
-                target = _project_prefix(base, known_modules)
-            if target:
+            # Only emit a self-edge when the import targets mod_name itself, not an unscanned submodule.
+            is_self = sub == mod_name or (base == mod_name and (not mod_ctx.is_pkg or alias == "*"))
+            if target and (target != mod_name or is_self):
                 targets.add((target, imp.lineno))
     return targets
 
