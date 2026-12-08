@@ -132,7 +132,8 @@ Every feature from the Survey phase is mapped to its assigned milestone.
 │   │   ├── classifier.py          # Command classifier (hash, full test, duplicate)
 │   │   ├── questions.py           # Heuristic questioning generator
 │   │   ├── router.py              # Fast-path vs strict-gate router
-│   │   └── shell_parser.py        # Shared quote-aware shell scanner & wrapper unwrapper
+│   │   ├── shell_lexer.py         # Shared quote-aware shell lexer, splitter, redir & subshell scanner
+│   │   └── shell_parser.py        # Command wrapper unwrapper, interpreter extractor & opt-in parser
 │   ├── adjudication/              # L4: Unanchored independent review
 │   │   ├── __init__.py
 │   │   ├── baseline_modeler.py    # Counterfactual baseline modeler & engine

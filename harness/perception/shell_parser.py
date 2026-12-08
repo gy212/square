@@ -1,4 +1,4 @@
-"""Quote-aware shell scanner, command wrapper unwrapper, and execution opt-in parser."""
+"""Command wrapper unwrapper, interpreter extractor, and execution opt-in parser."""
 
 from __future__ import annotations
 
@@ -7,11 +7,54 @@ from dataclasses import dataclass
 import os
 from pathlib import Path
 import re
-import shlex
 
-from harness.perception.router import TieredRouter
+from harness.perception.shell_lexer import (
+    advance_shell_quote,
+    extract_subshells,
+    has_unclosed_quote,
+    mask_quoted_literals,
+    scan_stage_redirections,
+    split_compound_command,
+    split_sub_commands,
+    tokenize_shell,
+)
+
+__all__ = [
+    "CommandInvocation",
+    "ENV_VAR_PATTERN",
+    "FULL_TEST_ALLOW_ENV",
+    "NODE_EXEC_RUNNERS",
+    "PACKAGE_RUNNERS",
+    "RE_ATTACHED_REDIR",
+    "RE_SELF_CONTAINED_REDIR",
+    "RE_STANDALONE_REDIR",
+    "SHELL_EXECUTABLES",
+    "UnwrappedCommand",
+    "advance_shell_quote",
+    "collect_command_layers",
+    "extract_python_inline_code",
+    "extract_python_module",
+    "extract_shell_c_payload",
+    "extract_subshells",
+    "filter_redirections",
+    "has_unclosed_quote",
+    "is_full_test_allowed",
+    "is_full_test_allowed_in_env",
+    "is_python_executable",
+    "iter_command_invocations",
+    "mask_quoted_literals",
+    "normalize_executable_name",
+    "scan_stage_redirections",
+    "split_compound_command",
+    "split_sub_commands",
+    "tokenize_shell",
+    "unwrap_command_tokens",
+]
 
 ENV_VAR_PATTERN: re.Pattern[str] = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$", re.DOTALL)
+RE_SELF_CONTAINED_REDIR: re.Pattern[str] = re.compile(r"^[0-9]*(?:>&|<&)[0-9\-]+$")
+RE_STANDALONE_REDIR: re.Pattern[str] = re.compile(r"^(?:[0-9]*(?:>>|>&|>\||>|<<<|<<-|<<|<>|<)|&>>|&>)$")
+RE_ATTACHED_REDIR: re.Pattern[str] = re.compile(r"^(?:[0-9]*(?:>>|>&|>\||>|<<<|<<-|<<|<>|<&|<)|&>>|&>)\S+")
 FULL_TEST_ALLOW_ENV: str = "SQUARE_ALLOW_FULL_TEST"
 _FULL_TEST_TRUTHY: frozenset[str] = frozenset({"1", "true"})
 
@@ -19,12 +62,6 @@ SHELL_EXECUTABLES: frozenset[str] = frozenset({"bash", "sh", "zsh", "dash", "ksh
 PACKAGE_RUNNERS: frozenset[str] = frozenset({"uv", "poetry", "pdm", "pipenv"})
 NODE_EXEC_RUNNERS: frozenset[str] = frozenset({"npx", "pnpx", "bunx"})
 _PYTHON_BIN_RE: re.Pattern[str] = re.compile(r"^(?:py|python(?:\d+(?:\.\d+)*)?)$")
-
-RE_SELF_CONTAINED_REDIR: re.Pattern[str] = re.compile(r"^[0-9]*(?:>&|<&)[0-9\-]+$")
-RE_STANDALONE_REDIR: re.Pattern[str] = re.compile(r"^(?:[0-9]*(?:>>|>&|>\||>|<<<|<<-|<<|<>|<)|&>>|&>)$")
-RE_ATTACHED_REDIR: re.Pattern[str] = re.compile(r"^(?:[0-9]*(?:>>|>&|>\||>|<<<|<<-|<<|<>|<&|<)|&>>|&>)\S+")
-_RE_FD_DUP_TARGET: re.Pattern[str] = re.compile(r"^(?:[0-9]+-?|-)$")
-_REDIR_OPS: tuple[str, ...] = ("<<<", "<<-", "&>>", "&>", ">&", ">>", ">|", "<<", "<&", "<>")
 
 _ENV_VALUE_OPTS: frozenset[str] = frozenset(
     {"-C", "--chdir", "-P", "-a", "--argv0", "--block-signal", "--default-signal", "--ignore-signal"}
@@ -93,180 +130,6 @@ def is_python_executable(token: str) -> bool:
     return bool(_PYTHON_BIN_RE.match(normalize_executable_name(token)))
 
 
-def tokenize_shell(cmd_str: str) -> list[str]:
-    """Tokenize a shell command string safely with POSIX comment stripping."""
-    try:
-        return shlex.split(cmd_str, comments=True)
-    except ValueError:
-        clean_lines = [line.split("#", 1)[0] for line in cmd_str.splitlines()]
-        return " ".join(clean_lines).split()
-
-
-def advance_shell_quote(text: str, pos: int, quote: str) -> tuple[int, str] | None:
-    """Advance past one quoted or backslash-escaped unit; return None for unquoted char."""
-    ch = text[pos]
-    if quote == "'":
-        return pos + 1, ("" if ch == "'" else "'")
-    if quote in ('"', "$'"):
-        if ch == "\\" and pos + 1 < len(text):
-            return pos + 2, quote
-        end_ch = '"' if quote == '"' else "'"
-        return pos + 1, ("" if ch == end_ch else quote)
-    if ch == "\\" and pos + 1 < len(text):
-        return pos + 2, ""
-    if ch == "$" and pos + 1 < len(text) and text[pos + 1] == "'":
-        return pos + 2, "$'"
-    if ch in ("'", '"'):
-        return pos + 1, ch
-    return None
-
-
-def _blank_preserving_newlines(text: str) -> str:
-    """Replace non-newline characters with spaces while keeping line breaks intact."""
-    return "".join(ch if ch in ("\n", "\r") else " " for ch in text)
-
-
-def _find_unescaped_backtick_end(text: str, start: int) -> int | None:
-    """Find index of closing backtick taking escaped backticks into account."""
-    pos = start
-    while pos < len(text):
-        end_pos = text.find("`", pos)
-        if end_pos == -1:
-            return None
-        slashes = 0
-        back = end_pos - 1
-        while back >= start and text[back] == "\\":
-            slashes += 1
-            back -= 1
-        if slashes % 2 == 0:
-            return end_pos
-        pos = end_pos + 1
-    return None
-
-
-def _find_balanced_close(text: str, start: int, open_ch: str, close_ch: str) -> int | None:
-    """Find matching close delimiter from start while respecting shell quotes."""
-    depth, pos, quote = 1, start, ""
-    while pos < len(text):
-        step = advance_shell_quote(text, pos, quote)
-        if step is not None:
-            pos, quote = step
-            continue
-        if text[pos] == open_ch:
-            depth += 1
-        elif text[pos] == close_ch:
-            depth -= 1
-            if depth == 0:
-                return pos
-        pos += 1
-    return None
-
-
-def mask_quoted_literals(command: str) -> str:
-    """Mask single- and double-quoted string literals and shell comments outside subshells."""
-    if not command:
-        return ""
-    n, pos, quote, out = len(command), 0, "", []
-    while pos < n:
-        ch = command[pos]
-        if quote == '"':
-            if ch == "$" and pos + 1 < n and command[pos + 1] == "(":
-                end_pos = _find_balanced_close(command, pos + 2, "(", ")")
-                if end_pos is not None:
-                    out.append("$(" + mask_quoted_literals(command[pos + 2 : end_pos]) + ")")
-                    pos = end_pos + 1
-                    continue
-            if ch == "`":
-                end_pos = _find_unescaped_backtick_end(command, pos + 1)
-                if end_pos is not None:
-                    out.append("`" + mask_quoted_literals(command[pos + 1 : end_pos].replace(r"\`", "`")) + "`")
-                    pos = end_pos + 1
-                    continue
-        step = advance_shell_quote(command, pos, quote)
-        if step is not None:
-            next_pos, next_quote = step
-            if (not quote and next_quote) or (quote and not next_quote):
-                out.append(command[pos:next_pos])
-            else:
-                out.append(_blank_preserving_newlines(command[pos:next_pos]))
-            pos, quote = next_pos, next_quote
-            continue
-        if ch == "#" and (pos == 0 or command[pos - 1] in " \t\n\r;&|()"):
-            end_line = command.find("\n", pos)
-            tail = command[pos:] if end_line == -1 else command[pos:end_line]
-            out.append(_blank_preserving_newlines(tail))
-            if end_line == -1:
-                break
-            pos = end_line
-            continue
-        out.append(ch)
-        pos += 1
-    return "".join(out)
-
-
-def _consume_redir_word(stage: str, pos: int) -> tuple[int, str, bool]:
-    """Consume one shell operand from pos; return (end_pos, raw_word, had_quotes)."""
-    n, k = len(stage), pos
-    while k < n and stage[k] in " \t":
-        k += 1
-    if k >= n or stage[k] in ";&|#\r\n)" or (stage[k] in (">", "<") and stage[k : k + 2] not in (">(", "<(")):
-        return k, "", False
-    start, quote, had_quotes = k, "", False
-    while k < n:
-        if not quote and (
-            stage[k] in " \t;&|#\r\n)"
-            or (stage[k] in (">", "<") and not (k == start and stage[k : k + 2] in (">(", "<(")))
-        ):
-            break
-        step = advance_shell_quote(stage, k, quote)
-        if step is not None:
-            had_quotes = True
-            k, quote = step
-            continue
-        k += 1
-    return k, stage[start:k], had_quotes
-
-
-def scan_stage_redirections(stage: str) -> tuple[bool, str]:
-    """Scan raw stage outside quotes for stdout file redirections and strip unquoted redirs."""
-    n, i, quote, has_stdout_file = len(stage), 0, "", False
-    out: list[str] = []
-    while i < n:
-        step = advance_shell_quote(stage, i, quote)
-        if step is not None:
-            next_i, quote = step
-            out.append(stage[i:next_i])
-            i = next_i
-            continue
-        ch = stage[i]
-        if ch == "#" and (i == 0 or stage[i - 1] in " \t"):
-            break
-        is_amp_redir = ch == "&" and stage[i : i + 2] == "&>"
-        is_angle_redir = ch in (">", "<") and stage[i : i + 2] not in (">(", "<(")
-        if is_amp_redir or is_angle_redir:
-            fd_start = i
-            while is_angle_redir and fd_start > 0 and stage[fd_start - 1].isdigit():
-                fd_start -= 1
-            fd_ok = is_angle_redir and fd_start < i and (fd_start == 0 or stage[fd_start - 1] in " \t;&|()")
-            fd_str = stage[fd_start:i] if fd_ok else ""
-            op = next((p for p in _REDIR_OPS if stage.startswith(p, i)), ch)
-            end_pos, word, had_quotes = _consume_redir_word(stage, i + len(op))
-            if word:
-                if fd_str:
-                    del out[-len(fd_str) :]
-                is_fd_dup = op == ">&" and not had_quotes and bool(_RE_FD_DUP_TARGET.match(word))
-                if is_amp_redir or (
-                    ch == ">" and not is_fd_dup and fd_str in ("", "1") and (op != ">&" or not fd_str)
-                ):
-                    has_stdout_file = True
-                out.append(" ")
-                i = end_pos
-                continue
-        out.append(ch)
-        i += 1
-    return has_stdout_file, "".join(out)
-
-
 def filter_redirections(args: Sequence[str]) -> list[str]:
     """Filter out shell redirection operators and their target file operands."""
     filtered: list[str] = []
@@ -281,76 +144,6 @@ def filter_redirections(args: Sequence[str]) -> list[str]:
             filtered.append(arg)
             idx += 1
     return filtered
-
-
-def _record_subshell(results: list[str], inner: str, *, unescape_backtick: bool = False) -> None:
-    """Append non-empty extracted subshell expression and its recursive children."""
-    cleaned = inner.strip()
-    if not cleaned:
-        return
-    results.append(cleaned)
-    target = cleaned.replace(r"\`", "`") if unescape_backtick else cleaned
-    if target != cleaned:
-        results.append(target)
-    results.extend(extract_subshells(target))
-
-
-def _extract_subshells_quoted_aware(text: str) -> list[str]:
-    """Extract subshells $(...), <(...), >(...), (...), {...}, and backticks respecting quotes."""
-    results, n, pos, quote = [], len(text), 0, ""
-    while pos < n:
-        ch = text[pos]
-        if quote != '"':
-            step = advance_shell_quote(text, pos, quote)
-            if step is not None:
-                pos, quote = step
-                continue
-            if ch in ("(", "{") and (ch != "{" or pos == 0 or text[pos - 1] in " \t;&|\r\n("):
-                end_pos = _find_balanced_close(text, pos + 1, ch, ")" if ch == "(" else "}")
-                if end_pos is not None:
-                    inner = text[pos + 1 : end_pos].strip()
-                    _record_subshell(results, inner.rstrip(";") if ch == "{" else inner)
-                    pos = end_pos + 1
-                    continue
-        elif ch == "\\" and pos + 1 < n:
-            pos += 2
-            continue
-        elif ch == '"':
-            quote = ""
-            pos += 1
-            continue
-        if ch == "$" and pos + 1 < n and text[pos + 1] == "(":
-            end_pos = _find_balanced_close(text, pos + 2, "(", ")")
-            if end_pos is not None:
-                _record_subshell(results, text[pos + 2 : end_pos])
-                pos = end_pos + 1
-                continue
-        if ch == "`":
-            end_pos = _find_unescaped_backtick_end(text, pos + 1)
-            if end_pos is not None:
-                _record_subshell(results, text[pos + 1 : end_pos], unescape_backtick=True)
-                pos = end_pos + 1
-                continue
-        pos += 1
-    return results
-
-
-def extract_subshells(cmd_str: str) -> list[str]:
-    """Extract command expressions from unsingle-quoted subshells, groups, and backticks."""
-    if not any(ch in cmd_str for ch in ("(", "{", "`")):
-        return []
-    target = cmd_str.strip()
-    return list(dict.fromkeys(item for item in _extract_subshells_quoted_aware(cmd_str) if item != target))
-
-
-def split_sub_commands(cmd_str: str) -> list[str]:
-    """Split compound shell commands and extract nested subshell command segments."""
-    parts = TieredRouter.split_compound_command(cmd_str)
-    subshells = extract_subshells(cmd_str)
-    expanded: list[str] = []
-    for sub in subshells:
-        expanded.extend(TieredRouter.split_compound_command(sub))
-    return list(dict.fromkeys(parts + subshells + expanded))
 
 
 def _skip_opts(tokens: Sequence[str], start: int, value_opts: frozenset[str]) -> list[str]:
