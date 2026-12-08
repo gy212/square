@@ -33,8 +33,19 @@ except ImportError:
     msvcrt = None  # type: ignore[assignment]
 
 _logger = logging.getLogger(__name__)
-_DEFAULT_SESSION_DIR = Path.home() / ".cache" / "square" / "hook_sessions"
-SESSION_DIR = _DEFAULT_SESSION_DIR
+
+
+def _resolve_default_session_dir() -> Path | None:
+    """Resolve default hook session directory under HOME, returning None when unavailable."""
+    try:
+        return Path.home() / ".cache" / "square" / "hook_sessions"
+    except RuntimeError as err:
+        _logger.debug("Home directory unavailable for hook sessions: %s", err)
+        return None
+
+
+_DEFAULT_SESSION_DIR: Path | None = _resolve_default_session_dir()
+SESSION_DIR: Path | None = _DEFAULT_SESSION_DIR
 MAX_SESSION_HISTORY = 20
 
 SOURCE_EXTENSIONS: frozenset[str] = frozenset({
@@ -165,14 +176,11 @@ _LOCK_REGISTRY_GUARD = threading.Lock()
 _SESSION_LOCKS: dict[Path, _SessionLockState] = {}
 
 
-def _get_session_dir() -> Path:
+def _get_session_dir() -> Path | None:
     """Return active session directory, honoring monkeypatches and dynamic HOME."""
     if SESSION_DIR != _DEFAULT_SESSION_DIR:
         return SESSION_DIR
-    try:
-        return Path.home() / ".cache" / "square" / "hook_sessions"
-    except RuntimeError:
-        return SESSION_DIR
+    return _resolve_default_session_dir()
 
 
 def _is_valid_session_id(session_id: str) -> bool:
@@ -261,6 +269,9 @@ def session_lock(session_id: str) -> Iterator[None]:
         yield
         return
     session_dir = _get_session_dir()
+    if session_dir is None:
+        yield
+        return
     lock_path = session_dir / f"{session_id}.json.lock"
     state = _get_lock_state(lock_path)
     with state.rlock:
@@ -449,6 +460,8 @@ def load_session_state(
     if not _is_valid_session_id(session_id):
         return [], None, None
     session_dir = _get_session_dir()
+    if session_dir is None:
+        return [], None, None
     with session_lock(session_id):
         if not _ensure_safe_session_dir(session_dir):
             return [], None, None
@@ -513,6 +526,12 @@ def save_session_history(
             action="write",
         )
     session_dir = _get_session_dir()
+    if session_dir is None:
+        raise AtomicIOError(
+            "Hook session directory is unavailable without a home directory.",
+            target_path="~/.cache/square/hook_sessions",
+            action="write",
+        )
     with session_lock(session_id):
         if not _ensure_safe_session_dir(session_dir):
             raise AtomicIOError(

@@ -95,10 +95,30 @@ class TestAgentHooksAndCliHook:
     def test_cli_hook_antigravity_ask_and_explicit_config_path(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
     ) -> None:
-        allow_payload = json.dumps({"agent_action_name": "pre_run_command", "tool_info": {"command_line": "pytest tests/unit/test_cli.py -k help"}, "cwd": str(tmp_path)})
+        monkeypatch.setattr(hook_session, "SESSION_DIR", tmp_path / "hook_sessions")
+        allow_payload = json.dumps({
+            "toolCall": {
+                "name": "run_command",
+                "args": {"CommandLine": "pytest tests/unit/test_cli.py -k help"},
+            },
+            "cwd": str(tmp_path),
+        })
         monkeypatch.setattr(sys, "stdin", io.StringIO(allow_payload))
         assert main(["hook", "--agent", "antigravity"]) == 0
         assert json.loads(capsys.readouterr().out) == {"decision": "ask"}
+
+        deny_payload = json.dumps({
+            "toolCall": {
+                "name": "run_command",
+                "args": {"CommandLine": "md5sum a.py"},
+            },
+            "cwd": str(tmp_path),
+        })
+        monkeypatch.setattr(sys, "stdin", io.StringIO(deny_payload))
+        assert main(["hook", "--agent", "antigravity"]) == 0
+        deny_out = json.loads(capsys.readouterr().out)
+        assert deny_out["decision"] == "deny"
+        assert deny_out["reason"]
 
         cfg_dir = tmp_path / "trusted_cfg"
         cfg_dir.mkdir()

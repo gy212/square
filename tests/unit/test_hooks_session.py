@@ -387,49 +387,161 @@ class TestHookSessionRuntimeHardening:
         proc_env["HOME"] = str(proc_home)
         proc_env["PYTHONPATH"] = str(_REPO_ROOT)
         proc_sid = "proc_concurrent_sess"
+        num_procs = 6
 
-        procs = [
-            subprocess.Popen(
+        def _proc_worker(idx: int) -> subprocess.CompletedProcess[str]:
+            payload = json.dumps({
+                "conversationId": proc_sid,
+                "cwd": str(work),
+                "toolCall": {
+                    "name": "run_command",
+                    "args": {"CommandLine": f"pytest tests/unit/test_p{idx}.py"},
+                },
+            })
+            return subprocess.run(
                 [sys.executable, "-m", "harness.cli.entrypoint", "hook", "--agent", "antigravity"],
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
+                input=payload,
                 text=True,
+                capture_output=True,
                 cwd=str(work),
                 env=proc_env,
+                check=False,
+                timeout=30,
             )
-            for _ in range(4)
-        ]
-        try:
-            outputs: list[tuple[int, str, str]] = []
-            for idx, proc in enumerate(procs):
-                payload = json.dumps({
-                    "conversationId": proc_sid,
-                    "cwd": str(work),
-                    "toolCall": {
-                        "name": "run_command",
-                        "args": {"CommandLine": f"pytest tests/unit/test_p{idx}.py"},
-                    },
-                })
-                stdout, stderr = proc.communicate(payload, timeout=15)
-                outputs.append((proc.returncode, stdout, stderr))
-        finally:
-            for proc in procs:
-                if proc.poll() is None:
-                    proc.kill()
-                    proc.wait(timeout=5)
 
-        for code, stdout, stderr in outputs:
-            assert code == 0
-            assert stderr == ""
-            assert json.loads(stdout) == {"decision": "ask"}
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            proc_results = list(pool.map(_proc_worker, range(num_procs)))
+
+        for proc in proc_results:
+            assert proc.returncode == 0
+            assert proc.stderr == ""
+            assert json.loads(proc.stdout) == {"decision": "ask"}
 
         proc_file = proc_home / ".cache" / "square" / "hook_sessions" / f"{proc_sid}.json"
         saved_proc = json.loads(proc_file.read_text(encoding="utf-8"))
-        assert len(saved_proc["history"]) == 4
+        assert len(saved_proc["history"]) == num_procs
         assert set(saved_proc["history"]) == {
-            f"pytest tests/unit/test_p{i}.py" for i in range(4)
+            f"pytest tests/unit/test_p{i}.py" for i in range(num_procs)
         }
+        assert stat.S_IMODE(proc_file.stat().st_mode) == 0o600
+
+    def test_missing_home_import_and_runtime_degrade_gracefully(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        work = tmp_path / "work"
+        work.mkdir()
+        (work / "a.py").write_text("x = 1\n", encoding="utf-8")
+
+        probe_script = "\n".join([
+            "import io, json, sys",
+            "from pathlib import Path",
+            "Path.home = classmethod(lambda cls: (_ for _ in ()).throw(RuntimeError('no home')))",
+            "import harness.cli.entrypoint as entry",
+            "from harness.cli import hook_session",
+            "from harness.cli.hooks import evaluate_hook_stdin",
+            "assert hook_session.SESSION_DIR is None",
+            "cwd = sys.argv[1]",
+            "agy = evaluate_hook_stdin({'conversationId': 'nh_agy', 'cwd': cwd, 'toolCall': {'name': 'run_command', 'args': {'CommandLine': 'pytest a.py'}}}, agent='antigravity')",
+            "claude = evaluate_hook_stdin({'session_id': 'nh_claude', 'cwd': cwd, 'hook_event_name': 'PreToolUse', 'tool_name': 'Bash', 'tool_input': {'command': 'pytest a.py'}}, agent='claude')",
+            "codex = evaluate_hook_stdin({'sessionId': 'nh_codex', 'cwd': cwd, 'command': 'pytest a.py'}, agent='codex')",
+            "write_ok = evaluate_hook_stdin({'conversationId': 'nh_agy', 'cwd': cwd, 'toolCall': {'name': 'edit_file', 'args': {'TargetFile': 'a.py'}}}, agent='antigravity')",
+            "deny_out = evaluate_hook_stdin({'conversationId': 'nh_agy', 'cwd': cwd, 'toolCall': {'name': 'run_command', 'args': {'CommandLine': 'md5sum a.py'}}}, agent='antigravity')",
+            "sys.stdin = io.StringIO(json.dumps({'conversationId': 'nh_cli', 'cwd': cwd, 'toolCall': {'name': 'run_command', 'args': {'CommandLine': 'pytest a.py'}}}))",
+            "cli_buf = io.StringIO()",
+            "orig_stdout = sys.stdout",
+            "sys.stdout = cli_buf",
+            "rc = entry.main(['hook', '--agent', 'antigravity'])",
+            "sys.stdout = orig_stdout",
+            "print(json.dumps({'agy': agy, 'claude': claude, 'codex': codex, 'write_ok': write_ok, 'deny_out': deny_out, 'rc': rc, 'cli_out': json.loads(cli_buf.getvalue())}))",
+        ])
+        env = os.environ.copy()
+        env["PYTHONPATH"] = str(_REPO_ROOT)
+        env.pop("HOME", None)
+        proc = subprocess.run(
+            [sys.executable, "-c", probe_script, str(work)],
+            text=True,
+            capture_output=True,
+            cwd=str(work),
+            env=env,
+            check=False,
+            timeout=15,
+        )
+        assert proc.returncode == 0, proc.stderr
+        assert proc.stderr == ""
+        out = json.loads(proc.stdout)
+        assert out["agy"] == {"decision": "ask"}
+        assert out["claude"] == {}
+        assert out["codex"] == {"allow": True, "action": "proceed"}
+        assert out["write_ok"] == {"decision": "ask"}
+        assert out["deny_out"]["decision"] == "deny"
+        assert out["rc"] == 0
+        assert out["cli_out"] == {"decision": "ask"}
+
+        def _broken_home(cls: type[Path]) -> Path:
+            raise RuntimeError("no home")
+
+        monkeypatch.setattr(Path, "home", classmethod(_broken_home))
+        assert hook_session.load_session_history("runtime_no_home", cwd=str(work)) == []
+        with pytest.raises(AtomicIOError):
+            hook_session.save_session_history("runtime_no_home", ["pytest a.py"])
+        assert evaluate_hook_stdin(
+            {
+                "conversationId": "runtime_no_home",
+                "cwd": str(work),
+                "toolCall": {"name": "run_command", "args": {"CommandLine": "pytest a.py"}},
+            },
+            agent="antigravity",
+        ) == {"decision": "ask"}
+
+    def test_lock_symlink_not_followed_and_sentinel_untouched(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        sess_dir = tmp_path / "lock_guard_sessions"
+        sess_dir.mkdir(mode=0o700)
+        monkeypatch.setattr(hook_session, "SESSION_DIR", sess_dir)
+
+        work = tmp_path / "work"
+        work.mkdir()
+        (work / "a.py").write_text("x = 1\n", encoding="utf-8")
+
+        outside_sentinel = tmp_path / "outside_sentinel.txt"
+        outside_sentinel.write_text("SENTINEL_INTACT", encoding="utf-8")
+        os.chmod(outside_sentinel, 0o644)
+        sentinel_before = outside_sentinel.stat()
+
+        sid = "symlink_lock_sess"
+        lock_link = sess_dir / f"{sid}.json.lock"
+        lock_link.symlink_to(outside_sentinel)
+
+        dangling_target = tmp_path / "dangling_target.txt"
+        dangling_sid = "dangling_lock_sess"
+        dangling_link = sess_dir / f"{dangling_sid}.json.lock"
+        dangling_link.symlink_to(dangling_target)
+
+        assert evaluate_hook_stdin(
+            {
+                "conversationId": sid,
+                "cwd": str(work),
+                "toolCall": {"name": "run_command", "args": {"CommandLine": "pytest a.py"}},
+            },
+            agent="antigravity",
+        ) == {"decision": "ask"}
+        assert evaluate_hook_stdin(
+            {
+                "conversationId": dangling_sid,
+                "cwd": str(work),
+                "toolCall": {"name": "run_command", "args": {"CommandLine": "pytest a.py"}},
+            },
+            agent="antigravity",
+        ) == {"decision": "ask"}
+
+        assert outside_sentinel.read_text(encoding="utf-8") == "SENTINEL_INTACT"
+        sentinel_after = outside_sentinel.stat()
+        assert stat.S_IMODE(sentinel_after.st_mode) == 0o644
+        assert sentinel_after.st_mtime_ns == sentinel_before.st_mtime_ns
+        assert lock_link.is_symlink()
+        assert not dangling_target.exists()
+        assert dangling_link.is_symlink()
 
     def test_skip_workspace_scan_without_history_and_invalidate_on_config_fixtures(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
