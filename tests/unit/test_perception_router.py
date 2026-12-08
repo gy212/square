@@ -379,12 +379,12 @@ class TestShellParser:
         assert "pytest" in extract_subshells("echo $(( $(pytest) ))")
 
         deep_parens = "(" * 1500 + "pytest" + ")" * 1500
-        assert isinstance(extract_subshells(deep_parens), list)
+        assert extract_subshells(deep_parens) == ["pytest"]
 
         deep_cmd_sub = '"' + "$(" * 1500 + "while true" + ")" * 1500 + '"'
         deep_alt_sub = '"$(' * 1500 + "while true" + ')"' * 1500
-        assert isinstance(mask_quoted_literals(deep_cmd_sub), str)
-        assert isinstance(mask_quoted_literals(deep_alt_sub), str)
+        assert "while true" in mask_quoted_literals(deep_cmd_sub)
+        assert "while true" in mask_quoted_literals(deep_alt_sub)
 
         masked_escaped = mask_quoted_literals(r"rg while\ true harness/")
         assert "while true" not in masked_escaped

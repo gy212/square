@@ -8,9 +8,9 @@ from typing import Sequence
 from harness.config.schema import GateConfig
 from harness.foundation.types import ExecutionContext, GateStatus, InterceptResult
 from harness.perception.shell_lexer import (
-    advance_shell_quote,
-    skip_word_start_comment,
+    has_unsafe_shell_syntax,
     split_compound_command,
+    strip_line_continuations,
     tokenize_shell,
 )
 
@@ -100,35 +100,12 @@ class TieredRouter:
 
     @staticmethod
     def _has_unsafe_shell_syntax(cmd: str) -> bool:
-        """Return True when cmd has unquoted redirections, command substitutions, or unclosed quotes."""
-        n, pos, quote, just_escaped = len(cmd), 0, "", False
-        while pos < n:
-            comment_end = skip_word_start_comment(cmd, pos, quote, just_escaped=just_escaped)
-            if comment_end is not None:
-                pos = comment_end
-                just_escaped = False
-                continue
-            ch = cmd[pos]
-            if quote in ("", '"'):
-                if ch == "`" or (ch == "$" and pos + 1 < n and cmd[pos + 1] == "("):
-                    return True
-                if quote == "" and ch in (">", "<"):
-                    return True
-            step = advance_shell_quote(cmd, pos, quote)
-            if step is not None:
-                next_pos, next_quote = step
-                just_escaped = quote == "" and ch == "\\" and next_quote == ""
-                pos, quote = next_pos, next_quote
-                continue
-            if quote == "" and ch == "\\" and pos + 1 == n:
-                return True
-            just_escaped = False
-            pos += 1
-        return quote != ""
+        """Return True when cmd has unquoted redirections, command substitutions, or unclosed syntax."""
+        return has_unsafe_shell_syntax(cmd)
 
     def _is_single_fast_path_command(self, cmd: str) -> bool:
         """Return True if a single atomic command is a formatting or doc-viewing utility."""
-        stripped = cmd.strip()
+        stripped = strip_line_continuations(cmd).strip()
         if not stripped or self._has_unsafe_shell_syntax(stripped):
             return False
         clean = stripped.lower()
