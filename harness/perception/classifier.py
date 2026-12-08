@@ -78,7 +78,7 @@ _HASHLIB_FALLBACK_RE: re.Pattern[str] = re.compile(
 )
 
 RE_INFINITE_LOOP: re.Pattern[str] = re.compile(
-    r"(?:\bwhile\s+(?:true\b|:(?=[;\s]|$))|\buntil\s+false\b|\bfor\s*\(\(\s*;\s*;\s*\)\))",
+    r"(?:\bwhile\s+(?:true\b|:(?=[;\s&|]|$))|\buntil\s+false\b|\bfor\s*\(\(\s*;\s*;\s*\)\))",
     re.IGNORECASE,
 )
 _LOOP_PREFIX_TOKENS: frozenset[str] = frozenset(

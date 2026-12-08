@@ -8,7 +8,7 @@ import shlex
 
 from harness.perception.shell_subshell import (
     COMMENT_PRECEDING_CHARS,
-    extract_subshells,
+    LexFrame,
     iter_shell_events,
     mask_quoted_literals,
     strip_line_continuations,
@@ -16,13 +16,11 @@ from harness.perception.shell_subshell import (
 )
 
 __all__ = [
-    "advance_shell_quote",
     "extract_subshells",
     "has_unclosed_quote",
     "has_unsafe_shell_syntax",
     "mask_quoted_literals",
     "scan_stage_redirections",
-    "skip_word_start_comment",
     "split_compound_command",
     "split_sub_commands",
     "strip_line_continuations",
@@ -38,41 +36,7 @@ _HEX_CHARS: frozenset[str] = frozenset("0123456789abcdefABCDEF")
 _OCT_CHARS: frozenset[str] = frozenset("01234567")
 _RE_FD_DUP_TARGET: re.Pattern[str] = re.compile(r"^(?:[0-9]+-?|-)$")
 _REDIR_OPS: tuple[str, ...] = ("<<<", "<<-", "&>>", "&>", ">&", ">>", ">|", "<<", "<&", "<>")
-
-
-def advance_shell_quote(text: str, pos: int, quote: str) -> tuple[int, str] | None:
-    """Advance past one quoted or backslash-escaped unit; return None for unquoted char."""
-    ch = text[pos]
-    if quote == "'":
-        return pos + 1, ("" if ch == "'" else "'")
-    if quote in ('"', "$'"):
-        if ch == "\\" and pos + 1 < len(text):
-            return pos + 2, quote
-        end_ch = '"' if quote == '"' else "'"
-        return pos + 1, ("" if ch == end_ch else quote)
-    if ch == "\\" and pos + 1 < len(text):
-        return pos + 2, ""
-    if ch == "$" and pos + 1 < len(text):
-        nxt = text[pos + 1]
-        if nxt == "'":
-            return pos + 2, "$'"
-        if nxt == '"':
-            return pos + 2, '"'
-    if ch in ("'", '"'):
-        return pos + 1, ch
-    return None
-
-
-def skip_word_start_comment(
-    text: str, pos: int, quote: str, *, just_escaped: bool = False
-) -> int | None:
-    """Return index of trailing newline (or end-of-text) when pos begins a word-start '#' comment."""
-    if quote != "" or just_escaped or text[pos] != "#":
-        return None
-    if pos > 0 and text[pos - 1] not in COMMENT_PRECEDING_CHARS:
-        return None
-    end_line = text.find("\n", pos)
-    return len(text) if end_line == -1 else end_line
+_SUBSHELL_CMD_START_CHARS: frozenset[str] = frozenset({"", ";", "&", "|", "\n", "\r", "(", "{"})
 
 
 def has_unclosed_quote(command: str) -> bool:
@@ -322,6 +286,100 @@ def scan_stage_redirections(stage: str) -> tuple[bool, str]:
                     continue
         out.append(stripped[start:end])
     return has_stdout_file, "".join(out)
+
+
+def _subshell_placeholder(kind: str, buf: list[str]) -> str:
+    """Return O(1) parent-frame placeholder for an omitted nested subshell or substitution."""
+    if kind in ("subshell_open", "brace_group_open"):
+        return " "
+    for chunk in reversed(buf):
+        stripped = chunk.rstrip(" \t")
+        if stripped:
+            return " " if stripped[-1] in _SUBSHELL_CMD_START_CHARS else "$(_)"
+    return " "
+
+
+def _extract_pass_items(
+    text: str, seen: set[str], pending: deque[str]
+) -> list[tuple[int, str]]:
+    """Run one single-pass linear scan collecting own-frame bodies without copying child subshells."""
+    items: list[tuple[int, str]] = []
+    buf_stack: list[tuple[LexFrame, list[str]]] = []
+    for kind, start, end, frame in iter_shell_events(text):
+        if kind == "eof":
+            break
+        if kind in ("cmd_sub_open", "subshell_open", "brace_group_open"):
+            if buf_stack:
+                buf_stack[-1][1].append(_subshell_placeholder(kind, buf_stack[-1][1]))
+            buf_stack.append((frame, []))
+            continue
+        if kind == "arith_open":
+            buf_stack.append((frame, []))
+            continue
+        if kind == "arith_close":
+            _, arith_buf = buf_stack.pop()
+            if buf_stack:
+                buf_stack[-1][1].append("$((")
+                buf_stack[-1][1].extend(arith_buf)
+                buf_stack[-1][1].append("))")
+            continue
+        if kind == "arith_to_cmdsub":
+            orig_frame, arith_buf = buf_stack.pop()
+            if not (frame.child_count == 1 and not frame.has_outer_content):
+                body = "".join(arith_buf).strip()
+                if body and body.strip(";\t \r\n"):
+                    items.append((frame.outer_start, body))
+            if buf_stack:
+                buf_stack[-1][1].append(_subshell_placeholder("cmd_sub_open", buf_stack[-1][1]))
+            buf_stack.append((orig_frame, [" "]))
+            continue
+        if kind in ("cmd_sub_close", "subshell_close", "brace_close"):
+            _, own_buf = buf_stack.pop()
+            if frame.child_count == 1 and not frame.has_outer_content:
+                continue
+            body = "".join(own_buf).strip()
+            if frame.kind == "brace_group":
+                body = body.rstrip(";").strip()
+            if body and body.strip(";\t \r\n"):
+                items.append((frame.outer_start, body))
+            continue
+        if kind == "backtick_open":
+            if buf_stack:
+                buf_stack[-1][1].append(_subshell_placeholder("backtick_open", buf_stack[-1][1]))
+            continue
+        if kind == "backtick_close":
+            raw_inner = text[frame.inner_start : frame.close_start].strip()
+            if raw_inner:
+                unescaped = strip_line_continuations(
+                    unescape_backtick_body(raw_inner, in_double_quote=frame.in_dquote)
+                ).strip()
+                if unescaped:
+                    items.append((frame.outer_start, unescaped))
+                    if any(ch in unescaped for ch in ("(", "{", "`")) and unescaped not in seen:
+                        pending.append(unescaped)
+            continue
+        if buf_stack and frame.kind != "backtick":
+            buf_stack[-1][1].append(text[start:end])
+    return items
+
+
+def extract_subshells(cmd_str: str) -> list[str]:
+    """Extract command bodies from subshells, brace groups, and backticks in linear time."""
+    stripped = strip_line_continuations(cmd_str)
+    if not any(ch in stripped for ch in ("(", "{", "`")):
+        return []
+    seen: set[str] = {stripped.strip()}
+    ordered: list[str] = []
+    pending: deque[str] = deque([stripped])
+    while pending:
+        text = pending.popleft()
+        pass_items = _extract_pass_items(text, seen, pending)
+        pass_items.sort(key=lambda item: item[0])
+        for _, item in pass_items:
+            if item not in seen:
+                seen.add(item)
+                ordered.append(item)
+    return ordered
 
 
 def split_sub_commands(cmd_str: str) -> list[str]:

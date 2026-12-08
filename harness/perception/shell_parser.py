@@ -9,7 +9,6 @@ from pathlib import Path
 import re
 
 from harness.perception.shell_lexer import (
-    advance_shell_quote,
     extract_subshells,
     has_unclosed_quote,
     mask_quoted_literals,
@@ -27,7 +26,6 @@ __all__ = [
     "PACKAGE_RUNNERS",
     "SHELL_EXECUTABLES",
     "UnwrappedCommand",
-    "advance_shell_quote",
     "collect_command_layers",
     "extract_python_inline_code",
     "extract_python_module",

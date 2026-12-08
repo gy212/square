@@ -101,6 +101,10 @@ class TestCommandClassifier:
         blocked_cmds = (
             "while true; do pytest; done",
             "while :;do echo loop;done",
+            "while :& do :; done",
+            "while :|true; do :; done",
+            "while :&&true; do :; done",
+            "while :||false; do :; done",
             "until FALSE; do sleep 1; done",
             "for (( ;; )); do sleep 1; done",
             "for((;;)); do :; done",
@@ -133,6 +137,8 @@ class TestCommandClassifier:
             "cat watcher.py",
             'echo "watch"',
             'git commit -m "fix (pytest)"',
+            "while :foo; do :; done",
+            'echo "while :& do :; done"',
         )
         for cmd in allowed_cmds:
             rule, _, _ = classifier.classify(cmd)

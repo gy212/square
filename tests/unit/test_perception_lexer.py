@@ -4,8 +4,10 @@ import time
 
 import pytest
 
+from harness import perception
 from harness.cli.hook_session import is_verification_command
 from harness.foundation.types import ExecutionContext, GateStatus
+from harness.perception import shell_lexer, shell_parser
 from harness.perception.classifier import CommandClassifier, CommandInterceptor
 from harness.perception.router import TieredRouter
 from harness.perception.shell_lexer import (
@@ -14,6 +16,7 @@ from harness.perception.shell_lexer import (
     mask_quoted_literals,
     scan_stage_redirections,
     split_compound_command,
+    split_sub_commands,
     strip_line_continuations,
     tokenize_shell,
 )
@@ -228,3 +231,63 @@ class TestSinglePassExplicitStackLexer:
         elapsed = time.perf_counter() - t0
         assert len(masked) == 10002
         assert elapsed < 0.2, f"unclosed mask exceeded linear time budget: {elapsed:.3f}s"
+
+    def test_nested_nonempty_subshells_and_quoted_cmdsub_linear_time(
+        self, classifier: CommandClassifier
+    ) -> None:
+        """Deeply nested non-empty subshells and \"$(...)\" wrappers execute in O(N) time (<0.5s)."""
+        repros = (
+            ("parens_1000", "(a; " * 1000 + "pytest" + ")" * 1000, "unconstrained_test_run"),
+            ("cmdsub_800", "$(a; " * 800 + "pytest" + ")" * 800, "unconstrained_test_run"),
+            ("brace_800", "{ a; " * 800 + "pytest; " + "} " * 800, "unconstrained_test_run"),
+            ("dquote_cmdsub_1000_ok", '"$(' * 1000 + "echo ok" + ')"' * 1000, None),
+            ("dquote_cmdsub_1000_pytest", '"$(' * 1000 + "pytest" + ')"' * 1000, "unconstrained_test_run"),
+        )
+        for label, cmd, expected_rule in repros:
+            t0 = time.perf_counter()
+            segs = split_sub_commands(cmd)
+            rule, _, _ = classifier.classify(cmd)
+            elapsed = time.perf_counter() - t0
+            assert rule == expected_rule, f"Failed {label}: got {rule}"
+            assert len(segs) <= 6, f"Unexpected slice explosion on {label}: {len(segs)}"
+            assert elapsed < 0.5, f"{label} exceeded linear time budget: {elapsed:.3f}s"
+
+        assert classifier.classify('(pytest -k "$(echo foo)")')[0] is None
+        assert classifier.classify("(pytest -k $(echo foo))")[0] is None
+        assert classifier.classify("(pytest $(echo tests/unit/test_ast.py))")[0] is None
+
+    def test_brace_groups_after_time_function_headers_extglob_case_and_dead_exports(
+        self, classifier: CommandClassifier
+    ) -> None:
+        """time flags, function headers, and extglob case patterns parse cleanly; dead exports removed."""
+        blocked = (
+            ("time -p { pytest; }", "unconstrained_test_run"),
+            ("time -- { pytest; }", "unconstrained_test_run"),
+            ("! time -p { pytest; }", "unconstrained_test_run"),
+            ("time -p { sha256sum README.md; }", "purposeless_hash_check"),
+            ("f() { pytest; }; f", "unconstrained_test_run"),
+            ("f(){ pytest; }; f", "unconstrained_test_run"),
+            ("f () { pytest; }; f", "unconstrained_test_run"),
+            ("function f { pytest; }; f", "unconstrained_test_run"),
+            ("function f() { pytest; }; f", "unconstrained_test_run"),
+            ("f() { sha256sum README.md; }; f", "purposeless_hash_check"),
+            ('shopt -s extglob\necho "$(case a in @(a|b)) pytest ;; esac)"', "unconstrained_test_run"),
+            ('shopt -s extglob\necho "$(case a in *(a|b)) pytest ;; esac)"', "unconstrained_test_run"),
+            ('shopt -s extglob\necho "$(case a in !(b)) pytest ;; esac)"', "unconstrained_test_run"),
+            ('shopt -s extglob\necho "$(case a in ?(a)) sha256sum README.md ;; esac)"', "purposeless_hash_check"),
+            ('shopt -s extglob\necho "$(case a in (@(a|b)) pytest ;; esac)"', "unconstrained_test_run"),
+            ('shopt -s extglob\necho "$(case a in @(a|*(b|c))) pytest ;; esac)"', "unconstrained_test_run"),
+        )
+        for cmd, expected_rule in blocked:
+            assert classifier.classify(cmd)[0] == expected_rule, f"Missed {cmd!r}"
+            if expected_rule == "unconstrained_test_run":
+                assert is_verification_command(cmd) is True
+
+        for safe_cmd in ("echo {pytest}", "echo { a }", "echo { pytest; }", "time -p echo { pytest; }"):
+            assert classifier.classify(safe_cmd)[0] is None
+            assert extract_subshells(safe_cmd) == []
+
+        assert not hasattr(shell_lexer, "advance_shell_quote")
+        assert not hasattr(shell_lexer, "skip_word_start_comment")
+        assert not hasattr(shell_parser, "advance_shell_quote")
+        assert not hasattr(perception, "advance_shell_quote")

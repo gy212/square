@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections import deque
 from collections.abc import Iterator
 from dataclasses import dataclass
 import re
@@ -47,6 +46,8 @@ class LexFrame:
     brace_depth: int = 0
     case_phase: str = ""
     pattern_start: bool = False
+    pattern_paren_depth: int = 0
+    hdr_state: str = ""
     child_count: int = 0
     has_outer_content: bool = False
     close_start: int = 0
@@ -92,12 +93,23 @@ class _ShellScanner:
     def _mark_content(self, frame: LexFrame) -> None:
         frame.at_cmd_start = False
         frame.has_outer_content = True
+        frame.hdr_state = ""
         if frame.kind == "case" and frame.case_phase == "in_pattern":
             frame.pattern_start = False
 
     def _propagate_close(self, closed: LexFrame) -> None:
         parent = self.stack[-1]
         if closed.kind in ("cmd_sub", "subshell", "brace_group", "backtick"):
+            if (
+                closed.kind == "subshell"
+                and parent.hdr_state == "func_parens"
+                and not closed.has_outer_content
+                and closed.child_count == 0
+            ):
+                parent.hdr_state = "func_ready"
+                parent.at_cmd_start = False
+                return
+            parent.hdr_state = ""
             if parent.kind in ("cmd_sub", "subshell", "brace_group", "dquote"):
                 parent.child_count += 1
             parent.at_cmd_start = closed.kind == "brace_group"
@@ -110,6 +122,7 @@ class _ShellScanner:
             if is_pure_sub:
                 parent.child_count += 1
                 parent.at_cmd_start = False
+                parent.hdr_state = ""
             else:
                 self._mark_content(parent)
         elif closed.kind == "case":
@@ -311,7 +324,7 @@ class _ShellScanner:
             return self._emit_one("sep" if ch in "\n\r" else "ws", frame)
         if frame.case_phase == "expect_in":
             if _is_bare_word_at(text, pos, "in", " \t\n\r(#;|&)"):
-                frame.case_phase, frame.pattern_start = "in_pattern", True
+                frame.case_phase, frame.pattern_start, frame.pattern_paren_depth = "in_pattern", True, 0
                 return self._emit_one("word", frame, 2)
             self.stack.pop()
             return None
@@ -324,14 +337,21 @@ class _ShellScanner:
         if frame.pattern_start and ch == "(":
             frame.pattern_start = False
             return self._emit_one("case_pattern_open", frame)
+        if ch == "(":
+            frame.pattern_start = False
+            frame.pattern_paren_depth += 1
+            return self._emit_one("text", frame)
         if ch == ")":
+            if frame.pattern_paren_depth > 0:
+                frame.pattern_paren_depth -= 1
+                return self._emit_one("text", frame)
             frame.case_phase, frame.at_cmd_start = "in_body", True
             return self._emit_one("case_pattern_close", frame)
         frame.pattern_start = False
         opened = self._try_open(frame, allow_single=True, allow_double=True)
         if opened is not None:
             return opened
-        return self._emit_one("text", frame) if ch in ("#", "$", "(") else self._span("word", _RE_CASE_PAT_SPECIAL, frame)
+        return self._emit_one("text", frame) if ch in ("#", "$") else self._span("word", _RE_CASE_PAT_SPECIAL, frame)
 
     def _step_command_delims(
         self, frame: LexFrame, ch: str, prev_escaped: bool
@@ -340,16 +360,17 @@ class _ShellScanner:
         if frame.kind == "case":
             for sep in (";;&", ";;", ";&"):
                 if text.startswith(sep, pos):
-                    frame.case_phase, frame.pattern_start, frame.at_cmd_start = "in_pattern", True, True
+                    frame.case_phase = "in_pattern"
+                    frame.pattern_start, frame.pattern_paren_depth, frame.at_cmd_start = True, 0, True
                     return self._emit_one("case_sep", frame, len(sep))
         if text.startswith(("&&", "||"), pos):
-            frame.at_cmd_start, frame.has_outer_content = True, True
+            frame.at_cmd_start, frame.has_outer_content, frame.hdr_state = True, True, ""
             return self._emit_one("sep", frame, 2)
         if text.startswith("|&", pos) or ch == "|":
-            frame.at_cmd_start, frame.has_outer_content = True, True
+            frame.at_cmd_start, frame.has_outer_content, frame.hdr_state = True, True, ""
             return self._emit_one("pipe", frame, 2 if text.startswith("|&", pos) else 1)
         if ch in (";", "\n", "\r"):
-            frame.at_cmd_start = True
+            frame.at_cmd_start, frame.hdr_state = True, ""
             if ch in ("\n", "\r"):
                 frame.has_outer_content = True
             return self._emit_one("sep", frame)
@@ -357,13 +378,16 @@ class _ShellScanner:
             if text.startswith("&>", pos) or (pos > 0 and text[pos - 1] in (">", "<") and not prev_escaped):
                 self._mark_content(frame)
                 return self._emit_one("redir_op", frame, 2 if text.startswith("&>", pos) else 1)
-            frame.at_cmd_start, frame.has_outer_content = True, True
+            frame.at_cmd_start, frame.has_outer_content, frame.hdr_state = True, True, ""
             return self._emit_one("sep", frame)
         if ch in (">", "<"):
             self._mark_content(frame)
             return self._emit_one("redir_op", frame)
         if ch == "(":
-            frame.at_cmd_start = False
+            prev_hdr = frame.hdr_state
+            self._mark_content(frame)
+            if prev_hdr in ("func_cand", "func_name"):
+                frame.hdr_state = "func_parens"
             return self._push("subshell", 1)
         if ch == ")":
             if frame.kind in ("cmd_sub", "subshell"):
@@ -373,8 +397,9 @@ class _ShellScanner:
                 return None
             self._mark_content(frame)
             return self._emit_one("text", frame)
-        if ch == "{" and frame.at_cmd_start and pos + 1 < n and text[pos + 1] in " \t\r\n":
-            frame.at_cmd_start = False
+        can_open_brace = frame.at_cmd_start or frame.hdr_state in ("func_name", "func_ready")
+        if ch == "{" and can_open_brace and pos + 1 < n and text[pos + 1] in " \t\r\n":
+            frame.at_cmd_start, frame.hdr_state = False, ""
             return self._push("brace_group", 1)
         if ch == "}" and frame.kind == "brace_group" and frame.at_cmd_start and (
             pos + 1 == n or text[pos + 1] in " \t\r\n;&|)}"
@@ -394,14 +419,15 @@ class _ShellScanner:
         prev_escaped = self.just_escaped
         self.just_escaped = False
         if ch == "\\":
-            self.just_escaped = prev_escaped
             return self._emit_backslash("escape", frame)
         if ch in " \t":
             return self._emit_one("ws", frame)
         opened = self._try_open(frame, allow_single=True, allow_double=True)
         if opened is not None:
-            frame.at_cmd_start = False
-            if opened[0] not in ("cmd_sub_open", "backtick_open"):
+            frame.at_cmd_start, frame.hdr_state = False, ""
+            if opened[0] not in ("cmd_sub_open", "backtick_open") and not (
+                opened[0] == "dquote_open" and not opened[3].is_localized
+            ):
                 frame.has_outer_content = True
             return opened
         delim = self._step_command_delims(frame, ch, prev_escaped)
@@ -425,11 +451,30 @@ class _ShellScanner:
                 self.stack.append(child)
                 self.pos = w_end
                 return "word", pos, w_end, child
-            if word in _CMD_PREFIX_KEYWORDS and (w_end == n or text[w_end] in " \t\n\r;|&(#{"):
-                frame.has_outer_content = True
+            if frame.hdr_state == "time_opts" and word in ("-p", "--") and (
+                w_end == n or text[w_end] in " \t\n\r;|&(#{"
+            ):
+                frame.hdr_state = "time_opts" if word == "-p" else ""
                 self.pos = w_end
                 return "word", pos, w_end, frame
+            if word in _CMD_PREFIX_KEYWORDS and (w_end == n or text[w_end] in " \t\n\r;|&(#{"):
+                frame.has_outer_content = True
+                frame.hdr_state = "time_opts" if word == "time" else ""
+                self.pos = w_end
+                return "word", pos, w_end, frame
+            if word == "function" and w_end < n and text[w_end] in " \t":
+                self._mark_content(frame)
+                frame.hdr_state = "func_kw"
+                self.pos = w_end
+                return "word", pos, w_end, frame
+            self._mark_content(frame)
+            frame.hdr_state = "func_cand"
+            self.pos = w_end
+            return "word", pos, w_end, frame
+        prev_hdr = frame.hdr_state
         self._mark_content(frame)
+        if prev_hdr == "func_kw" and (w_end == n or text[w_end] in " \t\n\r("):
+            frame.hdr_state = "func_name"
         self.pos = w_end
         return "word", pos, w_end, frame
 
@@ -521,41 +566,3 @@ def mask_quoted_literals(command: str) -> str:
             cur_out.append(" " + escaped_ch if escaped_ch in ("\n", "\r") else "__")
         else:
             cur_out.append(cur_text[start:end])
-
-
-def extract_subshells(cmd_str: str) -> list[str]:
-    """Extract command bodies from subshells, brace groups, and backticks in linear time."""
-    stripped = strip_line_continuations(cmd_str)
-    if not any(ch in stripped for ch in ("(", "{", "`")):
-        return []
-    seen: set[str] = {stripped.strip()}
-    ordered: list[str] = []
-    pending: deque[str] = deque([stripped])
-    while pending:
-        text = pending.popleft()
-        pass_items: list[tuple[int, str]] = []
-        for kind, _, _, frame in iter_shell_events(text):
-            if kind in ("cmd_sub_close", "subshell_close", "brace_close", "arith_to_cmdsub"):
-                if frame.child_count == 1 and not frame.has_outer_content:
-                    continue
-                body = text[frame.inner_start : frame.close_start].strip()
-                if frame.kind == "brace_group":
-                    body = body.rstrip(";").strip()
-                if body:
-                    pass_items.append((frame.outer_start, body))
-            elif kind == "backtick_close":
-                raw_inner = text[frame.inner_start : frame.close_start].strip()
-                if raw_inner:
-                    unescaped = strip_line_continuations(
-                        unescape_backtick_body(raw_inner, in_double_quote=frame.in_dquote)
-                    ).strip()
-                    if unescaped:
-                        pass_items.append((frame.outer_start, unescaped))
-                        if any(ch in unescaped for ch in ("(", "{", "`")) and unescaped not in seen:
-                            pending.append(unescaped)
-        pass_items.sort(key=lambda item: item[0])
-        for _, item in pass_items:
-            if item not in seen:
-                seen.add(item)
-                ordered.append(item)
-    return ordered
