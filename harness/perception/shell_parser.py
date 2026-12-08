@@ -62,6 +62,7 @@ SHELL_EXECUTABLES: frozenset[str] = frozenset({"bash", "sh", "zsh", "dash", "ksh
 PACKAGE_RUNNERS: frozenset[str] = frozenset({"uv", "poetry", "pdm", "pipenv"})
 NODE_EXEC_RUNNERS: frozenset[str] = frozenset({"npx", "pnpx", "bunx"})
 _PYTHON_BIN_RE: re.Pattern[str] = re.compile(r"^(?:py|python(?:\d+(?:\.\d+)*)?)$")
+_SHELL_PREFIX_KEYWORDS: frozenset[str] = frozenset({"if", "then", "elif", "else", "do", "!"})
 
 _ENV_VALUE_OPTS: frozenset[str] = frozenset(
     {"-C", "--chdir", "-P", "-a", "--argv0", "--block-signal", "--default-signal", "--ignore-signal"}
@@ -72,20 +73,19 @@ _PRE_RUN_VALUE_OPTS: frozenset[str] = frozenset(
 _RUN_VALUE_OPTS: frozenset[str] = frozenset({
     "-w", "--with", "-p", "--python", "--extra", "--group", "--directory",
     "--project", "--env-file", "--with-editable", "--with-requirements", "-C",
+    "--package", "--only-group", "--no-group",
 })
 _NODE_RUNNER_VALUE_OPTS: frozenset[str] = frozenset(
     {"-p", "--package", "-c", "--call", "--shell", "-w", "--workspace", "--cwd", "--userconfig"}
 )
 _TIMEOUT_VALUE_OPTS: frozenset[str] = frozenset({"-k", "--kill-after", "-s", "--signal"})
-_NICE_VALUE_OPTS: frozenset[str] = frozenset({"-n", "--adjustment"})
 _PYTHON_VALUE_OPTS: frozenset[str] = frozenset({"-W", "-X", "--check-hash-based-pycs"})
 _SHELL_VALUE_OPTS: frozenset[str] = frozenset({"-o", "+o", "-O", "+O", "--rcfile", "--init-file"})
-_SIMPLE_WRAPPER_VALUE_OPTS: dict[str, frozenset[str]] = {
-    "npx": _NODE_RUNNER_VALUE_OPTS,
-    "pnpx": _NODE_RUNNER_VALUE_OPTS,
-    "bunx": _NODE_RUNNER_VALUE_OPTS,
-    "nice": _NICE_VALUE_OPTS,
-    "nohup": frozenset(),
+_SIMPLE_WRAPPERS: dict[str, tuple[frozenset[str], str]] = {
+    "nice": (frozenset({"-n", "--adjustment"}), "n"),
+    "nohup": (frozenset(), ""),
+    "exec": (frozenset({"-a"}), "a"),
+    "time": (frozenset({"-f", "--format", "-o", "--output"}), "fo"),
 }
 
 
@@ -146,74 +146,167 @@ def filter_redirections(args: Sequence[str]) -> list[str]:
     return filtered
 
 
-def _skip_opts(tokens: Sequence[str], start: int, value_opts: frozenset[str]) -> list[str]:
-    """Skip option flags starting at index start, honoring '--' and value options."""
-    idx = start
-    while idx < len(tokens):
+def _consume_short_cluster_arg(
+    tokens: Sequence[str], idx: int, pos: int, chars: str
+) -> tuple[str | None, int]:
+    """Extract value for short option at chars[pos] inside tokens[idx] and return next index."""
+    if pos + 1 < len(chars):
+        return chars[pos + 1 :], idx + 1
+    if idx + 1 < len(tokens):
+        return tokens[idx + 1], idx + 2
+    return None, idx + 1
+
+
+def _advance_flag_token(
+    tokens: Sequence[str], idx: int, value_opts: frozenset[str], short_value_chars: str
+) -> int:
+    """Advance past one option token (and any consumed value argument) starting at idx."""
+    tok = tokens[idx]
+    if tok.startswith("--"):
+        return idx + 2 if (tok in value_opts and "=" not in tok and idx + 1 < len(tokens)) else idx + 1
+    chars = tok[1:]
+    hit = next((pos for pos, ch in enumerate(chars) if ch in short_value_chars), -1)
+    if hit != -1:
+        _, next_idx = _consume_short_cluster_arg(tokens, idx, hit, chars)
+        return next_idx
+    if tok in value_opts and idx + 1 < len(tokens):
+        return idx + 2
+    return idx + 1
+
+
+def _skip_opts(
+    tokens: Sequence[str],
+    start: int,
+    value_opts: frozenset[str],
+    *,
+    short_value_chars: str = "",
+) -> list[str]:
+    """Skip option flags starting at index start, honoring '--', clusters, and value options."""
+    idx, n = start, len(tokens)
+    while idx < n:
         tok = tokens[idx]
         if tok == "--":
             return list(tokens[idx + 1 :])
-        if tok in value_opts:
-            idx += 2
-        elif tok.startswith("-"):
-            idx += 1
-        else:
-            break
+        if tok.startswith("-") and len(tok) > 1:
+            idx = _advance_flag_token(tokens, idx, value_opts, short_value_chars)
+            continue
+        break
     return list(tokens[idx:])
 
 
-def _consume_opt_arg(tokens: Sequence[str], idx: int, short: str, long: str) -> tuple[str | None, int]:
-    """Extract option argument for '-X val', '-Xval', '--opt val', or '--opt=val'."""
+def _extract_named_opt(
+    tokens: Sequence[str], idx: int, short: str, long: str, stop_chars: str
+) -> tuple[bool, str | None, int]:
+    """Match --long[=val] or -short inside a cluster before stop_chars; return (matched, val, next_idx)."""
     tok = tokens[idx]
-    if tok in (short, long):
-        return (tokens[idx + 1], idx + 2) if idx + 1 < len(tokens) else (None, idx + 1)
+    if tok == long:
+        return (True, tokens[idx + 1], idx + 2) if idx + 1 < len(tokens) else (True, None, idx + 1)
     if tok.startswith(f"{long}="):
-        return tok.split("=", 1)[1], idx + 1
-    if tok.startswith(short) and len(tok) > len(short):
-        return tok[len(short) :], idx + 1
-    return None, idx
+        return True, tok.split("=", 1)[1], idx + 1
+    if tok.startswith("-") and not tok.startswith("--") and len(tok) > 1:
+        chars = tok[1:]
+        for pos, ch in enumerate(chars):
+            if ch == short:
+                val, next_idx = _consume_short_cluster_arg(tokens, idx, pos, chars)
+                return True, val, next_idx
+            if ch in stop_chars:
+                break
+    return False, None, idx
+
+
+def _record_env_unset(
+    name: str | None, assigned: dict[str, str], unset_from_base: set[str], cleared: bool
+) -> None:
+    """Apply an 'env -u NAME' operation to inline/base env tracking."""
+    if not name:
+        return
+    assigned.pop(name, None)
+    if not cleared:
+        unset_from_base.add(name)
 
 
 def _unwrap_env(
     tokens: list[str], assigned: dict[str, str], unset_from_base: set[str], cleared: bool
 ) -> tuple[list[str], bool]:
-    """Unwrap 'env' options, recording -i, -u/--unset, and -S/--split-string."""
-    idx, n = 1, len(tokens)
+    """Unwrap 'env' options, recording -, -i, -u/--unset, and continuing through -S/--split-string."""
+    idx, n, split_budget = 1, len(tokens), 8
     while idx < n:
         tok = tokens[idx]
         if tok == "--":
             idx += 1
             break
-        if tok in ("-i", "--ignore-environment"):
+        if tok in ("-", "-i", "--ignore-environment"):
             cleared = True
             unset_from_base.clear()
             assigned.clear()
             idx += 1
             continue
-        unset_val, next_idx = _consume_opt_arg(tokens, idx, "-u", "--unset")
-        if next_idx != idx:
-            if unset_val:
-                assigned.pop(unset_val, None)
-                if not cleared:
-                    unset_from_base.add(unset_val)
+        if not tok.startswith("-") or len(tok) == 1:
+            break
+        if not tok.startswith("--"):
+            for ch in tok[1:]:
+                if ch in "uSCPa":
+                    break
+                if ch == "i":
+                    cleared = True
+                    unset_from_base.clear()
+                    assigned.clear()
+        matched_u, unset_val, next_idx = _extract_named_opt(tokens, idx, "u", "--unset", "SCaP")
+        if matched_u:
+            _record_env_unset(unset_val, assigned, unset_from_base, cleared)
             idx = next_idx
             continue
-        split_val, next_idx = _consume_opt_arg(tokens, idx, "-S", "--split-string")
-        if next_idx != idx:
-            return (tokenize_shell(split_val) if split_val else []) + tokens[next_idx:], cleared
-        if tok in _ENV_VALUE_OPTS and idx + 1 < n:
-            idx += 2
-        elif tok.startswith("-"):
-            idx += 1
-        else:
-            break
+        matched_s, split_val, next_idx = _extract_named_opt(tokens, idx, "S", "--split-string", "uCaP")
+        if matched_s:
+            if split_budget > 0:
+                split_budget -= 1
+                tokens = (tokenize_shell(split_val) if split_val else []) + tokens[next_idx:]
+                idx, n = 0, len(tokens)
+            else:
+                idx = next_idx
+            continue
+        idx = _advance_flag_token(tokens, idx, _ENV_VALUE_OPTS, "CPa")
     return tokens[idx:], cleared
 
 
 def _unwrap_package_runner(tokens: list[str]) -> list[str] | None:
-    """Unwrap '<runner> [global_opts] run [run_opts] <cmd...>'; return None if not 'run'."""
-    rest = _skip_opts(tokens, 1, _PRE_RUN_VALUE_OPTS)
-    return _skip_opts(rest, 1, _RUN_VALUE_OPTS) if rest and rest[0].lower() == "run" else None
+    """Unwrap '<runner> [global_opts] run [run_opts] [-m mod] <cmd...>'; return None if not 'run'."""
+    head = normalize_executable_name(tokens[0])
+    rest = _skip_opts(tokens, 1, _PRE_RUN_VALUE_OPTS, short_value_chars="Cp")
+    if not rest or rest[0].lower() != "run":
+        return None
+    if head != "uv":
+        return _skip_opts(rest, 1, _RUN_VALUE_OPTS, short_value_chars="wpC")
+    args, idx, n = rest[1:], 0, len(rest) - 1
+    while idx < n:
+        tok = args[idx]
+        if tok == "--":
+            return list(args[idx + 1 :])
+        matched_m, mod_val, next_idx = _extract_named_opt(args, idx, "m", "--module", "wpC")
+        if matched_m:
+            return ["python", "-m", mod_val, *args[next_idx:]] if mod_val else []
+        if tok.startswith("-") and len(tok) > 1:
+            idx = _advance_flag_token(args, idx, _RUN_VALUE_OPTS, "wpC")
+            continue
+        return list(args[idx:])
+    return []
+
+
+def _unwrap_node_runner(tokens: list[str]) -> tuple[list[str], str | None]:
+    """Unwrap npx/pnpx/bunx flags; return (tokens, shell_c_payload) when -c/--call is given."""
+    idx, n = 1, len(tokens)
+    while idx < n:
+        tok = tokens[idx]
+        if tok == "--":
+            return list(tokens[idx + 1 :]), None
+        matched_c, call_val, _ = _extract_named_opt(tokens, idx, "c", "--call", "pw")
+        if matched_c:
+            return list(tokens), call_val
+        if tok.startswith("-") and len(tok) > 1:
+            idx = _advance_flag_token(tokens, idx, _NODE_RUNNER_VALUE_OPTS, "pw")
+            continue
+        return list(tokens[idx:]), None
+    return [], None
 
 
 def _unwrap_command_builtin(tokens: list[str]) -> list[str] | None:
@@ -227,22 +320,21 @@ def _unwrap_command_builtin(tokens: list[str]) -> list[str] | None:
 
 
 def extract_shell_c_payload(tokens: Sequence[str]) -> str | None:
-    """Extract inner command string when tokens invoke a POSIX shell with -c (e.g. bash -lc '...')."""
+    """Extract inner command string for POSIX shell -c (including -euo/-co and single '-')."""
     if not tokens or normalize_executable_name(tokens[0]) not in SHELL_EXECUTABLES:
         return None
     idx, has_c = 1, False
     while idx < len(tokens):
         tok = tokens[idx]
-        if tok == "--":
+        if tok in ("--", "-"):
             idx += 1
             break
-        if tok in _SHELL_VALUE_OPTS:
-            idx += 2
-        elif tok.startswith("--") or (tok.startswith("+") and len(tok) > 1):
-            idx += 1
-        elif tok.startswith("-") and len(tok) > 1:
-            has_c = has_c or ("c" in tok[1:])
-            idx += 1
+        if tok.startswith("--"):
+            idx += 2 if (tok in _SHELL_VALUE_OPTS and "=" not in tok) else 1
+        elif (tok.startswith("-") or tok.startswith("+")) and len(tok) > 1:
+            if tok.startswith("-") and "c" in tok[1:]:
+                has_c = True
+            idx += 1 + sum(1 for ch in tok[1:] if ch in ("o", "O"))
         else:
             break
     return tokens[idx] if (has_c and idx < len(tokens)) else None
@@ -252,27 +344,28 @@ def _scan_python_invocation(tokens: Sequence[str]) -> tuple[str | None, list[str
     """Return (module_name, module_args, inline_code) for a Python interpreter invocation."""
     if not tokens or not is_python_executable(tokens[0]):
         return None, [], None
-    idx = 1
-    while idx < len(tokens):
+    idx, n = 1, len(tokens)
+    while idx < n:
         tok = tokens[idx]
-        if tok == "--" or not tok.startswith("-"):
+        if tok in ("--", "-") or not tok.startswith("-"):
             return None, [], None
-        if tok in _PYTHON_VALUE_OPTS:
-            idx += 2
+        if tok.startswith("--"):
+            idx = _advance_flag_token(tokens, idx, _PYTHON_VALUE_OPTS, "")
             continue
-        mod_val, next_idx = _consume_opt_arg(tokens, idx, "-m", "--module")
-        if next_idx != idx and not tok.startswith("--"):
-            return (mod_val.lower(), list(tokens[next_idx:]), None) if mod_val else (None, [], None)
-        if tok == "-c" or (not tok.startswith("--") and "c" in tok[1:]):
-            pos = tok.index("c")
-            if pos + 1 < len(tok):
-                code: str | None = tok[pos + 1 :]
-            elif idx + 1 < len(tokens):
-                code = tokens[idx + 1]
-            else:
-                code = None
-            return None, [], code
-        idx += 1
+        chars, pos, consumed_next = tok[1:], 0, False
+        while pos < len(chars):
+            ch = chars[pos]
+            if ch in ("W", "X"):
+                consumed_next = pos + 1 >= len(chars)
+                break
+            if ch == "m":
+                mod_val, next_idx = _consume_short_cluster_arg(tokens, idx, pos, chars)
+                return (mod_val.lower(), list(tokens[next_idx:]), None) if mod_val else (None, [], None)
+            if ch == "c":
+                code, _ = _consume_short_cluster_arg(tokens, idx, pos, chars)
+                return None, [], code
+            pos += 1
+        idx += 2 if consumed_next else 1
     return None, [], None
 
 
@@ -288,13 +381,17 @@ def extract_python_inline_code(tokens: Sequence[str]) -> str | None:
 
 
 def unwrap_command_tokens(tokens: Sequence[str]) -> UnwrappedCommand:
-    """Strip arbitrarily chained leading env assignments and wrappers from command tokens."""
+    """Strip arbitrarily chained leading keywords, env assignments, and wrappers from tokens."""
     cur = list(tokens)
     assigned: dict[str, str] = {}
     unset_from_base: set[str] = set()
     cleared = False
+    node_payload: str | None = None
     while cur:
         first = cur[0]
+        if first in _SHELL_PREFIX_KEYWORDS:
+            cur = cur[1:]
+            continue
         if ENV_VAR_PATTERN.match(first):
             name, val = first.split("=", 1)
             assigned[name] = val
@@ -308,10 +405,15 @@ def unwrap_command_tokens(tokens: Sequence[str]) -> UnwrappedCommand:
             if unwrapped is None:
                 break
             cur = unwrapped
-        elif head in _SIMPLE_WRAPPER_VALUE_OPTS:
-            cur = _skip_opts(cur, 1, _SIMPLE_WRAPPER_VALUE_OPTS[head])
+        elif head in NODE_EXEC_RUNNERS:
+            cur, node_payload = _unwrap_node_runner(cur)
+            if node_payload is not None:
+                break
+        elif head in _SIMPLE_WRAPPERS:
+            val_opts, short_chars = _SIMPLE_WRAPPERS[head]
+            cur = _skip_opts(cur, 1, val_opts, short_value_chars=short_chars)
         elif head == "timeout":
-            rest = _skip_opts(cur, 1, _TIMEOUT_VALUE_OPTS)
+            rest = _skip_opts(cur, 1, _TIMEOUT_VALUE_OPTS, short_value_chars="ks")
             cur = rest[1:] if rest else []
         elif head == "command":
             unwrapped_cmd = _unwrap_command_builtin(cur)
@@ -325,7 +427,7 @@ def unwrap_command_tokens(tokens: Sequence[str]) -> UnwrappedCommand:
         inline_env=assigned,
         unset_env=frozenset(unset_from_base),
         cleared_env=cleared,
-        shell_c_payload=extract_shell_c_payload(cur),
+        shell_c_payload=node_payload if node_payload is not None else extract_shell_c_payload(cur),
     )
 
 

@@ -7,6 +7,11 @@ import pytest
 from harness.config.schema import GateConfig
 from harness.foundation.types import GateStatus
 from harness.perception.router import TieredRouter, extract_reader_operands
+from harness.perception.shell_lexer import (
+    has_unclosed_quote,
+    split_compound_command,
+    split_sub_commands,
+)
 from harness.perception.shell_parser import (
     collect_command_layers,
     extract_python_inline_code,
@@ -316,3 +321,151 @@ class TestShellParser:
         has_in_out, cleaned_in = scan_stage_redirections("pytest < /dev/null 2>&1")
         assert has_in_out is False
         assert cleaned_in.strip() == "pytest"
+
+    def test_lexical_comment_quoting_pipe_and_unclosed_boundaries(self) -> None:
+        """Word-start comments, single-quote backslashes, |&, $'...', and unclosed quotes behave per POSIX."""
+        router = TieredRouter()
+
+        assert split_compound_command(r"black 'a\' && pytest") == [r"black 'a\'", "pytest"]
+        assert router.is_fast_path_command(r"black 'a\' && pytest") is False
+        assert router.is_fast_path_command(r"black 'a\'") is True
+
+        assert split_compound_command("# don't\npytest") == ["pytest"]
+        assert router.is_fast_path_command("# don't\npytest") is False
+        assert router.is_fast_path_command("# don't\ncat README.md") is True
+
+        assert split_compound_command('echo "May I proceed?" |& cat', split_pipes=False) == [
+            'echo "May I proceed?" |& cat'
+        ]
+        assert split_compound_command('echo "May I proceed?" |& cat', split_pipes=True) == [
+            'echo "May I proceed?"',
+            "cat",
+        ]
+
+        for unclosed_cmd in ("cat 'README.md", 'cat "README.md', "cat $'README.md", "cat README.md\\"):
+            assert has_unclosed_quote(unclosed_cmd) is True
+            assert router.is_fast_path_command(unclosed_cmd) is False
+        assert has_unclosed_quote("cat 'README.md'") is False
+        assert has_unclosed_quote("cat $'README.md'") is False
+        assert has_unclosed_quote("# don't\ncat README.md") is False
+
+        assert tokenize_shell("FOO=a#b pytest") == ["FOO=a#b", "pytest"]
+        assert tokenize_shell("SQUARE_ALLOW_FULL_TEST=1#comment pytest") == [
+            "SQUARE_ALLOW_FULL_TEST=1#comment",
+            "pytest",
+        ]
+        assert is_full_test_allowed("SQUARE_ALLOW_FULL_TEST=1#comment pytest", env={}) is False
+        assert tokenize_shell("bash -c $'pytest'") == ["bash", "-c", "pytest"]
+        assert tokenize_shell("$'sha256sum' file.py") == ["sha256sum", "file.py"]
+        assert tokenize_shell(r"echo $'a\tb\x41\\c\'d'") == ["echo", "a\tbA\\c'd"]
+        assert is_full_test_allowed("SQUARE_ALLOW_FULL_TEST=$'1' pytest", env={}) is True
+
+        assert scan_stage_redirections("# comment line\npytest tests/unit/test_ast.py") == (
+            False,
+            "\npytest tests/unit/test_ast.py",
+        )
+        assert scan_stage_redirections("echo ok\n# comment > out.txt") == (False, "echo ok\n")
+        assert scan_stage_redirections("# comment > out.txt\necho ok") == (False, "\necho ok")
+
+    def test_subshell_exclusions_comment_parens_and_depth_caps(self) -> None:
+        """Brace literals and $((...)) arithmetic are excluded; deep nesting never raises RecursionError."""
+        assert extract_subshells('echo "$(\n# note )\npytest\n)"') == ["# note )\npytest"]
+        assert "pytest" in split_sub_commands('echo "$(\n# note )\npytest\n)"')
+        assert extract_subshells("echo {pytest}") == []
+        assert extract_subshells("echo {a,b}") == []
+        assert extract_subshells("echo $((pytest))") == []
+        assert extract_subshells("echo $((watch + 1))") == []
+        assert extract_subshells("echo $(( (1 + 2) * 3 ))") == []
+        assert "pytest" in extract_subshells("echo $(( $(pytest) ))")
+
+        deep_parens = "(" * 1500 + "pytest" + ")" * 1500
+        assert isinstance(extract_subshells(deep_parens), list)
+
+        deep_cmd_sub = '"' + "$(" * 1500 + "while true" + ")" * 1500 + '"'
+        deep_alt_sub = '"$(' * 1500 + "while true" + ')"' * 1500
+        assert isinstance(mask_quoted_literals(deep_cmd_sub), str)
+        assert isinstance(mask_quoted_literals(deep_alt_sub), str)
+
+        masked_escaped = mask_quoted_literals(r"rg while\ true harness/")
+        assert "while true" not in masked_escaped
+        masked_bt = mask_quoted_literals(r'echo "`echo \"while true; do :; done\"`"')
+        assert "while" not in masked_bt
+
+    def test_python_options_wrappers_and_control_flow_unwrapping(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Python clusters, env -S/-, shell -c flags, npx -c, uv run -m, and control flow unwrap cleanly."""
+        for py_cmd, expected_mod, expected_rest in (
+            ("python3 -Wonce -m pytest", "pytest", []),
+            ("python3 -Wignore::DeprecationWarning -m pytest -q", "pytest", ["-q"]),
+            ("python3 -Xtracemalloc -m pytest", "pytest", []),
+            ("python3 -um pytest tests/a.py", "pytest", ["tests/a.py"]),
+            ("python3 -Bm pytest", "pytest", []),
+            ("python3 -Im pytest", "pytest", []),
+            ("python3 -Om pytest", "pytest", []),
+            ("python3 -sm pytest", "pytest", []),
+        ):
+            assert extract_python_module(tokenize_shell(py_cmd)) == (expected_mod, expected_rest)
+        assert extract_python_module(tokenize_shell("python3 -Wonce script.py -m pytest")) is None
+
+        assert (
+            extract_python_inline_code(tokenize_shell('python3 -Wonce -c "import hashlib; print(1)"'))
+            == "import hashlib; print(1)"
+        )
+        assert extract_python_inline_code(tokenize_shell('python3 -uc "import hashlib"')) == "import hashlib"
+
+        for shell_cmd in (
+            'bash -euo pipefail -c "pytest"',
+            'bash -co errexit "pytest"',
+            'sh -c - "pytest"',
+            'bash +o errexit -c "pytest"',
+        ):
+            assert extract_shell_c_payload(tokenize_shell(shell_cmd)) == "pytest"
+
+        monkeypatch.setenv("SQUARE_ALLOW_FULL_TEST", "1")
+        for blocked_env_cmd in (
+            "env - pytest",
+            "env -iu SQUARE_ALLOW_FULL_TEST pytest",
+            'env -S "-i pytest"',
+            'env -S "-u SQUARE_ALLOW_FULL_TEST pytest"',
+        ):
+            assert is_full_test_allowed(blocked_env_cmd) is False
+        assert is_full_test_allowed('env -S "-i SQUARE_ALLOW_FULL_TEST=1 pytest"') is True
+
+        assert unwrap_command_tokens(tokenize_shell("env -vC /tmp pytest")).tokens == ("pytest",)
+        assert unwrap_command_tokens(tokenize_shell('env -S "-u FOO pytest"')).tokens == ("pytest",)
+        assert unwrap_command_tokens(tokenize_shell('env -S "-C /tmp sha256sum file.py"')).tokens == (
+            "sha256sum",
+            "file.py",
+        )
+        assert unwrap_command_tokens(tokenize_shell("timeout -vk 5 10 pytest")).tokens == ("pytest",)
+        assert unwrap_command_tokens(tokenize_shell("uv run --package app --only-group dev --no-group lint pytest")).tokens == (
+            "pytest",
+        )
+        assert unwrap_command_tokens(tokenize_shell("uv run -m unittest")).tokens == ("python", "-m", "unittest")
+        assert unwrap_command_tokens(tokenize_shell("uv run --module pytest tests/unit/")).tokens == (
+            "python",
+            "-m",
+            "pytest",
+            "tests/unit/",
+        )
+        assert unwrap_command_tokens(tokenize_shell("uv run pytest -m unit")).tokens == ("pytest", "-m", "unit")
+
+        npx_invs = iter_command_invocations('npx -c "pytest"', env={})
+        assert any(inv.tokens == ("pytest",) for inv in npx_invs)
+        pnpx_invs = iter_command_invocations('pnpx --call "sha256sum file.py"', env={})
+        assert any(inv.tokens == ("sha256sum", "file.py") for inv in pnpx_invs)
+
+        for prefix_cmd, expected in (
+            ("if true; then pytest; fi", ("pytest",)),
+            ("if false; then echo no; else pytest; fi", ("pytest",)),
+            ("if false; then echo no; elif true; then pytest; fi", ("pytest",)),
+            ('for f in harness/*.py; do sha256sum "$f"; done', ("sha256sum", "$f")),
+            ("! sha256sum file.py", ("sha256sum", "file.py")),
+            ("! pytest", ("pytest",)),
+            ("exec pytest", ("pytest",)),
+            ("time pytest", ("pytest",)),
+            ("time -p pytest", ("pytest",)),
+        ):
+            invs = iter_command_invocations(prefix_cmd, env={})
+            assert any(inv.tokens == expected for inv in invs), f"Missing {expected} in {prefix_cmd}"

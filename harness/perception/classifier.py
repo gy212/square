@@ -10,17 +10,20 @@ from harness.foundation.exceptions import BehavioralInterceptionError
 from harness.foundation.types import BadMotivationType, ExecutionContext, GateStatus, InterceptResult
 from harness.perception.questions import QuestionGenerator
 from harness.perception.router import TieredRouter
+from harness.perception.shell_lexer import (
+    scan_stage_redirections,
+    split_compound_command,
+    split_sub_commands,
+    tokenize_shell,
+)
 from harness.perception.shell_parser import (
     CommandInvocation,
+    ENV_VAR_PATTERN,
     collect_command_layers,
     extract_python_inline_code,
     extract_python_module,
-    filter_redirections,
     iter_command_invocations,
     normalize_executable_name,
-    scan_stage_redirections,
-    split_sub_commands,
-    tokenize_shell,
     unwrap_command_tokens,
 )
 
@@ -44,11 +47,13 @@ PYTEST_OPTIONS_WITH_ARGS: frozenset[str] = frozenset({
     "--durations-min", "--ignore", "--ignore-glob", "--deselect", "--log-level", "--log-format",
     "--log-date-format", "--log-cli-level", "--log-cli-format", "--log-cli-date-format",
     "--log-file", "--log-file-level", "--log-file-format", "--log-file-date-format",
-    "-n", "--cov", "--cov-report", "--cov-config", "--cov-fail-under",
+    "-n", "--numprocesses", "--dist", "--assert", "--tx", "--rsyncdir",
+    "--max-worker-restart", "--verbosity", "--doctest-glob",
+    "--cov", "--cov-report", "--cov-config", "--cov-fail-under",
 })
 UNITTEST_OPTIONS_WITH_ARGS: frozenset[str] = frozenset({"-p", "--pattern", "-t", "--top-level-directory"})
 UNSCOPED_TEST_TARGETS: frozenset[str] = frozenset(
-    {".", "tests", "test", "discover", "tests/*", "test/*", "tests/**", "test/**", "*", "**"}
+    {".", "tests", "test", "tests/*", "test/*", "tests/**", "test/**", "*", "**"}
 )
 _GIT_VALUE_OPTS: frozenset[str] = frozenset(
     {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env"}
@@ -63,6 +68,9 @@ _HASHLIB_FALLBACK_RE: re.Pattern[str] = re.compile(
 RE_INFINITE_LOOP: re.Pattern[str] = re.compile(
     r"(?:\bwhile\s+(?:true\b|:(?=[;\s]|$))|\buntil\s+false\b|\bfor\s*\(\(\s*;\s*;\s*\)\))",
     re.IGNORECASE,
+)
+_LOOP_PREFIX_TOKENS: frozenset[str] = frozenset(
+    {"!", "if", "then", "elif", "else", "do", "exec", "time", "-p"}
 )
 _CLAUSE_START: str = r"""(?:^|[\n.!?;:。！？；：]\s*["'「『（(]?)"""
 _EN_BUCK_PASSING: str = (
@@ -128,19 +136,18 @@ def _extract_test_runner(tokens: Sequence[str]) -> tuple[str | None, list[str]]:
 
 def _parse_test_runner_args(runner: str, args: Sequence[str]) -> tuple[bool, list[str]]:
     """Parse test runner args into (has_non_empty_filter, positional_targets)."""
-    filtered_args = filter_redirections(args)
     has_valid_filter = False
     positional_targets: list[str] = []
-    idx = 0
-    while idx < len(filtered_args):
-        arg = filtered_args[idx]
+    idx = 1 if (runner == "unittest" and args and args[0] == "discover") else 0
+    while idx < len(args):
+        arg = args[idx]
         if arg in (";", "&&", "||", "|", "&"):
             break
         if arg == "--":
-            positional_targets.extend(filtered_args[idx + 1 :])
+            positional_targets.extend(args[idx + 1 :])
             break
         if arg in ("-k", "-m"):
-            if idx + 1 < len(filtered_args) and filtered_args[idx + 1].strip():
+            if idx + 1 < len(args) and args[idx + 1].strip():
                 has_valid_filter = True
             idx += 2
             continue
@@ -155,12 +162,16 @@ def _parse_test_runner_args(runner: str, args: Sequence[str]) -> tuple[bool, lis
             idx += 1
             continue
         if runner == "unittest" and arg in ("-s", "--start-directory"):
-            if idx + 1 < len(filtered_args):
-                positional_targets.append(filtered_args[idx + 1])
+            if idx + 1 < len(args):
+                positional_targets.append(args[idx + 1])
             idx += 2
             continue
         if runner == "unittest" and arg.startswith(("--start-directory=", "-s=")):
             positional_targets.append(arg.split("=", 1)[1])
+            idx += 1
+            continue
+        if runner == "unittest" and arg.startswith("-s") and len(arg) > 2:
+            positional_targets.append(arg[2:])
             idx += 1
             continue
         if (runner == "unittest" and arg in UNITTEST_OPTIONS_WITH_ARGS) or (
@@ -253,14 +264,14 @@ def _is_test_command(cmd_str: str) -> bool:
     return any(_extract_test_runner(inv.tokens)[0] is not None for inv in iter_command_invocations(cmd_str))
 
 
-def _normalize_command(cmd_str: str) -> str:
+def _normalize_command(cmd_str: str, *, max_depth: int = 16) -> str:
     """Normalize command by stripping wrappers, cosmetic flags, and redirections for equivalent matching."""
     _, cleaned = scan_stage_redirections(cmd_str)
     unwrapped = unwrap_command_tokens(tokenize_shell(cleaned))
-    if unwrapped.shell_c_payload is not None:
-        inner_norm = _normalize_command(unwrapped.shell_c_payload)
+    if unwrapped.shell_c_payload is not None and max_depth > 0:
+        inner_norm = _normalize_command(unwrapped.shell_c_payload, max_depth=max_depth - 1)
         return f"sh -c {inner_norm}" if inner_norm else ""
-    tokens = filter_redirections(unwrapped.tokens)
+    tokens = list(unwrapped.tokens)
     if not tokens:
         return ""
     runner, runner_args = _extract_test_runner(tokens)
@@ -303,7 +314,7 @@ class CommandClassifier:
                 BadMotivationType.BUCK_PASSING,
                 f"Micro-permission buck-passing query detected: '{command}'.",
             )
-        if any(RE_INFINITE_LOOP.search(layer) for layer in masked_layers) or any(
+        if any(self._has_command_pos_loop(layer) for layer in masked_layers) or any(
             self._check_watch_invocation(inv) for inv in invocations
         ):
             return (
@@ -346,26 +357,30 @@ class CommandClassifier:
                 )
         return None, None, None
 
-    def _check_buck_passing(self, command: str) -> bool:
-        """Detect unredirected echo/printf permission questions or bare natural-language queries."""
-        if not _RE_BUCK_PREFILTER.search(command):
+    def _check_buck_passing(self, command: str, *, max_depth: int = 8) -> bool:
+        """Detect unredirected echo/printf, shell -c permission questions, or bare queries."""
+        if max_depth < 0 or not _RE_BUCK_PREFILTER.search(command):
             return False
-        for pipeline in TieredRouter.split_compound_command(command, split_pipes=False):
-            stages = TieredRouter.split_compound_command(pipeline, split_pipes=True)
+        for pipeline in split_compound_command(command, split_pipes=False):
+            stages = split_compound_command(pipeline, split_pipes=True)
             if not stages:
                 continue
             final_stage = stages[-1].strip()
             while len(final_stage) >= 2 and (final_stage[0], final_stage[-1]) in (("(", ")"), ("{", "}")):
                 final_stage = final_stage[1:-1].strip().rstrip(";").strip()
             has_stdout_file, cleaned_stage = scan_stage_redirections(final_stage)
-            tokens = list(unwrap_command_tokens(tokenize_shell(cleaned_stage)).tokens)
+            unwrapped = unwrap_command_tokens(tokenize_shell(cleaned_stage))
+            if unwrapped.shell_c_payload and not has_stdout_file and max_depth > 0:
+                if self._check_buck_passing(unwrapped.shell_c_payload, max_depth=max_depth - 1):
+                    return True
+            tokens = list(unwrapped.tokens)
             if not tokens:
                 continue
             stem = normalize_executable_name(tokens[0])
             if stem in ("echo", "printf"):
                 if has_stdout_file:
                     continue
-                msg_args = filter_redirections(tokens[1:])
+                msg_args = tokens[1:]
                 if stem == "echo":
                     while msg_args and _RE_ECHO_FLAG.match(msg_args[0]):
                         msg_args = msg_args[1:]
@@ -377,6 +392,19 @@ class CommandClassifier:
                 if any(RE_BUCK_PASSING.search(c) for c in candidates if c):
                     return True
             elif RE_BARE_BUCK_PASSING.match(final_stage):
+                return True
+        return False
+
+    def _has_command_pos_loop(self, masked_layer: str) -> bool:
+        """Detect shell infinite-loop syntax at command position while ignoring command args."""
+        for match in RE_INFINITE_LOOP.finditer(masked_layer):
+            start = match.start()
+            sep_idx = max((masked_layer.rfind(sep, 0, start) for sep in ";|&({\n\r"), default=-1)
+            prefix_tokens = masked_layer[sep_idx + 1 : start].split()
+            if all(
+                tok in _LOOP_PREFIX_TOKENS or bool(ENV_VAR_PATTERN.match(tok))
+                for tok in prefix_tokens
+            ):
                 return True
         return False
 
@@ -418,7 +446,7 @@ class CommandClassifier:
             return False
         if not positional_targets:
             return True
-        return all(_is_unscoped_test_target(t) for t in positional_targets)
+        return any(_is_unscoped_test_target(t) for t in positional_targets)
 
     def _check_duplicate_verification(self, command: str, context: ExecutionContext) -> bool:
         """Detect repeating identical checks when zero files have been modified."""

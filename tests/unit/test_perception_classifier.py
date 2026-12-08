@@ -471,3 +471,176 @@ class TestCommandClassifier:
         rule, mot, _ = classifier.classify(cmd)
         assert rule == "purposeless_hash_check", f"Failed for {cmd}"
         assert mot == BadMotivationType.DEFENSIVE_ANXIETY
+
+    def test_duplicate_leading_comment_intercepted(
+        self, classifier: CommandClassifier
+    ) -> None:
+        """Leading shell comments before duplicate checks do not blank out the command."""
+        ctx = ExecutionContext(
+            command="# comment line\npytest tests/unit/test_ast.py",
+            working_dir="/home/square",
+            modified_files=(),
+            history_commands=("pytest tests/unit/test_ast.py",),
+        )
+        assert classifier.classify(ctx.command, context=ctx)[0] == "duplicate_verification_check"
+
+    def test_lexical_comment_and_ansi_c_interception_boundaries(
+        self, classifier: CommandClassifier
+    ) -> None:
+        """Comments, mid-word #, ANSI-C $'...', and non-subshell braces/arithmetic classify accurately."""
+        blocked = (
+            ("# don't\npytest", "unconstrained_test_run"),
+            ("SQUARE_ALLOW_FULL_TEST=1#comment pytest", "unconstrained_test_run"),
+            ("bash -c $'pytest'", "unconstrained_test_run"),
+            ("$'sha256sum' file.py", "purposeless_hash_check"),
+            (r"black 'a\' && pytest", "unconstrained_test_run"),
+            ('echo "$(\n# note )\npytest\n)"', "unconstrained_test_run"),
+            ("echo $'May I proceed?'", "buck_passing_query"),
+            ("bash -c $'echo \\'May I proceed?\\'\\npytest'", "buck_passing_query"),
+        )
+        for cmd, expected_rule in blocked:
+            rule, _, _ = classifier.classify(cmd)
+            assert rule == expected_rule, f"Failed for {cmd}: got {rule}"
+
+        for allowed_cmd in (
+            "SQUARE_ALLOW_FULL_TEST=$'1' pytest",
+            "echo {pytest}",
+            "echo $((pytest))",
+            "echo $((watch + 1))",
+        ):
+            rule, _, _ = classifier.classify(allowed_cmd)
+            assert rule is None, f"False positive on {allowed_cmd}: {rule}"
+
+    def test_python_options_wrappers_and_control_flow_interception(
+        self, classifier: CommandClassifier, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Option clusters, wrappers, env -S/-, and control-flow prefixes intercept tests and hashes."""
+        blocked_tests = (
+            "python3 -Wonce -m pytest",
+            "python3 -Wignore::DeprecationWarning -m pytest",
+            "python3 -Xtracemalloc -m pytest",
+            "python3 -um pytest",
+            "python3 -Bm pytest",
+            'bash -euo pipefail -c "pytest"',
+            'bash -co errexit "pytest"',
+            'sh -c - "pytest"',
+            "env -vC /tmp pytest",
+            'env -S "-u FOO pytest"',
+            "timeout -vk 5 10 pytest",
+            'npx -c "pytest"',
+            "uv run --package pkg pytest",
+            "uv run --only-group dev pytest",
+            "uv run --no-group lint pytest",
+            "uv run -m unittest",
+            "if true; then pytest; fi",
+            "if false; then echo no; else pytest; fi",
+            "! pytest",
+            "exec pytest",
+            "time pytest",
+            "time -p pytest",
+        )
+        for cmd in blocked_tests:
+            assert classifier.classify(cmd)[0] == "unconstrained_test_run", f"Missed {cmd}"
+
+        monkeypatch.setenv("SQUARE_ALLOW_FULL_TEST", "1")
+        for clear_cmd in (
+            "env - pytest",
+            "env -iu SQUARE_ALLOW_FULL_TEST pytest",
+            'env -S "-i pytest"',
+            'env -S "-u SQUARE_ALLOW_FULL_TEST pytest"',
+        ):
+            assert classifier.classify(clear_cmd)[0] == "unconstrained_test_run", f"Missed {clear_cmd}"
+        monkeypatch.delenv("SQUARE_ALLOW_FULL_TEST", raising=False)
+
+        blocked_hashes = (
+            "python3 -Wonce -c \"import hashlib; print(hashlib.md5(b'x'))\"",
+            'env -S "-C /tmp sha256sum file.py"',
+            'npx --call "sha256sum file.py"',
+            'for f in harness/*.py; do sha256sum "$f"; done',
+            "! sha256sum file.py",
+        )
+        for cmd in blocked_hashes:
+            assert classifier.classify(cmd)[0] == "purposeless_hash_check", f"Missed {cmd}"
+
+        for allowed in (
+            "python3 -Wonce -m pytest tests/unit/test_ast.py",
+            "uv run -m unittest discover -s tests/unit",
+            "if true; then pytest tests/unit/test_ast.py; fi",
+        ):
+            assert classifier.classify(allowed)[0] is None, f"False positive on {allowed}"
+
+    def test_mixed_targets_runner_options_and_redirection_boundaries(
+        self, classifier: CommandClassifier
+    ) -> None:
+        """Mixed unscoped/scoped targets block; quoted redir args in pytest -k and echo handle cleanly."""
+        for cmd in (
+            "pytest . tests/unit/test_ast.py",
+            "pytest tests/ tests/unit/test_ast.py",
+            "python3 -m unittest discover -stests",
+            "pytest --numprocesses auto",
+            "pytest --dist loadscope",
+            "pytest --assert plain",
+            "pytest --tx popen",
+            "pytest --rsyncdir src",
+        ):
+            assert classifier.classify(cmd)[0] == "unconstrained_test_run", f"Missed {cmd}"
+
+        for cmd in (
+            "python3 -m unittest discover tests/unit",
+            "python3 -m unittest discover -stests/unit",
+            "python3 -m unittest discover -s=tests/unit",
+            'pytest -k ">foo"',
+            'pytest -k "<foo"',
+            "pytest --numprocesses auto tests/unit/test_ast.py",
+        ):
+            assert classifier.classify(cmd)[0] is None, f"False positive on {cmd}"
+
+        for cmd in (
+            'echo ">May I proceed?"',
+            'echo ">" "May I proceed?"',
+            'bash -c \'echo "May I proceed?"\'',
+            'npx -c \'echo "May I proceed?"\'',
+            'echo "May I proceed?" # > out.txt',
+        ):
+            assert classifier.classify(cmd)[0] == "buck_passing_query", f"Missed {cmd}"
+
+        for cmd in (
+            'echo "May I proceed?" |& cat',
+            'bash -c \'echo "May I proceed?"\' > out.txt',
+            'bash -c \'echo "May I proceed?" > out.txt\'',
+            'bash -c \'git grep -n "May I proceed?"\'',
+        ):
+            assert classifier.classify(cmd)[0] is None, f"False positive on {cmd}"
+
+    def test_recursion_hardening_and_loop_command_position(
+        self, classifier: CommandClassifier
+    ) -> None:
+        """Deep nesting does not trigger RecursionError; loops match only at command position."""
+        deep_safe = "(" * 1500 + "echo ok" + ")" * 1500
+        deep_quoted_sub = '"' + "$(" * 1500 + "echo ok" + ")" * 1500 + '"'
+        deep_shell_c = "bash -c '" * 20 + "echo ok" + "'" * 20
+        for cmd in (deep_safe, deep_quoted_sub, deep_shell_c):
+            assert classifier.classify(cmd)[0] is None
+
+        deep_history = ExecutionContext(
+            command=deep_shell_c, working_dir="/home/square", modified_files=(), history_commands=(deep_shell_c,)
+        )
+        assert classifier.classify(deep_shell_c, context=deep_history)[0] == "duplicate_verification_check"
+
+        assert isinstance(classifier.classify("(" * 1500 + "pytest" + ")" * 1500), tuple)
+
+        for allowed_search in (
+            "rg while true harness/",
+            r"rg while\ true harness/",
+            "git grep -n while true",
+            r'echo "`echo \"while true; do :; done\"`"',
+        ):
+            assert classifier.classify(allowed_search)[0] is None, f"False positive on {allowed_search}"
+
+        for real_loop in (
+            "while true; do :; done",
+            'echo "$(while true; do :; done)"',
+            'bash -c "while true; do :; done"',
+            "if true; then while true; do :; done; fi",
+        ):
+            assert classifier.classify(real_loop)[0] == "unconstrained_sweep", f"Missed {real_loop}"
