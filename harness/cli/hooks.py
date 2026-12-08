@@ -5,6 +5,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
 import json
+import logging
 from pathlib import Path
 import time
 from typing import Any
@@ -15,13 +16,16 @@ from harness.cli.hook_session import (
     load_session_state,
     save_session_history,
     scan_workspace_state,
+    session_lock,
 )
 from harness.config.loader import resolve_config_relative_path
 from harness.config.schema import CaseConfig, GateConfig
-from harness.foundation.exceptions import CaseRegistryError
+from harness.foundation.exceptions import AtomicIOError, CaseRegistryError
 from harness.foundation.types import ExecutionContext, GateStatus, InterceptResult
 from harness.perception.classifier import CommandInterceptor
 from harness.perception.router import TieredRouter
+
+_logger = logging.getLogger(__name__)
 
 _SHELL_TOOL_NAMES: frozenset[str] = frozenset(
     {"bash", "shell", "run_command", "sh", "exec", "execute_command", "terminal"}
@@ -147,13 +151,32 @@ def _extract_session_id(payload: Mapping[str, Any]) -> str:
     return ""
 
 
+def _safe_save_session_history(
+    session_id: str,
+    history: list[str] | tuple[str, ...],
+    *,
+    updated_at: float | None = None,
+    workspace_files: Mapping[str, int] | None = None,
+) -> None:
+    """Persist hook session history, failing open on read-only or unsafe session storage."""
+    try:
+        save_session_history(
+            session_id,
+            history,
+            updated_at=updated_at,
+            workspace_files=workspace_files,
+        )
+    except (AtomicIOError, OSError) as err:
+        _logger.debug("Skipping hook session persistence for %s: %s", session_id, err)
+
+
 def _clear_session_if_write_tool(payload: Mapping[str, Any]) -> None:
     """Reset stored command history when an edit or write tool modifies project files."""
     if _extract_tool_name(payload) not in _WRITE_TOOL_NAMES:
         return
     session_id = _extract_session_id(payload)
     if session_id:
-        save_session_history(session_id, ())
+        _safe_save_session_history(session_id, ())
 
 
 def _extract_modified_files(payload: Mapping[str, Any]) -> tuple[str, ...]:
@@ -177,6 +200,59 @@ def _resolve_hook_workspace_dir(payload: Mapping[str, Any]) -> str:
     return ""
 
 
+def _extract_history_fallback(payload: Mapping[str, Any]) -> list[str]:
+    """Extract explicit history_commands from adapter context when no session ID is active."""
+    raw = payload.get("history_commands")
+    if isinstance(raw, (list, tuple)):
+        return [item for item in raw if isinstance(item, str) and item.strip()]
+    return []
+
+
+def _evaluate_session_command(
+    command: str,
+    active_interceptor: CommandInterceptor,
+    cwd: str,
+    modified_files: tuple[str, ...],
+    session_id: str,
+) -> InterceptResult:
+    """Evaluate command under session lock and update verification history when allowed."""
+    history: list[str] = []
+    baseline_ts: float | None = None
+    baseline_files: dict[str, int] | None = None
+    check_ts = time.time()
+
+    if modified_files:
+        _safe_save_session_history(session_id, ())
+    else:
+        history, baseline_ts, baseline_files = load_session_state(session_id, cwd=cwd)
+
+    exec_ctx = ExecutionContext(
+        command=command,
+        working_dir=cwd,
+        modified_files=modified_files,
+        history_commands=tuple(history),
+    )
+    result = active_interceptor.intercept(command, context=exec_ctx)
+
+    if result.status == GateStatus.ALLOW and is_verification_command(command):
+        history.append(command)
+        has_prior = bool(history[:-1])
+        effective_ts = baseline_ts if (has_prior and baseline_ts is not None) else check_ts
+        if has_prior and baseline_files is not None:
+            effective_files: dict[str, int] | None = baseline_files
+        elif cwd and Path(cwd).is_dir():
+            effective_files = scan_workspace_state(cwd)
+        else:
+            effective_files = None
+        _safe_save_session_history(
+            session_id,
+            history,
+            updated_at=effective_ts,
+            workspace_files=effective_files,
+        )
+    return result
+
+
 def _run_command_interception(
     command: str,
     payload: Mapping[str, Any],
@@ -188,56 +264,22 @@ def _run_command_interception(
     active_interceptor = interceptor or CommandInterceptor(cfg)
     cwd = _resolve_hook_workspace_dir(payload)
     modified_files = _extract_modified_files(payload)
-
     session_id = _extract_session_id(payload)
-    history: list[str] = []
-    check_ts = time.time()
-    current_files = (
-        scan_workspace_state(cwd)
-        if (session_id and cwd and Path(cwd).is_dir())
-        else None
-    )
-    baseline_ts: float | None = None
-    baseline_files: dict[str, int] | None = None
 
     if session_id:
-        if modified_files:
-            save_session_history(session_id, ())
-        else:
-            history, baseline_ts, baseline_files = load_session_state(
-                session_id, cwd=cwd, current_files=current_files
+        with session_lock(session_id):
+            return _evaluate_session_command(
+                command, active_interceptor, cwd, modified_files, session_id
             )
 
+    history = [] if modified_files else _extract_history_fallback(payload)
     exec_ctx = ExecutionContext(
         command=command,
         working_dir=cwd,
         modified_files=modified_files,
         history_commands=tuple(history),
     )
-    result = active_interceptor.intercept(command, context=exec_ctx)
-
-    if (
-        session_id
-        and result.status == GateStatus.ALLOW
-        and is_verification_command(command)
-    ):
-        history.append(command)
-        effective_ts = (
-            baseline_ts if (history[:-1] and baseline_ts is not None) else check_ts
-        )
-        effective_files = (
-            baseline_files
-            if (history[:-1] and baseline_files is not None)
-            else current_files
-        )
-        save_session_history(
-            session_id,
-            history,
-            updated_at=effective_ts,
-            workspace_files=effective_files,
-        )
-
-    return result
+    return active_interceptor.intercept(command, context=exec_ctx)
 
 
 def _adapter_decision_from_result(result: InterceptResult) -> dict[str, Any]:
@@ -460,7 +502,22 @@ class AntigravityHookAdapter(AgentHook):
         self, command: str, context: dict[str, Any] | None = None
     ) -> dict[str, Any]:
         """Inspect command before running in subagent session."""
-        return self._claude_adapter.on_tool_call({"tool": "bash", "command": command})
+        event: dict[str, Any] = {"tool": "bash", "command": command}
+        if isinstance(context, Mapping):
+            for key in (
+                "cwd",
+                "workspacePaths",
+                "conversationId",
+                "session_id",
+                "sessionId",
+                "modified_files",
+                "history_commands",
+            ):
+                if key in context:
+                    event[key] = context[key]
+            if "cwd" not in event and isinstance(context.get("working_dir"), str):
+                event["cwd"] = context["working_dir"]
+        return self._claude_adapter.on_tool_call(event)
 
     def after_command(self, command: str, result: Any) -> dict[str, Any]:
         """Handle command result post-execution."""

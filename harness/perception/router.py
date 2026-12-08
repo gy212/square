@@ -3,12 +3,16 @@
 from enum import Enum
 import fnmatch
 from pathlib import Path
-import re
-import shlex
 from typing import Sequence
 
 from harness.config.schema import GateConfig
 from harness.foundation.types import ExecutionContext, GateStatus, InterceptResult
+from harness.perception.shell_lexer import (
+    has_unsafe_shell_syntax,
+    split_compound_command,
+    strip_line_continuations,
+    tokenize_shell,
+)
 
 FAST_PATH_FORMATTERS: tuple[str, ...] = (
     "ruff format",
@@ -25,8 +29,6 @@ FAST_PATH_DOC_COMMANDS: tuple[str, ...] = (
 )
 _FAST_PATH_READERS: frozenset[str] = frozenset({"cat", "head", "tail"})
 _READER_ARG_OPTIONS: frozenset[str] = frozenset({"-n", "-c", "--lines", "--bytes"})
-
-SPLIT_PATTERN: re.Pattern[str] = re.compile(r"&&|\|\||;|\||(?<![>&])&(?!&|>)|[\r\n]+")
 
 
 def extract_reader_operands(
@@ -98,39 +100,12 @@ class TieredRouter:
 
     @staticmethod
     def _has_unsafe_shell_syntax(cmd: str) -> bool:
-        """Return True when cmd has unquoted redirections or non-single-quoted command substitutions."""
-        in_single = False
-        in_double = False
-        escaped = False
-        n = len(cmd)
-        for i, ch in enumerate(cmd):
-            if escaped:
-                escaped = False
-                continue
-            if in_single:
-                if ch == "'":
-                    in_single = False
-                continue
-            if ch == "\\":
-                escaped = True
-                continue
-            if ch == "'" and not in_double:
-                in_single = True
-                continue
-            if ch == '"':
-                in_double = not in_double
-                continue
-            if ch == "`":
-                return True
-            if ch == "$" and i + 1 < n and cmd[i + 1] == "(":
-                return True
-            if not in_double and ch in (">", "<"):
-                return True
-        return False
+        """Return True when cmd has unquoted redirections, command substitutions, or unclosed syntax."""
+        return has_unsafe_shell_syntax(cmd)
 
     def _is_single_fast_path_command(self, cmd: str) -> bool:
         """Return True if a single atomic command is a formatting or doc-viewing utility."""
-        stripped = cmd.strip()
+        stripped = strip_line_continuations(cmd).strip()
         if not stripped or self._has_unsafe_shell_syntax(stripped):
             return False
         clean = stripped.lower()
@@ -143,10 +118,7 @@ class TieredRouter:
             if clean == doc_cmd or clean.startswith(f"{doc_cmd} "):
                 return True
 
-        try:
-            tokens = shlex.split(stripped)
-        except ValueError:
-            tokens = stripped.split()
+        tokens = tokenize_shell(stripped)
         if not tokens:
             return False
 
@@ -162,72 +134,7 @@ class TieredRouter:
         command: str, *, split_pipes: bool = True
     ) -> list[str]:
         """Split compound shell command into individual atomic sub-commands while respecting quotes."""
-        if not command:
-            return []
-        parts: list[str] = []
-        current: list[str] = []
-        in_single = False
-        in_double = False
-        escaped = False
-        i = 0
-        n = len(command)
-
-        while i < n:
-            c = command[i]
-            if escaped:
-                current.append(c)
-                escaped = False
-                i += 1
-                continue
-
-            if c == "\\":
-                escaped = True
-                current.append(c)
-                i += 1
-                continue
-
-            if c == "'" and not in_double:
-                in_single = not in_single
-                current.append(c)
-                i += 1
-                continue
-
-            if c == '"' and not in_single:
-                in_double = not in_double
-                current.append(c)
-                i += 1
-                continue
-
-            if not in_single and not in_double:
-                if command.startswith(("&&", "||"), i):
-                    part = "".join(current).strip()
-                    if part:
-                        parts.append(part)
-                    current = []
-                    i += 2
-                    continue
-                if c in (";", "\n", "\r") or (split_pipes and c == "|"):
-                    part = "".join(current).strip()
-                    if part:
-                        parts.append(part)
-                    current = []
-                    i += 1
-                    continue
-                if c == "&" and not command.startswith("&>", i) and not (i > 0 and command[i - 1] in (">", "<", "&")):
-                    part = "".join(current).strip()
-                    if part:
-                        parts.append(part)
-                    current = []
-                    i += 1
-                    continue
-
-            current.append(c)
-            i += 1
-
-        last = "".join(current).strip()
-        if last:
-            parts.append(last)
-        return parts
+        return split_compound_command(command, split_pipes=split_pipes)
 
     def is_fast_path_command(self, command: str) -> bool:
         """Return True if the command is exclusively formatting or doc-viewing utilities."""

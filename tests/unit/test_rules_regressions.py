@@ -8,7 +8,7 @@ import tempfile
 import pytest
 
 from harness.ast.standard_parser import StandardAstParser
-from harness.config.schema import RuleConfig
+from harness.config import RuleConfig, load_config
 from harness.foundation.exceptions import ConfigurationError
 from harness.foundation.types import Severity
 from harness.rules import (
@@ -266,6 +266,7 @@ class TestCycleAndLayeringRegressions:
         )
         code_four = (
             "import myapp.sub\n"
+            "import myapp._internal\n"
             "from myapp._internal import pub\n"
             "from myapp.svc import Svc\n"
             "x = myapp.sub._priv\n"
@@ -288,7 +289,134 @@ class TestCycleAndLayeringRegressions:
             "priv_import:myapp._internal",
             "priv_attr:Svc._priv",
         }
+        assert len([v for v in v_priv if v.path == "myapp/four.py" and v.symbol == "priv_import:myapp._internal"]) == 2
         assert [v for v in v_priv if v.path == "myapp/_internal/user.py"] == []
+
+    @pytest.mark.parametrize(
+        ("rel_path", "mod_name", "code", "is_pkg"),
+        [
+            ("pkg/mod.py", "pkg.mod", "import pkg.mod\n", False),
+            ("pkg/mod.py", "pkg.mod", "from pkg import mod\n", False),
+            ("pkg/mod.py", "pkg.mod", "from . import mod\n", False),
+            ("pkg/mod.py", "pkg.mod", "from .mod import fn\n", False),
+            ("pkg/mod.py", "pkg.mod", "from pkg.mod import fn\n", False),
+            ("solo_mod.py", "solo_mod", "import solo_mod\n", False),
+            ("pkg/__init__.py", "pkg", "import pkg\n", True),
+            ("pkg/__init__.py", "pkg", "from . import *\n", True),
+            ("pkg/__init__.py", "pkg", "from pkg import *\n", True),
+            ("pkg/sub/__init__.py", "pkg.sub", "from .. import sub\n", True),
+        ],
+    )
+    def test_cycle_detection_catches_self_imports(
+        self, rel_path: str, mod_name: str, code: str, is_pkg: bool
+    ) -> None:
+        """Self-imports across module and package syntaxes raise a 1-node cycle."""
+        mod = _make_mod(rel_path, mod_name, code, is_pkg=is_pkg)
+        violations = CycleDetectionRule().check(_make_ctx({mod_name: mod}))
+        assert len(violations) == 1
+        assert violations[0].rule_name == "import_cycles"
+        assert violations[0].symbol == f"cycle:{mod_name}"
+        assert extract_cycle_modules(violations[0].symbol) == (mod_name,)
+        assert f"{mod_name} -> {mod_name}" in violations[0].message
+
+    def test_cycle_detection_allows_type_checking_self_import_and_pkg_submodule_reexport(
+        self,
+    ) -> None:
+        """TYPE_CHECKING self-imports and package __init__.py submodule re-exports do not false-positive."""
+        tc_mod = _make_mod(
+            "harness/self_tc.py",
+            "harness.self_tc",
+            "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    import harness.self_tc\n",
+        )
+        pkg_init = _make_mod(
+            "pkg/__init__.py",
+            "pkg",
+            "from . import sub\nfrom .sub import api\n",
+            is_pkg=True,
+        )
+        pkg_sub = _make_mod("pkg/sub.py", "pkg.sub", "def api() -> int:\n    return 1\n")
+        ctx = _make_ctx({"harness.self_tc": tc_mod, "pkg": pkg_init, "pkg.sub": pkg_sub})
+        assert CycleDetectionRule().check(ctx) == []
+
+    def test_cycle_detection_allows_single_file_pkg_init_and_all_repo_inits(self) -> None:
+        """Single-file package __init__.py scans ignore unscanned submodules and pass all repo __init__.py files."""
+        single_pkg = _make_mod(
+            "pkg/__init__.py",
+            "pkg",
+            (
+                "import pkg.c_ext\n"
+                "from . import ext_c\n"
+                "from pkg import ext_c_alias\n"
+                "from .classifier import CommandClassifier\n"
+                "from pkg.excluded_sub import helper\n"
+            ),
+            is_pkg=True,
+        )
+        nested_pkg = _make_mod(
+            "pkg/sub/__init__.py",
+            "pkg.sub",
+            "from . import leaf\nfrom .leaf import api\n",
+            is_pkg=True,
+        )
+        assert CycleDetectionRule().check(_make_ctx({"pkg": single_pkg})) == []
+        assert CycleDetectionRule().check(_make_ctx({"pkg.sub": nested_pkg})) == []
+
+        repo_root = Path(__file__).resolve().parents[2]
+        cfg = load_config(repo_root / ".harness.json").rules
+        engine = RuleEngine(config=cfg)
+        engine.register_rules(engine.default_rules())
+        init_files = sorted((repo_root / "harness").rglob("__init__.py"))
+        perception_init = repo_root / "harness" / "perception" / "__init__.py"
+        assert perception_init in init_files
+        assert len(init_files) == 9
+        for init_path in init_files:
+            single_ctx = build_project_context(init_path, rule_config=cfg)
+            assert engine.run(single_ctx) == [], f"Unexpected violation on {init_path}"
+
+    def test_cycle_detection_full_repo_excluded_and_c_ext_submodules(
+        self, tmp_path: Path
+    ) -> None:
+        """Full-repo scans ignore excluded/C-extension submodules in __init__.py while catching real cycles."""
+        (tmp_path / "pyproject.toml").write_text("[project]\nname='demo'\n", encoding="utf-8")
+        pkg_dir = tmp_path / "pkg"
+        pkg_dir.mkdir()
+        (pkg_dir / "__init__.py").write_text(
+            (
+                '"""Demo package."""\n'
+                "import pkg.c_ext\n"
+                "from . import ext_c\n"
+                "from .excluded_sub import helper\n"
+                "from pkg.excluded_sub import helper as helper_alias\n"
+                "from .live_sub import ok\n"
+                '__all__ = ["ext_c", "helper", "helper_alias", "ok"]\n'
+            ),
+            encoding="utf-8",
+        )
+        (pkg_dir / "excluded_sub.py").write_text(
+            '"""Excluded."""\ndef helper() -> int:\n    return 1\n', encoding="utf-8"
+        )
+        (pkg_dir / "live_sub.py").write_text(
+            '"""Live."""\ndef ok() -> int:\n    return 2\n', encoding="utf-8"
+        )
+        (pkg_dir / "c_ext.cpython-312-x86_64-linux-gnu.so").write_bytes(b"")
+
+        cfg = RuleConfig(allowed_layers=(), exclude_paths=("pkg/excluded_sub.py",))
+        ctx_ok = build_project_context(tmp_path, rule_config=cfg)
+        assert set(ctx_ok.modules) == {"pkg", "pkg.live_sub"}
+        assert CycleDetectionRule().check(ctx_ok) == []
+
+        engine = RuleEngine(config=cfg)
+        engine.register_rules(engine.default_rules())
+        assert engine.run(ctx_ok) == []
+
+        (pkg_dir / "live_sub.py").write_text(
+            '"""Live cycle."""\nimport pkg\ndef ok() -> int:\n    return 2\n',
+            encoding="utf-8",
+        )
+        ctx_cycle = build_project_context(tmp_path, rule_config=cfg)
+        cycle_violations = CycleDetectionRule().check(ctx_cycle)
+        assert len(cycle_violations) == 1
+        assert cycle_violations[0].symbol == "cycle:pkg -> pkg.live_sub"
 
 
 class TestPrimitivesAndMinorRuleRegressions:
@@ -434,3 +562,13 @@ class TestPrimitivesAndMinorRuleRegressions:
         with pytest.raises(ConfigurationError) as exc_float:
             ratchet("rule", {"k": 1}, {"k": 1.9})
         assert "got float" in str(exc_float.value)
+
+    def test_anti_cheat_semicolon_in_fstring_text_vs_expression(self) -> None:
+        """Semicolons in f-string literal text pass, while semicolons inside f-string expressions fail."""
+        from harness.rules.anti_cheat_rule import AntiCheatRule
+
+        rule = AntiCheatRule()
+        assert rule.check_source('s = f"{x}; {y}"\n') == []
+        expr_violations = rule.check_source('s = f"{x; y}"\n')
+        assert len(expr_violations) == 1
+        assert "semicolon" in expr_violations[0].rule_name

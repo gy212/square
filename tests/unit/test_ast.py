@@ -1,10 +1,18 @@
 """Unit tests for L1 AST dual-engine parsing adapters and token analysis interfaces."""
 
+import ast
 from pathlib import Path
-from unittest.mock import MagicMock
+import sys
+from unittest.mock import MagicMock, patch
 
 import pytest
 
+from harness.ast import (
+    IGNORED_SCAN_DIRS,
+    is_excluded_path,
+    is_ignored_dir_name,
+    is_test_module,
+)
 from harness.ast.parser_base import BaseAstParser
 from harness.ast.standard_parser import StandardAstParser
 from harness.ast.tree_sitter_adapter import TreeSitterParser
@@ -202,6 +210,119 @@ class TestStandardAstParser:
         assert "async_fetch" in by_qualname
         assert by_qualname["async_fetch"].kind == "async_function"
 
+    def test_malformed_syntax_and_unterminated_tokenizer_resilience(
+        self, parser: StandardAstParser
+    ) -> None:
+        """Unclosed parens, indentation errors, and unterminated quotes fail cleanly without crashing."""
+        for bad_code in ("x = [1, 2, 3", "def foo():\npass\n"):
+            res = parser.parse_source(bad_code)
+            assert res.syntax_valid is False
+            assert res.tree is None
+
+        for unclosed in ('"""unterminated triple string', "x = 'unterminated"):
+            tokens = parser.get_tokens_from_source(unclosed)
+            assert isinstance(tokens, list)
+
+        for blank in ("", "   ", "\n\n\n", "\t \t\n"):
+            res = parser.parse_source(blank)
+            assert res.syntax_valid is True
+            assert res.tree is not None
+            assert len(res.tree.body) == 0
+
+    def test_unicode_bom_exotic_chars_huge_nesting_and_comment_isolation(
+        self, parser: StandardAstParser, tmp_path: Path
+    ) -> None:
+        """Handle UTF-8 BOM files vs U+FEFF strings, Unicode, large/deep inputs, and comment isolation."""
+        bom_file = tmp_path / "bom_test.py"
+        bom_file.write_bytes(b"\xef\xbb\xbf# BOM comment\nx = 42\n")
+        bom_res = parser.parse_file(bom_file)
+        assert bom_res.syntax_valid is True and len(bom_res.tree.body) == 1
+
+        feff_res = parser.parse_source("\ufeff# BOM comment\nx = 42\n")
+        assert feff_res.syntax_valid is False
+        assert "U+FEFF" in (feff_res.error_message or "")
+
+        emoji_res = parser.parse_source('# 🚀 Unicode: 日本語, العربية, \u200b\nx_变量 = "✨"\n')
+        assert emoji_res.syntax_valid is True
+        assert len(parser.get_tokens_from_source('x_变量 = "✨"\n')) > 0
+
+        huge_code = "\n".join(f"var_{i} = {i}" for i in range(5000)) + "\n"
+        huge_res = parser.parse_source(huge_code)
+        assert huge_res.syntax_valid is True and huge_res.lines == 5000 and len(huge_res.tree.body) == 5000
+
+        nested = "(" * 100 + "42" + ")" * 100
+        assert parser.parse_source(f"x = {nested}\n").syntax_valid is True
+
+        comment_code = (
+            "# def fake_func(): pass; x = 1\n"
+            "# class FakeClass:\n"
+            "#     from os import system\n"
+            "actual_var = 10\n"
+        )
+        comment_res = parser.parse_source(comment_code)
+        assert comment_res.syntax_valid is True
+        assert parser.extract_definitions(comment_res.tree) == []
+        assert parser.extract_imports(comment_res.tree) == []
+
+    def test_anti_cheating_scoped_qualname_symbols(
+        self, parser: StandardAstParser
+    ) -> None:
+        """Anti-cheating source inspection records exact module, class, and nested local qualnames."""
+        code = (
+            "top = 1; top2 = 2\n"
+            "def helper_fn():\n"
+            "    a = 1; b = 2\n"
+            "class Worker:\n"
+            "    def run(self):\n"
+            "        def inner():\n"
+            "            x = 1; y = 2\n"
+            "        u = 1; v = 2\n"
+            "    def pick(self, a, b):\n"
+            "        return 1 if a else (2 if b else 3)\n"
+            "    def step(self):\n"
+            "        if True: return 1\n"
+            "def fast(): return True\n"
+        )
+        violations = parser.detect_anti_cheating_source(code, rel_path="pkg/mod.py")
+        pairs = {(v.rule_name, v.symbol) for v in violations}
+        expected = {
+            ("anti_cheat_compression.semicolon_chaining", "semicolon_chaining@<module>"),
+            ("anti_cheat_compression.semicolon_chaining", "semicolon_chaining@helper_fn"),
+            ("anti_cheat_compression.semicolon_chaining", "semicolon_chaining@Worker.run.<locals>.inner"),
+            ("anti_cheat_compression.semicolon_chaining", "semicolon_chaining@Worker.run"),
+            ("anti_cheat_compression.nested_ternary", "nested_ternary@Worker.pick"),
+            ("anti_cheat_compression.single_line_compound", "single_line_compound@Worker.step"),
+            ("anti_cheat_compression.single_line_compound", "single_line_compound@fast"),
+        }
+        assert expected <= pairs
+
+    def test_module_classifier_ssot_and_trailing_slash_excludes(self) -> None:
+        """Verify ignored directory classification, test module classification, and trailing-slash excludes."""
+        assert "migrations" in IGNORED_SCAN_DIRS
+        assert is_ignored_dir_name("migrations")
+        assert is_ignored_dir_name(".venv_ci")
+        assert is_ignored_dir_name("pkg.egg-info")
+        assert not is_ignored_dir_name("src")
+
+        prod_tree = ast.parse("class Rule:\n    pass\n")
+        test_tree = ast.parse("def test_behavior():\n    assert True\n")
+        assert not is_test_module(("harness", "rules", "test_contract_rule.py"), prod_tree)
+        assert not is_test_module(("pkg", "ab_test.py"), prod_tree)
+        assert is_test_module(("pkg", "ab_test.py"), test_tree)
+        assert is_test_module(("tests", "helper.py"), prod_tree)
+        assert is_test_module(("pkg", "conftest.py"), prod_tree)
+
+        assert not is_excluded_path("gen_foo.py", ("gen*/",), is_dir=False)
+        assert not is_excluded_path("pkg/gen_foo.py", ("gen*/",), is_dir=False)
+        assert is_excluded_path("gen_dir", ("gen*/",), is_dir=True)
+        assert is_excluded_path("pkg/gen_dir/mod.py", ("gen*/",), is_dir=False)
+        assert not is_excluded_path("vendor", ("vendor/",), is_dir=False)
+        assert is_excluded_path("vendor", ("vendor/",), is_dir=True)
+        assert is_excluded_path("pkg/vendor/mod.py", ("vendor/",), is_dir=False)
+        assert not is_excluded_path("src/gen_foo.py", ("src/gen*/",), is_dir=False)
+        assert is_excluded_path("src/gen_out/mod.py", ("src/gen*/",), is_dir=False)
+        assert is_excluded_path("pkg/api.pb.py", ("*.pb.py",), is_dir=False)
+
 
 class TestTreeSitterParser:
     """Test TreeSitterParser fallback mechanisms and behavior."""
@@ -264,3 +385,15 @@ class TestTreeSitterParser:
         res = adapter.parse_source(code, filename="crash.py")
         assert res.syntax_valid is True
         assert res.lines == 1
+
+    def test_tree_sitter_missing_modules_fallback_and_nonexistent_file(self) -> None:
+        """Missing tree_sitter modules fall back cleanly, and nonexistent files fail gracefully."""
+        with patch.dict(sys.modules, {"tree_sitter": None, "tree_sitter_python": None}):
+            ts = TreeSitterParser()
+            assert not ts.is_available()
+            res = ts.parse_source("x = 10\n")
+            assert res.syntax_valid is True and res.tree is not None and len(res.tree.body) == 1
+
+        missing_res = TreeSitterParser().parse_file("/nonexistent/path/never_existed_xyz.py")
+        assert not missing_res.syntax_valid
+        assert "File read failure" in (missing_res.error_message or "")

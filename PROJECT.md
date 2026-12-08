@@ -62,7 +62,7 @@ Every feature from the Survey phase is mapped to its assigned milestone.
 | M1 | Cognitive Base & Project Configuration | Engineering & communication contracts, workflow contracts, L0 foundation models, and L1 YAML/JSON malleable configuration schema (Features 1-10, 17) | none | DONE |
 | M2 | AST Architecture Guards & Dynamic Gate Engine | Dual-engine AST parser (standard ast + tree-sitter adapter), anti-cheating compression detector, 13 static rules & ratchet engine, dynamic command interception & heuristic questioning, fast-path/strict-gate router (Features 11-14) | M1 | DONE |
 | M3 | Unanchored Adjudication, Trophy Logging & CLI Hooks | Counterfactual baseline modeling, 5 surgical blades review, prompt bundle export, inverted pyramid report formatter, trophy case registry CLI/tool, and agent hooks integration (Features 15, 16, 18) | M1, M2 | DONE |
-| M4 | Dogfooding Architecture Compliance & E2E Rehearsal | Self-guarding `test_architecture.py`, E2E rehearsal scenario simulation, 100% pass of E2E test suite, and Tier 5 adversarial coverage hardening (Features 19, 20) | M1, M2, M3, TEST_READY | DONE |
+| M4 | Dogfooding Architecture Compliance & E2E Rehearsal | Self-guarding `test_architecture.py`, E2E rehearsal scenario simulation, 100% pass of E2E test suite, and Tier 5 adversarial coverage hardening (Features 19, 20) | M1, M2, M3 | DONE |
 | E2E | Opaque-Box E2E Testing Track | Independent requirement-driven test infrastructure and Tiers 1-5 comprehensive test suite across all 20 features | none (parallel) | DONE |
 
 ## Interface Contracts
@@ -131,7 +131,10 @@ Every feature from the Survey phase is mapped to its assigned milestone.
 │   │   ├── __init__.py
 │   │   ├── classifier.py          # Command classifier (hash, full test, duplicate)
 │   │   ├── questions.py           # Heuristic questioning generator
-│   │   └── router.py              # Fast-path vs strict-gate router
+│   │   ├── router.py              # Fast-path vs strict-gate router
+│   │   ├── shell_lexer.py         # Shared quote-aware shell lexer, splitter, redir & subshell facade
+│   │   ├── shell_parser.py        # Command wrapper unwrapper, interpreter extractor & opt-in parser
+│   │   └── shell_subshell.py      # Single-pass explicit-stack shell frame scanner, subshell extractor & masker
 │   ├── adjudication/              # L4: Unanchored independent review
 │   │   ├── __init__.py
 │   │   ├── baseline_modeler.py    # Counterfactual baseline modeler & engine
@@ -169,6 +172,5 @@ Every feature from the Survey phase is mapped to its assigned milestone.
 │   ├── architecture_allowlist.py  # Ratchet baseline registry (ENTRY_CEILING = 0)
 │   ├── unit/                      # Modular unit tests
 │   └── e2e/                       # Requirement-driven E2E test suite (Tiers 1-5)
-├── PROJECT.md                     # Single source of truth project scope & governance decisions
-└── TEST_READY.md                  # Published by E2E Testing track when ready
+└── PROJECT.md                     # Single source of truth project scope & governance decisions
 ```

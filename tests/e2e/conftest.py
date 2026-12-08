@@ -179,6 +179,28 @@ def harness_api() -> HarnessApiProxy:
 # ---------------------------------------------------------------------------
 
 
+def _run_harness_cli(
+    args: list[str],
+    cwd: Optional[Path] = None,
+    env_overrides: Optional[Dict[str, str]] = None,
+) -> tuple[int, str, str]:
+    """通过当前 Python 解释器在指定目录下执行 harness CLI 命令。"""
+    cmd = [sys.executable, "-m", "harness.cli.entrypoint"] + args
+    env = os.environ.copy()
+    env["PYTHONPATH"] = _PROJECT_ROOT
+    if env_overrides:
+        env.update(env_overrides)
+
+    proc = subprocess.run(
+        cmd,
+        cwd=str(cwd or _PROJECT_ROOT),
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    return proc.returncode, proc.stdout, proc.stderr
+
+
 @dataclass
 class SandboxWorkspace:
     """沙箱工作区对象，包装临时目录与文件生成快捷方法。"""
@@ -205,28 +227,7 @@ class SandboxWorkspace:
         self, args: list[str], env_overrides: Optional[Dict[str, str]] = None
     ) -> tuple[int, str, str]:
         """在沙箱工作区根目录下执行 harness CLI 命令。"""
-        project_root = Path(__file__).resolve().parents[2]
-
-        # 探测可用的 python / pytest 解释器
-        python_bin = sys.executable
-        venv_pytest = Path("/home/CodeProject/vision/new/.venv/wsl/bin/python")
-        if venv_pytest.is_file() and os.access(str(venv_pytest), os.X_OK):
-            python_bin = str(venv_pytest)
-
-        cmd = [python_bin, "-m", "harness.cli.entrypoint"] + args
-        env = os.environ.copy()
-        env["PYTHONPATH"] = str(project_root)
-        if env_overrides:
-            env.update(env_overrides)
-
-        proc = subprocess.run(
-            cmd,
-            cwd=str(self.root_dir),
-            capture_output=True,
-            text=True,
-            env=env,
-        )
-        return proc.returncode, proc.stdout, proc.stderr
+        return _run_harness_cli(args, cwd=self.root_dir, env_overrides=env_overrides)
 
 
 @pytest.fixture
@@ -703,19 +704,6 @@ def mock_cli():
     """提供安全调用 harness CLI 的工具函数。"""
 
     def _run(args: list[str], cwd: Optional[Path] = None) -> tuple[int, str, str]:
-        project_root = Path(__file__).resolve().parents[2]
-        python_bin = sys.executable
-        venv_python = Path("/home/CodeProject/vision/new/.venv/wsl/bin/python")
-        if venv_python.is_file() and os.access(str(venv_python), os.X_OK):
-            python_bin = str(venv_python)
-
-        cmd = [python_bin, "-m", "harness.cli.entrypoint"] + args
-        env = os.environ.copy()
-        env["PYTHONPATH"] = str(project_root)
-
-        proc = subprocess.run(
-            cmd, cwd=str(cwd or project_root), capture_output=True, text=True, env=env
-        )
-        return proc.returncode, proc.stdout, proc.stderr
+        return _run_harness_cli(args, cwd=cwd)
 
     return _run

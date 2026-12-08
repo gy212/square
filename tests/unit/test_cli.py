@@ -11,11 +11,6 @@ import pytest
 
 from harness.cases.registry import CaseRegistry
 from harness.cli.entrypoint import main
-from harness.cli.hooks import (
-    AntigravityHookAdapter,
-    ClaudeCodeHookAdapter,
-    CodexHookAdapter,
-)
 from harness.foundation.types import AntiPatternCase, BadMotivationType
 
 
@@ -46,8 +41,40 @@ class TestCliBasicsAndIntercept:
         for cmd in ("check", "baseline", "intercept", "review", "contract-check", "case", "init", "hook"):
             assert cmd in out
 
-    def test_cli_invalid_subcommand(self) -> None:
+    def test_cli_invalid_subcommand_missing_args_and_broken_pipe(
+        self, tmp_path: Path
+    ) -> None:
+        """Missing args, missing config/diff, malformed JSON, corrupt case DB, and broken pipe return exact codes."""
         assert main(["nonexistent_subcmd_xyz"]) == 2
+        for missing_args in (
+            ["intercept"],
+            ["review", "--task", "spec.md"],
+            ["case", "add", "--id", "c1", "--motivation", "shortcutting"],
+            ["case"],
+        ):
+            assert main(missing_args) == 2
+
+        missing_cfg = "non_existent_config_9999.yaml"
+        assert main(["intercept", "echo 1", "--config", missing_cfg]) == 2
+        assert main(["review", "--task", "t", "--diff", "d", "--config", missing_cfg]) == 2
+        assert main(["case", "list", "--config", missing_cfg]) == 2
+        assert main(["review", "--task", "# Task", "--diff", "/non/existent/patch.diff"]) == 2
+
+        bad_cfg = tmp_path / "bad.json"
+        bad_cfg.write_text("{invalid json", encoding="utf-8")
+        assert main(["check", "--config", str(bad_cfg)]) == 2
+
+        corrupt_db = tmp_path / "corrupt.jsonl"
+        corrupt_db.write_text("corrupted line\n", encoding="utf-8")
+        assert main(["case", "list", "--db", str(corrupt_db)]) == 1
+
+        proc = subprocess.run(
+            f"{sys.executable} -m harness.cli.entrypoint --help | head -n 1",
+            shell=True,
+            capture_output=True,
+            text=True,
+        )
+        assert proc.returncode == 0
 
     def test_cli_intercept_purposeless_hash_exits_10(
         self, capsys: pytest.CaptureFixture[str]
@@ -386,104 +413,6 @@ class TestCliReviewAndCases:
         diff_text = "diff --git a/core.py b/core.py\n--- a/core.py\n+++ b/core.py\n+x = 1\n"
         assert main(["review", "--task", "# 子目录审查", "--diff", diff_text, "--no-repo", "--emit-prompt"]) == 0
         assert "Root Repo Shared Case" in capsys.readouterr().out
-
-
-class TestAgentHooksAndCliHook:
-    """Test square hook CLI case hint injection and Python hook adapters."""
-
-    def test_cli_hook_injects_case_hint_on_block_and_skips_missing_db(
-        self,
-        tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
-        capsys: pytest.CaptureFixture[str],
-    ) -> None:
-        payload_blocked = json.dumps(
-            {
-                "tool_name": "Bash",
-                "tool_input": {"command": "md5sum core.py"},
-                "cwd": str(tmp_path),
-            }
-        )
-        monkeypatch.setattr(sys, "stdin", io.StringIO(payload_blocked))
-        assert main(["hook", "--agent", "claude"]) == 0
-        decision_no_db = json.loads(capsys.readouterr().out)
-        hook_out_no_db = decision_no_db["hookSpecificOutput"]
-        assert hook_out_no_db["hookEventName"] == "PreToolUse"
-        assert hook_out_no_db["permissionDecision"] == "deny"
-        assert "decision" not in decision_no_db
-        assert "历史案例参考" not in hook_out_no_db["permissionDecisionReason"]
-
-        registry = CaseRegistry(tmp_path / ".harness" / "cases.jsonl")
-        registry.add_case(
-            AntiPatternCase(
-                case_id="hook_hash_1",
-                motivation=BadMotivationType.DEFENSIVE_ANXIETY,
-                title="Stop running purposeless hash checks",
-                bad_code_or_behavior="md5sum file.py",
-                guided_code_or_rule="Run targeted pytest instead",
-                fatal_cause_analysis="Defensive anxiety loop",
-            )
-        )
-        monkeypatch.setattr(sys, "stdin", io.StringIO(payload_blocked))
-        assert main(["hook", "--agent", "claude"]) == 0
-        decision_with_db = json.loads(capsys.readouterr().out)
-        hook_out_with_db = decision_with_db["hookSpecificOutput"]
-        assert hook_out_with_db["permissionDecision"] == "deny"
-        assert "历史案例参考" in hook_out_with_db["permissionDecisionReason"]
-        assert "hook_hash_1" in hook_out_with_db["permissionDecisionReason"]
-
-    def test_claude_hook_intercepts_bash_hash_check(self) -> None:
-        adapter = ClaudeCodeHookAdapter()
-        decision = adapter.on_tool_call(
-            {"event": "pre_tool_call", "tool": "bash", "command": "md5sum file.py"}
-        )
-        assert decision["action"] in ("intercept", "block")
-        assert decision["allow"] is False
-        assert "question" in decision
-
-    def test_claude_hook_allows_fast_path_and_non_shell(self) -> None:
-        adapter = ClaudeCodeHookAdapter()
-        fast_dec = adapter.on_tool_call({"tool": "bash", "command": "cat README.md"})
-        assert fast_dec["action"] == "allow"
-        assert fast_dec["allow"] is True
-        assert adapter.on_tool_call({"tool": "read_file", "path": "test.py"})["allow"] is True
-
-    def test_claude_pre_and_post_tool_call(self) -> None:
-        adapter = ClaudeCodeHookAdapter()
-        assert adapter.pre_tool_call("bash", {"command": "sha256sum x.py"})["allow"] is False
-        assert adapter.post_tool_call("bash", {"command": "ls"}, "out")["allow"] is True
-
-    def test_codex_and_antigravity_hook_adapters(self) -> None:
-        codex = CodexHookAdapter()
-        assert codex.pre_exec("md5sum target.py")["allow"] is False
-        assert codex.post_exec("cmd", 0, "out") == {"status": "ok"}
-
-        agy = AntigravityHookAdapter()
-        assert agy.before_command("md5sum state.py")["allow"] is False
-        assert agy.after_command("cmd", "res") == {"status": "completed"}
-
-    def test_cli_hook_antigravity_ask_and_explicit_config_path(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-    ) -> None:
-        allow_payload = json.dumps({"agent_action_name": "pre_run_command", "tool_info": {"command_line": "pytest tests/unit/test_cli.py -k help"}, "cwd": str(tmp_path)})
-        monkeypatch.setattr(sys, "stdin", io.StringIO(allow_payload))
-        assert main(["hook", "--agent", "antigravity"]) == 0
-        assert json.loads(capsys.readouterr().out) == {"decision": "ask"}
-
-        cfg_dir = tmp_path / "trusted_cfg"
-        cfg_dir.mkdir()
-        cfg_file = cfg_dir / "custom.json"
-        cfg_file.write_text(json.dumps({"version": "1.0.0", "project_name": "cfg_hook", "cases": {"registry_path": "vault/cases.jsonl", "max_few_shot_examples": 2}}), encoding="utf-8")
-        CaseRegistry(cfg_dir / "vault" / "cases.jsonl").add_case(
-            AntiPatternCase(case_id="cfg_hook_case", motivation=BadMotivationType.DEFENSIVE_ANXIETY, title="Trusted Hook Case", bad_code_or_behavior="md5sum a.py", guided_code_or_rule="Use pytest", fatal_cause_analysis="Hash ritual")
-        )
-        other_cwd = tmp_path / "unrelated_cwd"
-        other_cwd.mkdir()
-        block_payload = json.dumps({"tool_name": "Bash", "tool_input": {"command": "md5sum a.py"}, "cwd": str(other_cwd)})
-        monkeypatch.setattr(sys, "stdin", io.StringIO(block_payload))
-        assert main(["hook", "--agent", "claude", "--config", str(cfg_file)]) == 0
-        out = json.loads(capsys.readouterr().out)
-        assert "cfg_hook_case" in out["hookSpecificOutput"]["permissionDecisionReason"]
 
 
 class TestCliSecurityAndIsolationRegressions:

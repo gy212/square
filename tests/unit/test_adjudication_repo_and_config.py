@@ -160,6 +160,33 @@ class TestRepositoryGroundedAdjudication:
         assert "pkg/new_bad.py" in bad_report.fatal_cause
         assert "pkg/untouched_legacy.py" not in bad_report.markdown_output
 
+    def test_repo_grounded_blade2_junk_drawer_and_blade4_anti_cheat_reject(
+        self, tmp_path: Path
+    ) -> None:
+        """Repo-grounded adjudication catches junk-drawer in Blade 2 and semicolon chaining in Blade 4."""
+        _write_file(tmp_path, "harness/domain/utils.py", '"""Misc."""\n\ndef handle(item):\n    return item\n')
+        utils_diff = (
+            "diff --git a/harness/domain/utils.py b/harness/domain/utils.py\n"
+            "new file mode 100644\n--- /dev/null\n+++ b/harness/domain/utils.py\n"
+            '@@ -0,0 +1,4 @@\n+"""Misc."""\n+def handle(item):\n+    return item\n'
+        )
+        engine = AdjudicationEngine(rule_config=RuleConfig(allowed_layers=()))
+        rep2 = engine.adjudicate("# Support dynamic types", utils_diff, repo_root=tmp_path)
+        blades2 = {b.blade: b.passed for b in rep2.blade_evaluations}
+        assert blades2[BladeType.ABSTRACTION_GRANULARITY] is False
+        assert rep2.verdict == Verdict.REJECT_REFACTOR
+
+        _write_file(tmp_path, "harness/domain/workflow.py", '"""Workflow."""\n\ndef run():\n    a = 1; b = 2\n    return a + b\n')
+        cheat_diff = (
+            "diff --git a/harness/domain/workflow.py b/harness/domain/workflow.py\n"
+            "new file mode 100644\n--- /dev/null\n+++ b/harness/domain/workflow.py\n"
+            '@@ -0,0 +1,4 @@\n+"""Workflow."""\n+def run():\n+    a = 1; b = 2\n+    return a + b\n'
+        )
+        rep4 = engine.adjudicate("# Implement core workflow", cheat_diff, repo_root=tmp_path)
+        blades4 = {b.blade: b.passed for b in rep4.blade_evaluations}
+        assert blades4[BladeType.COMPLEXITY_ROI] is False
+        assert rep4.verdict == Verdict.REJECT_REFACTOR
+
 
 class TestNegativeEquivalenceNoFalsePositives:
     """Legitimate identifiers and patterns must not trigger legacy sample-word false alarms."""

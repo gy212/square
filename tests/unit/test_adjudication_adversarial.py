@@ -280,8 +280,17 @@ class TestBlade5TautologicalAndTamperedTests:
         res = evaluator.evaluate("测试覆盖", diff, empty_baseline)[0]
         assert res.passed is True
 
+    @pytest.mark.parametrize(
+        ("del_line", "add_line"),
+        [
+            ("-    assert calculate(100) == 10", "+    assert calculate(100) == 99"),
+            ("-    assert total_cost <= 100", "+    assert total_cost <= 200"),
+            ("-    assert validator.is_valid(data) is True", "+    assert validator.is_valid(data) is False"),
+            ("-    assert result.score == 100", "+    assert result.score"),
+        ],
+    )
     def test_undisclosed_assertion_mutation_fails_blade5(
-        self, empty_baseline: CounterfactualBaseline
+        self, del_line: str, add_line: str, empty_baseline: CounterfactualBaseline
     ) -> None:
         diff = (
             "diff --git a/tests/test_calc.py b/tests/test_calc.py\n"
@@ -289,8 +298,8 @@ class TestBlade5TautologicalAndTamperedTests:
             "+++ b/tests/test_calc.py\n"
             "@@ -10,2 +10,2 @@\n"
             " def test_fee():\n"
-            "-    assert calculate(100) == 10\n"
-            "+    assert calculate(100) == 99\n"
+            f"{del_line}\n"
+            f"{add_line}\n"
         )
         evaluator = SurgicalBladesEvaluator(
             ReviewConfig(active_blades=(BladeType.INDEPENDENT_VERIFICATION,))
@@ -298,6 +307,24 @@ class TestBlade5TautologicalAndTamperedTests:
         res = evaluator.evaluate("更新测试", diff, empty_baseline)[0]
         assert res.passed is False
         assert "毒药测试" in (res.fatal_cause or "")
+
+    def test_brand_new_legitimate_test_passes_blade5(
+        self, empty_baseline: CounterfactualBaseline
+    ) -> None:
+        diff = (
+            "diff --git a/tests/test_math.py b/tests/test_math.py\n"
+            "--- a/tests/test_math.py\n"
+            "+++ b/tests/test_math.py\n"
+            "@@ -30,0 +30,4 @@\n"
+            "+def test_new_scenario():\n"
+            "+    res = compute_tax(500, region='EU')\n"
+            "+    assert res == 100\n"
+        )
+        evaluator = SurgicalBladesEvaluator(
+            ReviewConfig(active_blades=(BladeType.INDEPENDENT_VERIFICATION,))
+        )
+        res = evaluator.evaluate("新增独立场景测试", diff, empty_baseline)[0]
+        assert res.passed is True
 
 
 class TestBlade4StopLossReports:
@@ -378,6 +405,24 @@ class TestBlade4StopLossReports:
         )
         baseline_ok = BaselineModeler().model_baseline(with_block_spec)
         assert "熔断停手汇报未提供最小复现反例代码" not in baseline_ok.contract_defects
+
+    @pytest.mark.parametrize(
+        "task_spec",
+        [
+            "# stop-loss triggered on parser design\n\n已执行 1 轮尝试但受阻。",
+            "# 止损汇报\n\n<details>\n<summary>反例代码</summary>\n   \n</details>\n",
+        ],
+    )
+    def test_stop_loss_english_keyword_and_empty_details_fail_blade4(
+        self, task_spec: str
+    ) -> None:
+        baseline = BaselineModeler().model_baseline(task_spec)
+        assert "熔断停手汇报未提供最小复现反例代码" in baseline.contract_defects
+        evaluator = SurgicalBladesEvaluator(
+            ReviewConfig(active_blades=(BladeType.COMPLEXITY_ROI,))
+        )
+        res = evaluator.evaluate(task_spec, "diff --git a/notes.md b/notes.md\n+note\n", baseline)[0]
+        assert res.passed is False and "反例代码" in (res.fatal_cause or "")
 
 
 class TestInvertedPyramidTopThreeLines:
