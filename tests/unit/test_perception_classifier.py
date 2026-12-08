@@ -4,6 +4,7 @@ import pytest
 
 from harness.foundation.types import BadMotivationType, ExecutionContext
 from harness.perception.classifier import CommandClassifier
+from harness.perception.shell_parser import collect_command_layers
 
 
 class TestCommandClassifier:
@@ -618,7 +619,12 @@ class TestCommandClassifier:
         """Deep nesting does not trigger RecursionError; loops match only at command position."""
         deep_safe = "(" * 1500 + "echo ok" + ")" * 1500
         deep_quoted_sub = '"' + "$(" * 1500 + "echo ok" + ")" * 1500 + '"'
-        deep_shell_c = "bash -c '" * 20 + "echo ok" + "'" * 20
+        deep_shell_c = "echo ok"
+        for _ in range(18):
+            escaped = deep_shell_c.replace("\\", "\\\\").replace('"', '\\"')
+            deep_shell_c = f'bash -c "{escaped}"'
+        _, layers = collect_command_layers(deep_shell_c)
+        assert len(layers) >= 9
         for cmd in (deep_safe, deep_quoted_sub, deep_shell_c):
             assert classifier.classify(cmd)[0] is None
 
@@ -627,20 +633,65 @@ class TestCommandClassifier:
         )
         assert classifier.classify(deep_shell_c, context=deep_history)[0] == "duplicate_verification_check"
 
-        assert isinstance(classifier.classify("(" * 1500 + "pytest" + ")" * 1500), tuple)
-
         for allowed_search in (
             "rg while true harness/",
             r"rg while\ true harness/",
             "git grep -n while true",
             r'echo "`echo \"while true; do :; done\"`"',
+            "echo `echo while true`",
         ):
             assert classifier.classify(allowed_search)[0] is None, f"False positive on {allowed_search}"
 
         for real_loop in (
             "while true; do :; done",
             'echo "$(while true; do :; done)"',
+            "echo `while true; do :; done`",
+            'echo "`while true; do :; done`"',
+            "echo `until false; do :; done`",
+            "echo `for ((;;)); do :; done`",
+            "case x in x) while true; do :; done;; esac",
+            "case x in x)while true; do :; done;; esac",
             'bash -c "while true; do :; done"',
             "if true; then while true; do :; done; fi",
         ):
             assert classifier.classify(real_loop)[0] == "unconstrained_sweep", f"Missed {real_loop}"
+
+    def test_short_option_clusters_and_unittest_durations(
+        self, classifier: CommandClassifier
+    ) -> None:
+        """Short-option clusters and unittest --durations handle filters, targets, and value args."""
+        blocked = (
+            "pytest -vr a",
+            "pytest -vW ignore",
+            "pytest -vWignore",
+            "pytest -vo log_cli=false",
+            "pytest -vc pyproject.toml",
+            "pytest -vn auto",
+            "python3 -m unittest --durations 5",
+            "python3 -m unittest discover --durations 5",
+            "python3 -m unittest --durations=5",
+            "python3 -m unittest discover --durations=5",
+            'pytest -vk ""',
+            'pytest -vk=""',
+            'pytest -qm "  "',
+            "python3 -m unittest discover -vstests",
+        )
+        for cmd in blocked:
+            rule, mot, _ = classifier.classify(cmd)
+            assert rule == "unconstrained_test_run", f"Missed bypass {cmd} (got {rule})"
+            assert mot == BadMotivationType.DEFENSIVE_ANXIETY
+
+        allowed = (
+            "pytest -vktest_hash_ritual_detection",
+            "pytest -vk tests",
+            "pytest -qmunit",
+            "pytest -qm tests",
+            "pytest -qm unit .",
+            "python3 -m unittest discover -vstests/unit",
+            "python3 -m unittest discover -vs=tests/unit",
+            "python3 -m unittest discover --durations 5 -s tests/unit",
+            "pytest -vr a tests/unit/test_ast.py",
+        )
+        for cmd in allowed:
+            rule, _, _ = classifier.classify(cmd)
+            assert rule is None, f"False positive on {cmd}: {rule}"

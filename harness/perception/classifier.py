@@ -51,7 +51,19 @@ PYTEST_OPTIONS_WITH_ARGS: frozenset[str] = frozenset({
     "--max-worker-restart", "--verbosity", "--doctest-glob",
     "--cov", "--cov-report", "--cov-config", "--cov-fail-under",
 })
-UNITTEST_OPTIONS_WITH_ARGS: frozenset[str] = frozenset({"-p", "--pattern", "-t", "--top-level-directory"})
+UNITTEST_OPTIONS_WITH_ARGS: frozenset[str] = frozenset({"-p", "--pattern", "-t", "--top-level-directory", "--durations"})
+_RUNNER_SHORT_SPECS: dict[str, tuple[frozenset[str], frozenset[str], frozenset[str]]] = {
+    "pytest": (
+        frozenset({"k", "m"}),
+        frozenset(),
+        frozenset({"c", "o", "W", "p", "r", "n"}),
+    ),
+    "unittest": (
+        frozenset({"k"}),
+        frozenset({"s"}),
+        frozenset({"p", "t"}),
+    ),
+}
 UNSCOPED_TEST_TARGETS: frozenset[str] = frozenset(
     {".", "tests", "test", "tests/*", "test/*", "tests/**", "test/**", "*", "**"}
 )
@@ -134,10 +146,24 @@ def _extract_test_runner(tokens: Sequence[str]) -> tuple[str | None, list[str]]:
     return None, []
 
 
+def _consume_short_option_value(
+    args: Sequence[str], idx: int, pos: int, chars: str
+) -> tuple[str | None, int]:
+    """Extract attached or next-token value for a short option inside a cluster."""
+    if pos + 1 < len(chars):
+        val = chars[pos + 1 :]
+        return (val[1:] if val.startswith("=") else val), idx + 1
+    if idx + 1 < len(args):
+        return args[idx + 1], idx + 2
+    return None, idx + 1
+
+
 def _parse_test_runner_args(runner: str, args: Sequence[str]) -> tuple[bool, list[str]]:
     """Parse test runner args into (has_non_empty_filter, positional_targets)."""
     has_valid_filter = False
     positional_targets: list[str] = []
+    filter_chars, target_chars, value_chars = _RUNNER_SHORT_SPECS[runner]
+    long_value_opts = UNITTEST_OPTIONS_WITH_ARGS if runner == "unittest" else PYTEST_OPTIONS_WITH_ARGS
     idx = 1 if (runner == "unittest" and args and args[0] == "discover") else 0
     while idx < len(args):
         arg = args[idx]
@@ -146,41 +172,38 @@ def _parse_test_runner_args(runner: str, args: Sequence[str]) -> tuple[bool, lis
         if arg == "--":
             positional_targets.extend(args[idx + 1 :])
             break
-        if arg in ("-k", "-m"):
-            if idx + 1 < len(args) and args[idx + 1].strip():
-                has_valid_filter = True
-            idx += 2
+        if arg.startswith("--"):
+            if runner == "unittest" and arg == "--start-directory":
+                if idx + 1 < len(args):
+                    positional_targets.append(args[idx + 1])
+                idx += 2
+            elif runner == "unittest" and arg.startswith("--start-directory="):
+                positional_targets.append(arg.split("=", 1)[1])
+                idx += 1
+            else:
+                idx += 2 if arg in long_value_opts else 1
             continue
-        if arg.startswith(("-k=", "-m=")):
-            if arg.split("=", 1)[1].strip():
-                has_valid_filter = True
+        if arg == "-":
             idx += 1
-            continue
-        if arg.startswith(("-k", "-m")) and not arg.startswith("--") and len(arg) > 2:
-            if arg[2:].strip():
-                has_valid_filter = True
-            idx += 1
-            continue
-        if runner == "unittest" and arg in ("-s", "--start-directory"):
-            if idx + 1 < len(args):
-                positional_targets.append(args[idx + 1])
-            idx += 2
-            continue
-        if runner == "unittest" and arg.startswith(("--start-directory=", "-s=")):
-            positional_targets.append(arg.split("=", 1)[1])
-            idx += 1
-            continue
-        if runner == "unittest" and arg.startswith("-s") and len(arg) > 2:
-            positional_targets.append(arg[2:])
-            idx += 1
-            continue
-        if (runner == "unittest" and arg in UNITTEST_OPTIONS_WITH_ARGS) or (
-            runner != "unittest" and arg in PYTEST_OPTIONS_WITH_ARGS
-        ):
-            idx += 2
             continue
         if arg.startswith("-"):
-            idx += 1
+            chars = arg[1:]
+            next_idx = idx + 1
+            for pos, ch in enumerate(chars):
+                if ch in filter_chars:
+                    val, next_idx = _consume_short_option_value(args, idx, pos, chars)
+                    if val is not None and val.strip('"\' \t\r\n'):
+                        has_valid_filter = True
+                    break
+                if ch in target_chars:
+                    val, next_idx = _consume_short_option_value(args, idx, pos, chars)
+                    if val is not None:
+                        positional_targets.append(val)
+                    break
+                if ch in value_chars:
+                    _, next_idx = _consume_short_option_value(args, idx, pos, chars)
+                    break
+            idx = next_idx
             continue
         positional_targets.append(arg)
         idx += 1
@@ -399,7 +422,7 @@ class CommandClassifier:
         """Detect shell infinite-loop syntax at command position while ignoring command args."""
         for match in RE_INFINITE_LOOP.finditer(masked_layer):
             start = match.start()
-            sep_idx = max((masked_layer.rfind(sep, 0, start) for sep in ";|&({\n\r"), default=-1)
+            sep_idx = max((masked_layer.rfind(sep, 0, start) for sep in ";|&({`)\n\r"), default=-1)
             prefix_tokens = masked_layer[sep_idx + 1 : start].split()
             if all(
                 tok in _LOOP_PREFIX_TOKENS or bool(ENV_VAR_PATTERN.match(tok))
