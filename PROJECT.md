@@ -18,8 +18,8 @@ A malleable Harness framework for AI Coding Agents to reshape model behavior mot
 
 1. **Contract Layering & SSOT Sync**:
    - Source contracts under `specs/` follow a universal-kernel + pluggable-stack-pack layout: 2 resident contracts (`engineering_contract.md`, `communication_contract.md`), 1 pluggable stack pack (`packs/python_cli.md`), and 3 on-demand workflow contracts (`issue_contract.md`, `pr_contract.md`, `review_contract.md`).
-   - All rules use unified semantic short IDs (`R-ONTOLOGY`, `R-SSOT`, `R-FIRST-PRINCIPLES`, `R-MIN-VERIFY`, `R-COHESION`, `R-ALIGNMENT`, `R-FAIL-FAST`, `R-TEST`, `R-COMM`, `R-WORKFLOW`), replacing legacy numbered section references.
-   - `harness/cli/bootstrap.py` (`_render_square_markdown_block()` for `AGENTS.md` and the minimal pointer block for `CLAUDE.md`) is the single code injection source synced across managed repository files; `CLAUDE.md` points to `AGENTS.md` as SSOT instead of duplicating guidance.
+   - All rules use unified semantic short IDs (`R-ONTOLOGY`, `R-SSOT`, `R-FIRST-PRINCIPLES`, `R-MIN-VERIFY`, `R-COHESION`, `R-ALIGNMENT`, `R-FAIL-FAST`, `R-SECURITY`, `R-RELIABILITY`, `R-TEST`, `R-COMM`, `R-WORKFLOW`), replacing legacy numbered section references.
+   - `harness/cli/bootstrap.py` routes `AGENTS.md` managed injection between `_render_square_specs_pointer_block()` (when both resident `specs/` contracts exist) and `_render_square_markdown_block()` (self-contained summary for external repos), while `CLAUDE.md` uses a minimal pointer block delegating to `AGENTS.md` as SSOT.
 2. **Natural-Language Non-Gating Boundary**:
    - `specs/communication_contract.md` (`R-COMM`) is enforced strictly through source contracts, managed prompt injection, and human/LLM review.
    - **Hard boundary**: Never implement vocabulary blacklists or regex static gates against natural-language dialogue prose inside `square check` or `square hook` (mechanical prose filtering produces false positives on legitimate causal reasoning and encourages obfuscated phrasing). Deterministic runtime blocking is strictly scoped to Shell command PreToolUse hooks (`harness/perception/` + `harness/cli/hooks.py`).
@@ -38,7 +38,7 @@ Every feature from the Survey phase is mapped to its assigned milestone.
 | 1 | Core Rigor Criterion | Engineering rigor depends solely on essence, real execution, and aligned evidence — not check count or defense thickness | M1 | `specs/engineering_contract.md` |
 | 2 | Domain Ontology & Abstraction | Concept attribution three questions; upward abstraction; ban on trigger-sample hardcoded branches | M1 | `R-ONTOLOGY` |
 | 3 | Value Closure & Evolution | Build-and-use integration; single source of truth (SSOT); staged-delivery & public-contract deprecation boundaries | M1 | `R-SSOT` |
-| 4 | First-Principles & Stop-Loss | Minimal causality/invariant check; 1-round stop-loss circuit breaker when core assumptions fail or complexity explodes | M1 | `R-FIRST-PRINCIPLES` |
+| 4 | First-Principles & Stop-Loss | Minimal causality/invariant check; minimal-diagnosis & 2-round stop-loss circuit breaker when core assumptions fail or complexity explodes | M1 | `R-FIRST-PRINCIPLES` |
 | 5 | Minimal Verification & Answer-and-Stop | 4-element admission; single-point verification for leaf changes; direct downstream regression for L0/L1 base changes | M1 | `R-MIN-VERIFY` |
 | 6 | Single Responsibility & High Cohesion | Non-empty opening docstring responsibility; ban `utils/helpers/common/misc`, mechanical slicing & `__init__.py` logic | M1 | `R-COHESION` |
 | 7 | Explicit Alignment & Continuous Advance | Pre-align scope; advance under authorization; 5-item ask whitelist; candid pushback against regressions | M1 | `R-ALIGNMENT` |
@@ -158,11 +158,12 @@ Every feature from the Survey phase is mapped to its assigned milestone.
 │       ├── check_runner.py        # check & baseline execution orchestrator
 │       ├── contract_runner.py     # contract-check CLI runner & text/JSON formatter
 │       ├── entrypoint.py          # Main CLI commands (init, check, baseline, intercept, hook, review, contract-check, case)
+│       ├── hook_installer.py      # Idempotent Antigravity, Claude Code & Git pre-commit hook installer
 │       ├── hook_session.py        # Cross-process hook session & duplicate check state
 │       ├── hooks.py               # Agent lifecycle hook stdin/stdout adapters
 │       └── review_runner.py       # review (--emit-prompt / --draft / LLM) & case CLI orchestrator
 ├── specs/                         # Source contracts (2 resident + 1 stack pack + 3 on-demand)
-│   ├── engineering_contract.md    # Resident: universal engineering/testing kernel + static gate index
+│   ├── engineering_contract.md    # Resident: universal engineering/testing kernel + 3-layer defense boundary
 │   ├── communication_contract.md  # Resident: clear expression, honest boundary & anti-sycophancy contract
 │   ├── packs/
 │   │   └── python_cli.md          # Stack pack: Python / CLI / AST boundary examples SSOT
