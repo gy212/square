@@ -33,9 +33,7 @@ from harness.foundation.exceptions import (
 class TestBootstrapInitProject:
     """Verify init_project, hook command modes, worktrees, and src/ package detection."""
 
-    def test_init_empty_directory_creates_defaults_and_new_schema(
-        self, tmp_path: Path
-    ) -> None:
+    def test_init_empty_directory_creates_defaults_and_new_schema(self, tmp_path: Path) -> None:
         summary = init_project(tmp_path)
 
         assert summary["project_name"] == tmp_path.name
@@ -76,10 +74,12 @@ class TestBootstrapInitProject:
         for doc_text in (agents_doc, claude_doc):
             assert SQUARE_MARKER_START in doc_text and SQUARE_MARKER_END in doc_text
         for token in (
-            "square check .", "R-COHESION", "R-SSOT", "R-WORKFLOW", "<= 35",
+            "square check .", "R-COHESION", "R-SSOT", "R-SECURITY", "R-RELIABILITY",
+            "R-WORKFLOW", "<= 35", "防过度工程", "连续 2 轮", "宽泛 `except` 静默吞异常",
             "`feat`", "`fix`", "`refactor`", "`perf`", "`docs`", "`test`", "`chore`",
         ):
             assert token in agents_doc
+        assert "except: pass" not in agents_doc
         assert "Square Constraint Engineering Rules" not in agents_doc
         assert "## 1. 架构变更与清理" not in agents_doc
         assert "AGENTS.md" in claude_doc and "SSOT" in claude_doc
@@ -87,31 +87,76 @@ class TestBootstrapInitProject:
 
         repo_root = Path(__file__).resolve().parents[2]
         sync_dir = tmp_path / "repo_sync"
-        sync_dir.mkdir()
+        (sync_dir / "specs").mkdir(parents=True)
         for doc_name in ("AGENTS.md", "CLAUDE.md"):
             shutil.copy2(repo_root / doc_name, sync_dir / doc_name)
+        shutil.copy2(
+            repo_root / "specs" / "engineering_contract.md",
+            sync_dir / "specs" / "engineering_contract.md",
+        )
         sync_res = init_project(sync_dir)
         assert sync_res["files"]["AGENTS.md"] == "unchanged"
         assert sync_res["files"]["CLAUDE.md"] == "unchanged"
+        sync_agents = (sync_dir / "AGENTS.md").read_text(encoding="utf-8")
+        assert "Square 约束工程门禁入口" in sync_agents and "R-WORKFLOW" in sync_agents
+        assert "R-COHESION" not in sync_agents and "R-TEST" not in sync_agents
 
-        agy_hooks = json.loads(
-            (tmp_path / ".agents" / "hooks.json").read_text(encoding="utf-8")
-        )
+        agy_hooks = json.loads((tmp_path / ".agents" / "hooks.json").read_text(encoding="utf-8"))
         assert agy_hooks["square"]["PreToolUse"][0]["matcher"] == "run_command"
-        assert (
-            agy_hooks["square"]["PreToolUse"][0]["hooks"][0]["command"] == expected_agy
-        )
+        assert agy_hooks["square"]["PreToolUse"][0]["hooks"][0]["command"] == expected_agy
 
-        claude_settings = json.loads(
-            (tmp_path / ".claude" / "settings.json").read_text(encoding="utf-8")
-        )
+        claude_settings = json.loads((tmp_path / ".claude" / "settings.json").read_text(encoding="utf-8"))
         pre_hooks = claude_settings["hooks"]["PreToolUse"]
         assert pre_hooks[0]["matcher"] == "Bash"
         assert pre_hooks[0]["hooks"][0]["command"] == expected_claude
 
-    def test_init_detects_root_and_src_packages_with_expanded_exclusions(
-        self, tmp_path: Path
-    ) -> None:
+    def test_init_full_specs_pointer_lifecycle_and_negative_boundaries(self, tmp_path: Path) -> None:
+        spec_repo = tmp_path / "full_specs_repo"
+        contract_file = spec_repo / "specs" / "engineering_contract.md"
+        contract_file.parent.mkdir(parents=True)
+        contract_file.write_text("# Contract\n", encoding="utf-8")
+
+        created = init_project(spec_repo)
+        assert created["files"]["AGENTS.md"] == "created"
+        ptr_doc = (spec_repo / "AGENTS.md").read_text(encoding="utf-8")
+        for token in (
+            SQUARE_MARKER_START, SQUARE_MARKER_END, "Square 约束工程门禁入口",
+            "specs/engineering_contract.md", "specs/communication_contract.md",
+            "square check .", "R-WORKFLOW", "<= 35",
+            "`feat`", "`fix`", "`refactor`", "`perf`", "`docs`", "`test`", "`chore`",
+        ):
+            assert token in ptr_doc
+        for omitted in ("R-COHESION", "R-TEST", "R-SECURITY", "R-RELIABILITY"):
+            assert omitted not in ptr_doc
+        assert init_project(spec_repo)["files"]["AGENTS.md"] == "unchanged"
+
+        contract_file.unlink()
+        switched_full = init_project(spec_repo)
+        assert switched_full["files"]["AGENTS.md"] == "updated"
+        full_doc = (spec_repo / "AGENTS.md").read_text(encoding="utf-8")
+        assert "R-COHESION" in full_doc and "R-SECURITY" in full_doc and "R-RELIABILITY" in full_doc
+        assert "Square 约束工程门禁入口" not in full_doc
+        assert init_project(spec_repo)["files"]["AGENTS.md"] == "unchanged"
+
+        contract_file.write_text("# Contract Restored\n", encoding="utf-8")
+        switched_back = init_project(spec_repo)
+        assert switched_back["files"]["AGENTS.md"] == "updated"
+        assert (spec_repo / "AGENTS.md").read_text(encoding="utf-8") == ptr_doc
+        assert init_project(spec_repo)["files"]["AGENTS.md"] == "unchanged"
+
+        # Negative boundaries: directory named engineering_contract.md or missing engineering_contract.md
+        dir_repo = tmp_path / "specs_dir_boundary"
+        (dir_repo / "specs" / "engineering_contract.md").mkdir(parents=True)
+        init_project(dir_repo)
+        assert "R-COHESION" in (dir_repo / "AGENTS.md").read_text(encoding="utf-8")
+
+        partial_repo = tmp_path / "specs_partial_boundary"
+        (partial_repo / "specs").mkdir(parents=True)
+        (partial_repo / "specs" / "communication_contract.md").write_text("# Comm\n", encoding="utf-8")
+        init_project(partial_repo)
+        assert "R-COHESION" in (partial_repo / "AGENTS.md").read_text(encoding="utf-8")
+
+    def test_init_detects_root_and_src_packages_with_expanded_exclusions(self, tmp_path: Path) -> None:
         for pkg in ("core_api", "billing"):
             pkg_dir = tmp_path / pkg
             pkg_dir.mkdir()
@@ -142,9 +187,7 @@ class TestBootstrapInitProject:
         (src_proj / "src" / "dist" / "__init__.py").write_text("", encoding="utf-8")
         assert detect_top_level_packages(src_proj) == ["alpha", "zeta"]
 
-    def test_init_with_git_and_worktree_installs_pre_commit(
-        self, tmp_path: Path
-    ) -> None:
+    def test_init_with_git_and_worktree_installs_pre_commit(self, tmp_path: Path) -> None:
         repo = tmp_path / "std_repo"
         (repo / ".git").mkdir(parents=True)
 
@@ -162,15 +205,9 @@ class TestBootstrapInitProject:
 
         custom_script = "#!/bin/sh\necho custom-hook\n"
         hook_path.write_text(custom_script, encoding="utf-8")
-        assert (
-            init_project(repo, force=False)["files"][".git/hooks/pre-commit"]
-            == "skipped"
-        )
+        assert init_project(repo, force=False)["files"][".git/hooks/pre-commit"] == "skipped"
         assert hook_path.read_text(encoding="utf-8") == custom_script
-        assert (
-            init_project(repo, force=True)["files"][".git/hooks/pre-commit"]
-            == "updated"
-        )
+        assert init_project(repo, force=True)["files"][".git/hooks/pre-commit"] == "updated"
         assert "# square-managed" in hook_path.read_text(encoding="utf-8")
 
         main_git = tmp_path / "main_repo" / ".git"
@@ -191,20 +228,14 @@ class TestBootstrapInitProject:
         sub_git.mkdir(parents=True)
         sub_dir = tmp_path / "sub_a"
         sub_dir.mkdir()
-        (sub_dir / ".git").write_text(
-            f"gitdir: {os.path.relpath(sub_git, sub_dir)}\n", encoding="utf-8"
-        )
+        (sub_dir / ".git").write_text(f"gitdir: {os.path.relpath(sub_git, sub_dir)}\n", encoding="utf-8")
         sub_res = init_project(sub_dir)
         sub_hook = sub_git / "hooks" / "pre-commit"
         assert sub_hook.is_file()
         assert sub_res["files"][str(sub_hook)] == "created"
 
-    def test_init_idempotent_preserves_user_content_and_upgrades_hooks(
-        self, tmp_path: Path
-    ) -> None:
-        (tmp_path / "AGENTS.md").write_text(
-            "# Team Agents\n\nKeep this header.\n", encoding="utf-8"
-        )
+    def test_init_idempotent_preserves_user_content_and_upgrades_hooks(self, tmp_path: Path) -> None:
+        (tmp_path / "AGENTS.md").write_text("# Team Agents\n\nKeep this header.\n", encoding="utf-8")
         (tmp_path / "CLAUDE.md").write_text(
             f"# User Intro\n\n{SQUARE_MARKER_START}\nstale\n{SQUARE_MARKER_END}\n\n# Footer\n",
             encoding="utf-8",
@@ -256,19 +287,11 @@ class TestBootstrapInitProject:
         assert "stale" not in updated_claude and "square check ." not in updated_claude
         assert "AGENTS.md" in updated_claude
 
-        claude_data = json.loads(
-            (tmp_path / ".claude" / "settings.json").read_text(encoding="utf-8")
-        )
+        claude_data = json.loads((tmp_path / ".claude" / "settings.json").read_text(encoding="utf-8"))
         assert claude_data["permissions"] == {"allow": ["Read"]}
         assert len(claude_data["hooks"]["PreToolUse"]) == 3
-        assert (
-            claude_data["hooks"]["PreToolUse"][1]["hooks"][0]["command"]
-            == "echo 'harness.cli.entrypoint hook --agent claude'"
-        )
-        assert (
-            claude_data["hooks"]["PreToolUse"][2]["hooks"][0]["command"]
-            == "square hook --agent claude"
-        )
+        assert claude_data["hooks"]["PreToolUse"][1]["hooks"][0]["command"] == "echo 'harness.cli.entrypoint hook --agent claude'"
+        assert claude_data["hooks"]["PreToolUse"][2]["hooks"][0]["command"] == "square hook --agent claude"
 
         second = init_project(tmp_path, force=False)
         assert second["files"] == {
@@ -373,9 +396,7 @@ class TestBootstrapInitProject:
         res1 = init_project(proj, create_baseline=True, python_bin="python3")
         assert res1["baseline_entries"] == 1
         assert res1["files"][".harness-baseline.json"] == "created"
-        agy_cmd = json.loads(
-            (proj / ".agents" / "hooks.json").read_text(encoding="utf-8")
-        )["square"]["PreToolUse"][0]["hooks"][0]["command"]
+        agy_cmd = json.loads((proj / ".agents" / "hooks.json").read_text(encoding="utf-8"))["square"]["PreToolUse"][0]["hooks"][0]["command"]
         assert agy_cmd == "python3 -m harness.cli.entrypoint hook --agent antigravity"
 
         res2 = init_project(proj, force=False, create_baseline=True)
@@ -392,9 +413,7 @@ class TestBootstrapInitProject:
         with pytest.raises(ConfigurationError):
             build_hook_command("hook --agent claude", python_bin="   ")
 
-    def test_cli_init_json_and_text_and_missing_dir(
-        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
-    ) -> None:
+    def test_cli_init_json_and_text_and_missing_dir(self, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
         assert main(["init", str(tmp_path), "--json"]) == 0
         payload = json.loads(capsys.readouterr().out)
         assert payload["project_name"] == tmp_path.name
@@ -408,20 +427,14 @@ class TestBootstrapInitProject:
 class TestExternalProjectCheckAndSelfDogfood:
     """Verify LayeringRule consumes allowed_layers on external repos and check . passes cleanly."""
 
-    def test_external_project_reverse_layer_and_cycle_enforced_by_check(
-        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
-    ) -> None:
+    def test_external_project_reverse_layer_and_cycle_enforced_by_check(self, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
         for pkg in ("db", "api"):
             pkg_dir = tmp_path / pkg
             pkg_dir.mkdir()
             (pkg_dir / "__init__.py").write_text('"""Package init."""\n', encoding="utf-8")
 
-        (tmp_path / "db" / "models.py").write_text(
-            '"""Database models."""\n\nimport api.routes\n', encoding="utf-8"
-        )
-        (tmp_path / "api" / "routes.py").write_text(
-            '"""API routes."""\n\nimport db.models\n', encoding="utf-8"
-        )
+        (tmp_path / "db" / "models.py").write_text('"""Database models."""\n\nimport api.routes\n', encoding="utf-8")
+        (tmp_path / "api" / "routes.py").write_text('"""API routes."""\n\nimport db.models\n', encoding="utf-8")
 
         assert main(["init", str(tmp_path), "--layers", "db,api"]) == 0
         _ = capsys.readouterr()
@@ -433,15 +446,11 @@ class TestExternalProjectCheckAndSelfDogfood:
         assert "Reverse layer import" in fail_out
         assert "[import_cycles]" in fail_out
 
-        (tmp_path / "db" / "models.py").write_text(
-            '"""Database models."""\n\nVALUE = 1\n', encoding="utf-8"
-        )
+        (tmp_path / "db" / "models.py").write_text('"""Database models."""\n\nVALUE = 1\n', encoding="utf-8")
         assert main(["check", str(tmp_path)]) == 0
         assert "0 architecture violations" in capsys.readouterr().out
 
-    def test_square_repo_entrypoint_check_passes_with_zero_warnings_on_stderr(
-        self,
-    ) -> None:
+    def test_square_repo_entrypoint_check_passes_with_zero_warnings_on_stderr(self) -> None:
         repo_root = Path(__file__).resolve().parents[2]
         proc = subprocess.run(
             [sys.executable, "-m", "harness.cli.entrypoint", "check", "."],
@@ -457,9 +466,7 @@ class TestExternalProjectCheckAndSelfDogfood:
 class TestHookStdinCLI:
     """Verify evaluate_hook_stdin, hook_session polyglot tracking, and case hint injection."""
 
-    def test_antigravity_hook_allow_and_deny_via_cli(
-        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-    ) -> None:
+    def test_antigravity_hook_allow_and_deny_via_cli(self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
         allow_payload = {"toolCall": {"id": "toolu_01", "name": "run_command", "args": {"CommandLine": "cat README.md"}}}
         monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(allow_payload)))
         assert main(["hook", "--agent", "antigravity"]) == 0
@@ -482,9 +489,7 @@ class TestHookStdinCLI:
         assert main(["hook", "--agent", "antigravity"]) == 0
         assert json.loads(capsys.readouterr().out) == {"decision": "ask"}
 
-    def test_claude_hook_defers_allow_and_blocks_via_cli_and_adapter(
-        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-    ) -> None:
+    def test_claude_hook_defers_allow_and_blocks_via_cli_and_adapter(self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
         allow_payload = {"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": "ruff format harness/"}}
         monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(allow_payload)))
         assert main(["hook", "--agent", "claude"]) == 0
@@ -507,9 +512,7 @@ class TestHookStdinCLI:
         assert main(["hook", "--agent", "claude"]) == 0
         assert json.loads(capsys.readouterr().out) == {}
 
-    def test_codex_and_invalid_empty_stdin_handling(
-        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-    ) -> None:
+    def test_codex_and_invalid_empty_stdin_handling(self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
         codex_block = evaluate_hook_stdin({"command": "md5sum state.py"}, agent="auto")
         assert codex_block["allow"] is False
         assert codex_block["action"] == "intercept"
@@ -533,15 +536,9 @@ class TestHookStdinCLI:
             assert json.loads(capsys.readouterr().out) == expected_dict
 
     def test_hook_upward_config_discovery_and_polyglot_session_dedup(
-        self,
-        tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
-        capsys: pytest.CaptureFixture[str],
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
     ) -> None:
-        (tmp_path / ".harness.json").write_text(
-            json.dumps({"version": "1.0.0", "project_name": "outer"}),
-            encoding="utf-8",
-        )
+        (tmp_path / ".harness.json").write_text(json.dumps({"version": "1.0.0", "project_name": "outer"}), encoding="utf-8")
         repo_dir = tmp_path / "repo"
         (repo_dir / ".git").mkdir(parents=True)
         sub_dir = repo_dir / "src" / "pkg" / "sub"
@@ -583,60 +580,32 @@ class TestHookStdinCLI:
         assert set(state) == {"app.ts", "main.go"}
 
         sid = "poly_session_dedup"
-        vitest_event = {
-            "conversationId": sid,
-            "cwd": str(poly_work),
-            "tool_name": "Bash",
-            "tool_input": {"command": "vitest run app.ts"},
-        }
+        vitest_event = {"conversationId": sid, "cwd": str(poly_work), "tool_name": "Bash", "tool_input": {"command": "vitest run app.ts"}}
         assert evaluate_hook_stdin(vitest_event, agent="claude") == {}
-        assert (
-            evaluate_hook_stdin(vitest_event, agent="claude")["hookSpecificOutput"][
-                "permissionDecision"
-            ]
-            == "deny"
-        )
+        assert evaluate_hook_stdin(vitest_event, agent="claude")["hookSpecificOutput"]["permissionDecision"] == "deny"
 
         ts_file.write_text("export const a = 2;\n", encoding="utf-8")
         os.utime(ts_file, ns=(ts_file.stat().st_atime_ns, ts_file.stat().st_mtime_ns + 1_000_000))
         assert evaluate_hook_stdin(vitest_event, agent="claude") == {}
 
-        assert (
-            evaluate_hook_stdin(vitest_event, agent="claude")["hookSpecificOutput"][
-                "permissionDecision"
-            ]
-            == "deny"
-        )
-        edit_event = {
-            "conversationId": sid,
-            "tool_name": "Edit",
-            "tool_input": {"file_path": str(ts_file)},
-        }
+        assert evaluate_hook_stdin(vitest_event, agent="claude")["hookSpecificOutput"]["permissionDecision"] == "deny"
+        edit_event = {"conversationId": sid, "tool_name": "Edit", "tool_input": {"file_path": str(ts_file)}}
         assert evaluate_hook_stdin(edit_event, agent="claude") == {}
         assert evaluate_hook_stdin(vitest_event, agent="claude") == {}
 
-    def test_venv_hook_command_preserves_symlink_and_runs_isolated(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_venv_hook_command_preserves_symlink_and_runs_isolated(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         symlink_dir = tmp_path / "fake_venv" / "bin"
         symlink_dir.mkdir(parents=True)
         fake_py = symlink_dir / "python"
         fake_py.symlink_to(sys.executable)
         monkeypatch.setattr(sys, "executable", str(fake_py))
-        assert build_hook_command("hook --agent claude", portable=False).startswith(
-            f"{shlex.quote(str(fake_py))} -m harness.cli.entrypoint"
-        )
-        assert build_hook_command(
-            "hook --agent claude", python_bin=str(fake_py)
-        ).startswith(f"{shlex.quote(str(fake_py))} -m harness.cli.entrypoint")
+        assert build_hook_command("hook --agent claude", portable=False).startswith(f"{shlex.quote(str(fake_py))} -m harness.cli.entrypoint")
+        assert build_hook_command("hook --agent claude", python_bin=str(fake_py)).startswith(f"{shlex.quote(str(fake_py))} -m harness.cli.entrypoint")
         monkeypatch.undo()
 
         repo_root = Path(__file__).resolve().parents[2]
         venv_dir = tmp_path / "real_venv"
-        subprocess.run(
-            [sys.executable, "-m", "venv", "--without-pip", str(venv_dir)],
-            check=True,
-        )
+        subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(venv_dir)], check=True)
         venv_py = venv_dir / "bin" / "python"
         site_packages = next(venv_dir.glob("lib/python*/site-packages"))
         (site_packages / "square.pth").write_text(f"{repo_root}\n", encoding="utf-8")
@@ -644,33 +613,20 @@ class TestHookStdinCLI:
         proj = tmp_path / "proj"
         proj.mkdir()
         init_project(proj, python_bin=str(venv_py))
-        agy_cmd = json.loads(
-            (proj / ".agents" / "hooks.json").read_text(encoding="utf-8")
-        )["square"]["PreToolUse"][0]["hooks"][0]["command"]
+        agy_cmd = json.loads((proj / ".agents" / "hooks.json").read_text(encoding="utf-8"))["square"]["PreToolUse"][0]["hooks"][0]["command"]
         assert str(venv_py) in agy_cmd
 
         env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
         env["PYTHONNOUSERSITE"] = "1"
         hook_proc = subprocess.run(
-            shlex.split(agy_cmd),
-            cwd=str(proj),
-            input=json.dumps({
-                "toolCall": {
-                    "name": "run_command",
-                    "args": {"CommandLine": "cat README.md"},
-                }
-            }),
-            text=True,
-            capture_output=True,
-            env=env,
-            check=False,
+            shlex.split(agy_cmd), cwd=str(proj),
+            input=json.dumps({"toolCall": {"name": "run_command", "args": {"CommandLine": "cat README.md"}}}),
+            text=True, capture_output=True, env=env, check=False,
         )
         assert hook_proc.returncode == 0
         assert json.loads(hook_proc.stdout) == {"decision": "ask"}
 
-    def test_layering_intra_package_submodule_root_script_src_and_test_ancestor(
-        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
-    ) -> None:
+    def test_layering_intra_package_submodule_root_script_src_and_test_ancestor(self, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
         proj = tmp_path / "test" / "myproj"
         (proj / "db").mkdir(parents=True)
         (proj / "api").mkdir()
@@ -731,10 +687,7 @@ class TestHookStdinCLI:
     def test_session_dir_security_deletion_invalidation_and_baseline_preservation(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        assert (
-            hook_session.SESSION_DIR
-            == Path.home() / ".cache" / "square" / "hook_sessions"
-        )
+        assert hook_session.SESSION_DIR == Path.home() / ".cache" / "square" / "hook_sessions"
 
         safe_sessions = tmp_path / "sessions"
         monkeypatch.setattr(hook_session, "SESSION_DIR", safe_sessions)
@@ -763,12 +716,7 @@ class TestHookStdinCLI:
         file_b.write_text("y = 2\n", encoding="utf-8")
 
         sid = "baseline_test"
-        ev1 = {
-            "conversationId": sid,
-            "cwd": str(work),
-            "tool_name": "Bash",
-            "tool_input": {"command": "pytest a.py"},
-        }
+        ev1 = {"conversationId": sid, "cwd": str(work), "tool_name": "Bash", "tool_input": {"command": "pytest a.py"}}
         assert evaluate_hook_stdin(ev1, agent="claude") == {}
         assert stat.S_IMODE(private_sessions.stat().st_mode) == 0o700
 
@@ -776,23 +724,13 @@ class TestHookStdinCLI:
         saved1 = json.loads(session_file.read_text(encoding="utf-8"))
         assert set(saved1["workspace_files"]) == {"a.py", "b.py"}
 
-        ev2 = {
-            "conversationId": sid,
-            "cwd": str(work),
-            "tool_name": "Bash",
-            "tool_input": {"command": "ruff check a.py"},
-        }
+        ev2 = {"conversationId": sid, "cwd": str(work), "tool_name": "Bash", "tool_input": {"command": "ruff check a.py"}}
         assert evaluate_hook_stdin(ev2, agent="claude") == {}
         saved2 = json.loads(session_file.read_text(encoding="utf-8"))
         assert saved2["updated_at"] == saved1["updated_at"]
         assert saved2["workspace_files"] == saved1["workspace_files"]
 
-        assert (
-            evaluate_hook_stdin(ev1, agent="claude")["hookSpecificOutput"][
-                "permissionDecision"
-            ]
-            == "deny"
-        )
+        assert evaluate_hook_stdin(ev1, agent="claude")["hookSpecificOutput"]["permissionDecision"] == "deny"
 
         file_b.unlink()
         assert evaluate_hook_stdin(ev1, agent="claude") == {}

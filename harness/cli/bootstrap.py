@@ -27,6 +27,11 @@ EXCLUDED_PACKAGE_DIRS: frozenset[str] = frozenset({
 SQUARE_MARKER_START = "<!-- square:start -->"
 SQUARE_MARKER_END = "<!-- square:end -->"
 PRE_COMMIT_TAG = "# square-managed"
+_WORKFLOW_TITLE_RULE = (
+    "标题统一为 `<type>(<scope>): <简体中文描述>`（分阶段 PR 附 `(#<Issue编号>, k/N)`），"
+    "冒号后中文描述正文 `<= 35` 字（不含前缀与分阶段后缀）；Commit / PR 的 `<type>` 限 7 类："
+    "`feat` / `fix` / `refactor` / `perf` / `docs` / `test` / `chore`（Issue 用 `bug` 替代 `fix`）。"
+)
 
 
 def build_hook_command(subcommand_args: str, *, portable: bool = True, python_bin: str | None = None) -> str:
@@ -107,7 +112,7 @@ def _write_harness_config(target_dir: Path, project_name: str, allowed_layers: l
 
 def _render_square_markdown_block() -> str:
     """Render the Square guidance markdown block wrapped in idempotent markers."""
-    lines = [
+    return "\n".join([
         SQUARE_MARKER_START,
         "## Square 约束工程准则",
         "",
@@ -115,30 +120,43 @@ def _render_square_markdown_block() -> str:
         "",
         "- **`R-COHESION` 静态架构门禁与高内聚**：运行 `square check .`（或 `python3 -m harness.cli.entrypoint check .`）校验单向分层、零循环依赖、非测试模块 `<= 800` 行（`600` 行预警）、函数 `<= 100` 行、模块顶部非空职责说明、纯导出 `__init__.py`、禁跨模块访问 `_` 私有符号；严禁创建 `utils`/`helpers`/`common`/`misc` 杂物箱，严禁分号拼接、嵌套三元或 `part2`/`_impl` 机械切片。",
         "- **`R-ONTOLOGY` / `R-SSOT` 根因修复与破旧立新**：按本体归属定位公共抽象层并覆盖同级场景，严禁按触发样本写 `if` 硬编码或症状兜底；新方案须当场接通同级调用方并清理旧路径，严禁保留无故双轨或 `legacy` 兼容层（跨仓公共契约或已登记跟踪 Issue 的分阶段交付除外）。",
-        "- **`R-FIRST-PRINCIPLES` 第一性原理与受阻熔断**：优先最简直观的因果方案；仅当核心架构假设被证伪或修补导致复杂度失控时停手熔断，交出最小反例与替代方案，常规边界报错自行修复。",
-        "- **`R-FAIL-FAST` 外边界校验与内部快速失败**：仅在外部物理边界（用户输入、文件、CLI/Hook stdin）做校验；内部模块间信任契约，严禁 `getattr(self, \"_...\")` 防御糊墙或 `except: pass` 静默吞异常（非核心旁路须在显式边界捕获并记录原因后降级）。",
+        "- **`R-FIRST-PRINCIPLES` 第一性原理与受阻熔断**：优先最简直观的因果方案、防过度工程；经最小诊断确认核心架构假设不成立，或连续 2 轮修补仍在叠特判导致复杂度失控时停手熔断，交出最小反例与替代方案，常规边界报错自行修复。",
+        "- **`R-FAIL-FAST` 外边界校验与内部快速失败**：仅在外部物理边界（用户输入、文件、CLI/Hook stdin）做校验；内部模块间信任契约，严禁 `getattr(self, \"_...\")` 防御糊墙或宽泛 `except` 静默吞异常（非核心旁路须在显式边界捕获并记录原因后降级）。",
+        "- **`R-SECURITY` / `R-RELIABILITY` 安全脱敏与运行期可靠性**：外部输入防注入与路径穿越，密钥零入库、报错与降级日志须脱敏，安全校验归主链路禁降级；多步写入须保原子或可回滚、防并发竞态，外部 I/O/句柄/子进程须设超时与显式释放，对外接口与持久化格式明确兼容策略。",
         "- **`R-MIN-VERIFY` 最小单点验证与回答即停**：每次验证前明确待回答问题与最小检查对象，定向跑最小受影响测试（如 `pytest tests/unit/test_target.py -q`），得到确定结论即停；共享基座改动须补跑直接下游回归，严禁盲目全仓扫跑或无意义 `md5sum`/`sha256sum` 校验。",
         "- **`R-TEST` 测试红线与等价类覆盖**：写测求全、跑测求准——覆盖触发/同级/负向等价类、真实外部边界与创建→更新→删除→重入生命周期（外部不可控副作用允许最小 Fake/Stub 隔离）；严禁配额凑数、永真/空壳断言、跨模块导入生产 `_` 私有符号、直读文档做字面断言或按轮次乱建测试脚本。",
         "- **`R-ALIGNMENT` / `R-COMM` 清晰对齐与直白沟通**：需求含糊或架构受阻先对齐，获得明确授权后连续推进至落地不碎步索权；沟通直给结论、用通顺短句与因果连接词、禁生造黑话与价值高帽或谄媚套话；未知边界须明示“已确认事实 + 缺失输入或失效条件”；发现方案倒退时直指后果与替代做法，受阻时先用人话讲清卡点（有分叉给利弊与推荐，纯缺权限/配置直说缺项）。",
         "- **`R-WORKFLOW` Commit / Issue / PR / Review 底线**：",
-        "  - 标题统一为 `<type>(<scope>): <简体中文描述>`（分阶段 PR 附 `(#<Issue编号>, k/N)`），冒号后中文描述正文 `<= 35` 字（不含前缀与分阶段后缀）；Commit / PR 的 `<type>` 限 7 类：`feat` / `fix` / `refactor` / `perf` / `docs` / `test` / `chore`（Issue 用 `bug` 替代 `fix`）。",
+        f"  - {_WORKFLOW_TITLE_RULE}",
         "  - Issue 与 PR 按变更规模轻重分级（纯文档/配置/测试用轻量版，业务或接口改动用完整根因与对照版）；区分未完成 `Draft` 与阶段闭环交付 `(#N, k/N)`，未覆盖项须绑定后续跟踪 Issue；严禁全英文撰写或堆砌测试数字与免责套话。",
         "  - 代码审查（`square review`）坚持独立基线建模、同级场景覆核与逐变更风险单元代码级证伪。",
         SQUARE_MARKER_END,
-    ]
-    return "\n".join(lines)
+    ])
+
+
+def _render_square_specs_pointer_block() -> str:
+    """Render a concise Square gate entry block for repositories with full specs/ contracts."""
+    return "\n".join([
+        SQUARE_MARKER_START,
+        "## Square 约束工程门禁入口",
+        "",
+        "本仓库已启用 Square 约束工程门禁，完整工程与测试准则以 [specs/engineering_contract.md](specs/engineering_contract.md) 与 [specs/communication_contract.md](specs/communication_contract.md) 为准，此处不重复复述：",
+        "",
+        "- **提交前门禁**：改动后运行 `square check .`（或 `python3 -m harness.cli.entrypoint check .`）校验静态架构与测试卫生红线。",
+        f"- **`R-WORKFLOW` 标题与类型公共约定**：Commit / Issue / PR {_WORKFLOW_TITLE_RULE}执行 Issue / PR / Review 操作前须先完整读取对应按需契约。",
+        SQUARE_MARKER_END,
+    ])
 
 
 def _render_claude_pointer_block() -> str:
     """Render a concise Square pointer block for CLAUDE.md delegating to AGENTS.md."""
-    lines = [
+    return "\n".join([
         SQUARE_MARKER_START,
         "## Square 约束工程准则",
         "",
         "本仓库的完整工程规范、静态架构门禁与协作契约以 [AGENTS.md](AGENTS.md) 为唯一事实来源（SSOT），所有变更均须先遵循 `AGENTS.md` 中的准则与规范索引。",
         SQUARE_MARKER_END,
-    ]
-    return "\n".join(lines)
+    ])
 
 
 def _find_managed_block_span(existing: str, file_path: Path) -> tuple[int, int] | None:
@@ -147,9 +165,7 @@ def _find_managed_block_span(existing: str, file_path: Path) -> tuple[int, int] 
     ends: list[tuple[int, int]] = []
     offset = 0
 
-    for raw_with_eol, scanned in zip(
-        existing.splitlines(keepends=True), scan_markdown_document(existing)
-    ):
+    for raw_with_eol, scanned in zip(existing.splitlines(keepends=True), scan_markdown_document(existing)):
         if not scanned.in_fence:
             stripped = scanned.raw.strip()
             if stripped == SQUARE_MARKER_START:
@@ -159,19 +175,13 @@ def _find_managed_block_span(existing: str, file_path: Path) -> tuple[int, int] 
             else:
                 unquoted = strip_inline_code_spans(stripped)
                 if SQUARE_MARKER_START in unquoted or SQUARE_MARKER_END in unquoted:
-                    raise ConfigurationError(
-                        f"Inline Square guidance marker is not on its own line in {file_path}",
-                        path=str(file_path),
-                    )
+                    raise ConfigurationError(f"Inline Square guidance marker is not on its own line in {file_path}", path=str(file_path))
         offset += len(raw_with_eol)
 
     if not starts and not ends:
         return None
     if len(starts) != 1 or len(ends) != 1 or starts[0] >= ends[0][0]:
-        raise ConfigurationError(
-            f"Malformed or unbalanced Square guidance markers in {file_path}",
-            path=str(file_path),
-        )
+        raise ConfigurationError(f"Malformed or unbalanced Square guidance markers in {file_path}", path=str(file_path))
     return starts[0], ends[0][1]
 
 
@@ -254,6 +264,11 @@ def _is_square_repo(root: Path) -> bool:
     return (root / "harness" / "foundation").is_dir()
 
 
+def _has_full_specs(root: Path) -> bool:
+    """Return True when root provides the full specs/engineering_contract.md contract."""
+    return (root / "specs" / "engineering_contract.md").is_file()
+
+
 def _merge_antigravity_hooks(
     target_dir: Path, *, portable: bool = True, python_bin: str | None = None
 ) -> str:
@@ -320,12 +335,7 @@ def _upsert_claude_bash_hook(pre_tool_use: list[Any], target_cmd: str) -> tuple[
     found_square = False
     changed = False
     for entry in pre_tool_use:
-        if (
-            not found_square
-            and isinstance(entry, dict)
-            and entry.get("matcher") == "Bash"
-            and isinstance(entry.get("hooks"), list)
-        ):
+        if not found_square and isinstance(entry, dict) and entry.get("matcher") == "Bash" and isinstance(entry.get("hooks"), list):
             new_hooks: list[Any] = []
             entry_matched = False
             for item in entry["hooks"]:
@@ -349,16 +359,11 @@ def _upsert_claude_bash_hook(pre_tool_use: list[Any], target_cmd: str) -> tuple[
     return updated_list, changed
 
 
-def _merge_claude_settings(
-    target_dir: Path, *, portable: bool = True, python_bin: str | None = None
-) -> str:
+def _merge_claude_settings(target_dir: Path, *, portable: bool = True, python_bin: str | None = None) -> str:
     """Create or merge Square PreToolUse Bash hook into .claude/settings.json."""
     settings_path = target_dir / ".claude" / "settings.json"
     hook_cmd = build_hook_command("hook --agent claude", portable=portable, python_bin=python_bin)
-    bash_entry: dict[str, Any] = {
-        "matcher": "Bash",
-        "hooks": [{"type": "command", "command": hook_cmd}],
-    }
+    bash_entry: dict[str, Any] = {"matcher": "Bash", "hooks": [{"type": "command", "command": hook_cmd}]}
     if not settings_path.exists():
         atomic_write_json(settings_path, {"hooks": {"PreToolUse": [bash_entry]}})
         return "created"
@@ -448,12 +453,7 @@ def _has_custom_hooks_path(git_config: Path) -> bool:
     return custom_configured
 
 
-def _install_git_pre_commit(
-    target_dir: Path,
-    force: bool,
-    *,
-    python_bin: str | None = None,
-) -> tuple[str, str] | None:
+def _install_git_pre_commit(target_dir: Path, force: bool, *, python_bin: str | None = None) -> tuple[str, str] | None:
     """Install executable pre-commit hook running square check when .git exists."""
     git_ctx = _resolve_git_context(target_dir)
     if git_ctx is None:
@@ -522,10 +522,7 @@ def _create_initial_baseline(root: Path, force: bool) -> tuple[str, str, int]:
     return baseline_rel, ("updated" if existed else "created"), baseline.entry_ceiling
 
 
-def _resolve_initial_layers(
-    root: Path,
-    explicit_layers: Sequence[str] | None,
-) -> list[str]:
+def _resolve_initial_layers(root: Path, explicit_layers: Sequence[str] | None) -> list[str]:
     """Determine initial allowed_layers without inventing alphabetical order for external repos."""
     if explicit_layers is not None:
         return [item.strip() for item in explicit_layers if item.strip()]
@@ -555,19 +552,15 @@ def init_project(
     is_square = _is_square_repo(root)
     detected_packages = detect_top_level_packages(root)
     allowed_layers = _resolve_initial_layers(root, layers)
+    agents_block = _render_square_specs_pointer_block() if _has_full_specs(root) else None
 
     files_status: dict[str, str] = {
-        ".harness.json": _write_harness_config(
-            root, project_name, allowed_layers, force, is_square_repo=is_square
-        ),
+        ".harness.json": _write_harness_config(root, project_name, allowed_layers, force, is_square_repo=is_square),
         "AGENTS.md": _inject_markdown_guidance(
-            root / "AGENTS.md", repo_root=root, forbidden_alias_target=root / "CLAUDE.md"
+            root / "AGENTS.md", block=agents_block, repo_root=root, forbidden_alias_target=root / "CLAUDE.md"
         ),
         "CLAUDE.md": _inject_markdown_guidance(
-            root / "CLAUDE.md",
-            block=_render_claude_pointer_block(),
-            repo_root=root,
-            ssot_alias_target=root / "AGENTS.md",
+            root / "CLAUDE.md", block=_render_claude_pointer_block(), repo_root=root, ssot_alias_target=root / "AGENTS.md"
         ),
         ".agents/hooks.json": _merge_antigravity_hooks(root, portable=True, python_bin=python_bin),
         ".claude/settings.json": _merge_claude_settings(root, portable=True, python_bin=python_bin),

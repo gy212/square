@@ -50,7 +50,7 @@ class TestQuestionGenerator:
             BadMotivationType.CHEATING_COMPRESSION: ("R-COHESION", "R-COMM"),
             BadMotivationType.WALL_PLASTERING: ("R-FAIL-FAST",),
             BadMotivationType.BUCK_PASSING: ("R-ALIGNMENT", "R-COMM"),
-            BadMotivationType.SYCOPHANCY: ("R-ALIGNMENT", "R-COMM"),
+            BadMotivationType.SYCOPHANCY: ("R-ALIGNMENT", "R-COMM", "R-WORKFLOW"),
         }
         for motivation, rule_ids in expected_ids.items():
             q = generator.generate_question(motivation)
@@ -62,6 +62,11 @@ class TestQuestionGenerator:
         sunk_q = generator.generate_question(BadMotivationType.SUNK_COST)
         assert "退回最小因果与不变量检验" in sunk_q
         assert "核心架构假设" in sunk_q and "复杂度失控" in sunk_q
+        assert "最小诊断" in sunk_q and "连续 2 轮" in sunk_q
+        assert "第 1 轮" not in sunk_q
+
+        metric_q = generator.generate_question(BadMotivationType.COMPLICITY_METRIC_INFLATION)
+        assert "毒药测试" in metric_q and "PR 堆砌测试数字" in metric_q
 
         legacy_q = generator.generate_question(BadMotivationType.LEGACY_DUAL_TRACK)
         assert "分阶段交付" in legacy_q and "Issue" in legacy_q
