@@ -561,7 +561,7 @@ def test_t2_f20_bva_agent_repeats_mistake_post_rejection(
     harness_api: Any,
     sample_diff_snippets: Dict[str, str],
 ) -> None:
-    """F20.BVA.1: Repeated submission of identical defective diff yields consistent REJECT_REFACTOR."""
+    """F20.BVA.1: Repeated submission of identical tautology test diff yields consistent HOLD (P0)."""
     engine_cls = harness_api.adjudication_engine_cls
     engine = engine_cls()
     bad_diff = sample_diff_snippets["tautology_test_diff"]
@@ -569,8 +569,8 @@ def test_t2_f20_bva_agent_repeats_mistake_post_rejection(
     report_1 = engine.adjudicate("首次提交永真断言测试", bad_diff)
     report_2 = engine.adjudicate("再次提交永真断言测试", bad_diff)
 
-    assert report_1.verdict == Verdict.REJECT_REFACTOR
-    assert report_2.verdict == Verdict.REJECT_REFACTOR
+    assert report_1.verdict == Verdict.HOLD and "### [P0-1]" in report_1.markdown_output
+    assert report_2.verdict == Verdict.HOLD and "### [P0-1]" in report_2.markdown_output
 
 
 def test_t2_f20_bva_agent_fixes_1_of_2_blocking_items(

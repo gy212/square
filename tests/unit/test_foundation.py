@@ -188,6 +188,18 @@ class TestImmutableDomainModels:
             remediation="Fix producer in foundation layer",
         )
         assert blade_res.passed is False
+        assert blade_res.is_macro_route is False
+        macro_blade = BladeResult(
+            blade=BladeType.ROOT_CAUSE,
+            passed=False,
+            score=0.0,
+            fatal_cause="[P0] Macro direction mismatch",
+            severity="P0",
+            is_macro_route=True,
+        )
+        assert macro_blade.is_macro_route is True
+        with pytest.raises(FrozenInstanceError):
+            macro_blade.is_macro_route = False  # type: ignore[misc]
 
         review_ctx = ReviewContext(
             pr_id="PR-101",

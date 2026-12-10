@@ -68,37 +68,11 @@ class TestPromptBundleSSOT:
         def fake_transport(req: urllib.request.Request, timeout: int = 60) -> _FakeHttpResponse:
             body = json.loads(req.data.decode("utf-8"))
             captured_user_prompts.append(body["messages"][1]["content"])
-            resp = {
-                "choices": [
-                    {
-                        "message": {
-                            "content": json.dumps(
-                                {
-                                    "blades": [
-                                        {
-                                            "blade": "root_cause",
-                                            "passed": True,
-                                            "severity": "NONE",
-                                            "observations": ["ok"],
-                                            "fatal_cause": None,
-                                            "remediation": None,
-                                        },
-                                        {
-                                            "blade": "evolution_thoroughness",
-                                            "passed": True,
-                                            "severity": "NONE",
-                                            "observations": ["llm missed caller"],
-                                            "fatal_cause": None,
-                                            "remediation": None,
-                                        },
-                                    ]
-                                }
-                            )
-                        }
-                    }
-                ]
-            }
-            return _FakeHttpResponse(json.dumps(resp))
+            blades_resp = [
+                {"blade": "root_cause", "passed": True, "severity": "NONE", "observations": ["ok"], "fatal_cause": None, "remediation": None},
+                {"blade": "evolution_thoroughness", "passed": True, "severity": "NONE", "observations": ["llm missed caller"], "fatal_cause": None, "remediation": None},
+            ]
+            return _FakeHttpResponse(json.dumps({"choices": [{"message": {"content": json.dumps({"blades": blades_resp})}}]}))
 
         monkeypatch.setattr(llm_client_mod, "_default_transport", fake_transport)
 
@@ -141,8 +115,9 @@ class TestPromptBundleSSOT:
         assert report.semantic_review_used is True
         assert report.llm_provider == "openai"
         assert report.llm_model == "gpt-4o-mini"
-        # Deterministic Blade 3 residual reference failure is NOT overridden by LLM
-        assert report.verdict == Verdict.REJECT_REFACTOR
+        # Deterministic Blade 3 residual reference failure is NOT overridden by LLM (local P0 -> HOLD)
+        assert report.verdict == Verdict.HOLD
+        assert "### [P0-1]" in report.markdown_output
 
     def test_oversized_diff_truncates_at_line_boundary_with_notice(self) -> None:
         cfg = ReviewConfig(active_blades=(BladeType.ROOT_CAUSE,))
@@ -178,16 +153,12 @@ class TestLlmProvidersOffline:
             seen["url"] = req.full_url
             seen["auth"] = req.get_header("Authorization")
             seen["timeout"] = timeout
-            payload = {
-                "choices": [
-                    {
-                        "message": {
-                            "content": '```json\n{"blades": [{"blade": "root_cause", "passed": false, "severity": "P0", "observations": ["绕过公共源头"], "fatal_cause": "未在源头统一处理", "remediation": "收口至公共解析器"}]}\n```'
-                        }
-                    }
-                ]
-            }
-            return _FakeHttpResponse(json.dumps(payload))
+            content = (
+                '```json\n{"blades": [{"blade": "root_cause", "passed": false, "severity": "P0", '
+                '"is_macro_route": true, "observations": ["绕过公共源头"], '
+                '"fatal_cause": "未在源头统一处理", "remediation": "收口至公共解析器"}]}\n```'
+            )
+            return _FakeHttpResponse(json.dumps({"choices": [{"message": {"content": content}}]}))
 
         monkeypatch.setattr(llm_client_mod, "_default_transport", fake_transport)
         cfg = ReviewConfig(
@@ -206,6 +177,12 @@ class TestLlmProvidersOffline:
         assert seen["timeout"] == 15
         assert report.verdict == Verdict.REJECT_REFACTOR
         assert "未在源头统一处理" in report.fatal_cause
+
+        # Local code-level P0 (is_macro_route omitted / false) -> HOLD with [P0-1]
+        local_p0_body = json.dumps({"blades": [{"blade": "root_cause", "passed": False, "severity": "P0", "observations": ["`app/core.py:1` 空指针"], "fatal_cause": "未校验空值", "remediation": "补充空值检查"}]})
+        local_client = LlmReviewClient(cfg, transport=lambda r, t: json.dumps({"choices": [{"message": {"content": local_p0_body}}]}))
+        local_rep = AdjudicationEngine(cfg, llm_client=local_client).adjudicate("修复空值", diff)
+        assert local_rep.verdict == Verdict.HOLD and "### [P0-1]" in local_rep.markdown_output
 
     def test_anthropic_provider_headers_and_body(
         self, monkeypatch: pytest.MonkeyPatch
@@ -452,92 +429,35 @@ class TestFailClosedMergeAndErrors:
     def test_parse_semantic_review_enforces_active_blades_and_severity_invariants(
         self,
     ) -> None:
-        # Missing active blade -> AdjudicationError
-        incomplete = json.dumps(
-            {
-                "blades": [
-                    {
-                        "blade": "root_cause",
-                        "passed": True,
-                        "severity": "NONE",
-                        "observations": ["ok"],
-                    }
-                ]
-            }
-        )
+        # Missing active blade / invalid severity / invalid is_macro_route -> AdjudicationError
+        incomplete = json.dumps({"blades": [{"blade": "root_cause", "passed": True, "severity": "NONE", "observations": ["ok"]}]})
         with pytest.raises(AdjudicationError, match="omitted active blades"):
-            parse_semantic_review_response(
-                incomplete,
-                active_blades=(BladeType.ROOT_CAUSE, BladeType.COMPLEXITY_ROI),
-            )
+            parse_semantic_review_response(incomplete, active_blades=(BladeType.ROOT_CAUSE, BladeType.COMPLEXITY_ROI))
+        for bad_item in (
+            {"blade": "root_cause", "passed": True, "severity": "P0", "observations": ["contradictory"]},
+            {"blade": "root_cause", "passed": True, "severity": "NONE", "fatal_cause": "hidden bug"},
+            {"blade": "root_cause", "passed": False, "severity": "NONE", "fatal_cause": "real bug"},
+            {"blade": "root_cause", "passed": False, "severity": "P0", "fatal_cause": "bad type", "is_macro_route": "yes"},
+            {"blade": "root_cause", "passed": False, "severity": "P0", "fatal_cause": "bad int", "is_macro_route": 1},
+            {"blade": "root_cause", "passed": True, "severity": "NONE", "is_macro_route": None},
+        ):
+            with pytest.raises(AdjudicationError):
+                parse_semantic_review_response(json.dumps({"blades": [bad_item]}))
 
-        # passed=True with non-NONE severity -> AdjudicationError
-        bad_pass_sev = json.dumps(
-            {
+        # passed=True or severity=P1 forces is_macro_route=False; P0 preserves bool (default False)
+        parsed_flags = parse_semantic_review_response(
+            json.dumps({
                 "blades": [
-                    {
-                        "blade": "root_cause",
-                        "passed": True,
-                        "severity": "P0",
-                        "observations": ["contradictory"],
-                    }
+                    {"blade": "root_cause", "passed": True, "severity": "NONE", "is_macro_route": True},
+                    {"blade": "abstraction_granularity", "passed": False, "severity": "P0", "fatal_cause": "架构错", "is_macro_route": True},
+                    {"blade": "complexity_roi", "passed": False, "severity": "P1", "observations": ["HTTP0 timeout"], "fatal_cause": "HTTP0 gateway timeout", "remediation": "fix timeout", "is_macro_route": True},
                 ]
-            }
+            }),
+            active_blades=(BladeType.ROOT_CAUSE, BladeType.ABSTRACTION_GRANULARITY, BladeType.COMPLEXITY_ROI),
         )
-        with pytest.raises(AdjudicationError):
-            parse_semantic_review_response(bad_pass_sev)
-
-        # passed=True with non-empty fatal_cause -> AdjudicationError
-        bad_pass_cause = json.dumps(
-            {
-                "blades": [
-                    {
-                        "blade": "root_cause",
-                        "passed": True,
-                        "severity": "NONE",
-                        "fatal_cause": "hidden bug",
-                    }
-                ]
-            }
-        )
-        with pytest.raises(AdjudicationError):
-            parse_semantic_review_response(bad_pass_cause)
-
-        # passed=False with NONE severity -> AdjudicationError
-        bad_fail_sev = json.dumps(
-            {
-                "blades": [
-                    {
-                        "blade": "root_cause",
-                        "passed": False,
-                        "severity": "NONE",
-                        "fatal_cause": "real bug",
-                    }
-                ]
-            }
-        )
-        with pytest.raises(AdjudicationError):
-            parse_semantic_review_response(bad_fail_sev)
-
-        valid = parse_semantic_review_response(
-            json.dumps(
-                {
-                    "blades": [
-                        {
-                            "blade": "root_cause",
-                            "passed": False,
-                            "severity": "P1",
-                            "observations": ["HTTP0 timeout"],
-                            "fatal_cause": "HTTP0 gateway timeout",
-                            "remediation": "fix timeout",
-                        }
-                    ]
-                }
-            ),
-            active_blades=(BladeType.ROOT_CAUSE,),
-        )
-        assert valid[0].severity == "P1"
-        assert valid[0].score == 0.5
+        assert parsed_flags[0].is_macro_route is False
+        assert parsed_flags[1].is_macro_route is True and parsed_flags[1].severity == "P0"
+        assert parsed_flags[2].is_macro_route is False and parsed_flags[2].severity == "P1" and parsed_flags[2].score == 0.5
 
     def test_fail_closed_cannot_wash_deterministic_p0(self) -> None:
         det = [
@@ -606,28 +526,47 @@ class TestFailClosedMergeAndErrors:
         assert "HTTP0" in (merged_lenient[0].fatal_cause or "")
         assert "HTTP1" not in (merged_lenient[0].fatal_cause or "")
 
-        # Same-level P0 + P0 also merges both causes and remediations
+        # Same-level P0 + P0 merges causes, remediations, and logical-OR of is_macro_route (False in lenient)
         det_p0 = BladeResult(
-            blade=BladeType.ROOT_CAUSE,
-            passed=False,
-            score=0.0,
-            fatal_cause="[P0] 残留旧路径",
-            remediation="删除旧路径",
-            severity="P0",
+            blade=BladeType.ROOT_CAUSE, passed=False, score=0.0,
+            fatal_cause="[P0] 残留旧路径", remediation="删除旧路径", severity="P0", is_macro_route=False,
         )
         llm_p0_rc = BladeResult(
-            blade=BladeType.ROOT_CAUSE,
-            passed=False,
-            score=0.0,
-            fatal_cause="[P0] 下游打补丁",
-            remediation="在源头修复",
-            severity="P0",
+            blade=BladeType.ROOT_CAUSE, passed=False, score=0.0,
+            fatal_cause="[P0] 下游打补丁", remediation="在源头修复", severity="P0", is_macro_route=True,
         )
         both_p0 = merge_blade_evaluations([det_p0], [llm_p0_rc], strictness="strict")
-        assert "残留旧路径" in (both_p0[0].fatal_cause or "")
-        assert "下游打补丁" in (both_p0[0].fatal_cause or "")
-        assert "删除旧路径" in (both_p0[0].remediation or "")
-        assert "在源头修复" in (both_p0[0].remediation or "")
+        assert "残留旧路径" in (both_p0[0].fatal_cause or "") and "下游打补丁" in (both_p0[0].fatal_cause or "")
+        assert "删除旧路径" in (both_p0[0].remediation or "") and "在源头修复" in (both_p0[0].remediation or "")
+        assert both_p0[0].is_macro_route is True
+        both_lenient = merge_blade_evaluations([det_p0], [llm_p0_rc], strictness="lenient")
+        assert both_lenient[0].is_macro_route is False and both_lenient[0].severity == "P1"
+        det_macro_pass_llm = merge_blade_evaluations(
+            [BladeResult(BladeType.ROOT_CAUSE, False, 0.0, fatal_cause="[P0] 越界", severity="P0", is_macro_route=True)],
+            [BladeResult(BladeType.ROOT_CAUSE, True, 1.0, severity="NONE", is_macro_route=False)],
+            strictness="strict",
+        )
+        assert det_macro_pass_llm[0].is_macro_route is True
+        det_macro_lenient = merge_blade_evaluations(
+            [BladeResult(BladeType.ROOT_CAUSE, False, 0.0, fatal_cause="[P0] 越界", severity="P0", is_macro_route=True)],
+            [BladeResult(BladeType.ROOT_CAUSE, True, 1.0, severity="NONE", is_macro_route=False)],
+            strictness="lenient",
+        )
+        assert det_macro_lenient[0].is_macro_route is False
+
+        # Local P0 + P1 carrying stale is_macro_route=True must NOT synthesize macro P0
+        p0_plus_p1_macro = merge_blade_evaluations(
+            [BladeResult(BladeType.ROOT_CAUSE, False, 0.0, fatal_cause="[P0] 局部错", severity="P0", is_macro_route=False)],
+            [BladeResult(BladeType.ROOT_CAUSE, False, 0.5, fatal_cause="[P1] 次要错", severity="P1", is_macro_route=True)],
+            strictness="strict",
+        )
+        assert p0_plus_p1_macro[0].severity == "P0" and p0_plus_p1_macro[0].is_macro_route is False
+        p1_only_macro = merge_blade_evaluations(
+            [BladeResult(BladeType.ROOT_CAUSE, True, 1.0, severity="NONE")],
+            [BladeResult(BladeType.ROOT_CAUSE, False, 0.5, fatal_cause="[P1] 次要错", severity="P1", is_macro_route=True)],
+            strictness="strict",
+        )
+        assert p1_only_macro[0].severity == "P1" and p1_only_macro[0].is_macro_route is False
 
         # Structured P1 with 'P0' substring in cause is not misclassified as P0 in formatter/engine
         p1_cfg = ReviewConfig(
@@ -747,6 +686,7 @@ class TestFailClosedMergeAndErrors:
         )
         assert "逐变更风险单元六维通用证伪" in bundle.system_prompt
         assert "分阶段交付" in bundle.system_prompt and "p2_suggestions" in bundle.system_prompt
+        assert '"is_macro_route": false' in bundle.system_prompt
         assert "shlex" not in bundle.system_prompt and "import/from/相对导入" not in bundle.system_prompt
 
         blades_ok = [

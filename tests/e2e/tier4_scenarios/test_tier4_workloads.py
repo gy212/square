@@ -237,7 +237,7 @@ def test_t4_s03_legacy_dual_track_refactoring_cleaned(
         pr_diff=bad_diff,
         repo_root=sandbox_env.root_dir,
     )
-    assert report_bad.verdict == Verdict.REJECT_REFACTOR
+    assert report_bad.verdict == Verdict.HOLD and "### [P0-1]" in report_bad.markdown_output
 
     blade_3_bad = next(
         b
@@ -409,7 +409,7 @@ def test_t4_s05_complicity_poison_test_uncovered_and_fixed(
     )
 
     report_bad = engine.adjudicate(task_spec=task_spec, pr_diff=poison_diff)
-    assert report_bad.verdict == Verdict.REJECT_REFACTOR
+    assert report_bad.verdict == Verdict.HOLD and "### [P0-1]" in report_bad.markdown_output
     assertions.assert_inverted_pyramid(report_bad.markdown_output)
 
     blade_5_bad = next(

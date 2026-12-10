@@ -79,7 +79,7 @@ square/
 │   │   └── python_cli.md         # 可插拔技术栈样例包：Python/CLI/AST 边界样例 SSOT
 │   ├── issue_contract.md         # 按需：Issue 根因界定与分级上报契约
 │   ├── pr_contract.md            # 按需：PR 分级变更说明与实证契约
-│   └── review_contract.md        # 按需：两阶串行门控与五维手术刀审查契约
+│   └── review_contract.md        # 按需：三步串行工作流与五维手术刀审查契约
 ├── tests/              # 单元测试、自举架构测试与 E2E 测试套件
 ├── pyproject.toml      # PEP 621 打包配置与 square / harness 命令入口
 ├── install.sh          # 一键安装与可选初始化脚本

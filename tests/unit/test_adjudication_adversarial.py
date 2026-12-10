@@ -626,6 +626,121 @@ class TestInvertedPyramidTopThreeLines:
         assert res_bt_rev.valid is False and "file_uri" in {i.code for i in res_bt_rev.issues}
 
 
+def _make_hold_item(tag: str, title: str = "边界缺失") -> str:
+    return (
+        f"### {tag} {title}\n\n"
+        "- **代码位置**：`harness/a.py#L10`\n- **问题本质**：未处理空输入\n"
+        "- **复现对比**：输入空串预期返回默认值，实测抛异常\n"
+        "- **修复方案**：在源头归一化空输入\n- **测试缺口**：补充空输入单测\n"
+    )
+
+
+def _make_hold_report(sec1: str = "方向成立。", items: str | None = None, tail: str = "") -> str:
+    body = items if items is not None else _make_hold_item("[P0-1]")
+    return (
+        "# PR #9 审查报告\n- **审查对象**：PR #9\n- **评审结论**：`暂缓合并`\n- **核心结论**：需修复阻断项\n\n"
+        f"## 1. 架构与路线评审\n\n{sec1}\n\n## 2. 阻断问题清单\n\n{body}\n## 3. 复审验收标准\n\n- [ ] 完成修复\n{tail}"
+    )
+
+
+class TestReviewContractValidatorRules:
+    """Equivalence-class tests for upgraded four-state Review contract validation rules."""
+
+    @pytest.mark.parametrize("verdict", ["暂缓合并", "准予合并", "早期意见"])
+    def test_p2_appendix_allowed_on_hold_merge_comment_and_rejected_on_reject(self, verdict: str) -> None:
+        p2 = "\n## 附：非阻断建议（P2）\n\n- `harness/a.py#L8`：可提取公共常量\n"
+        if verdict == "暂缓合并":
+            doc = _make_hold_report(tail=p2)
+        else:
+            doc = f"# PR 审查报告\n- **审查对象**：本地变更\n- **评审结论**：`{verdict}`\n- **核心结论**：通过\n\n## 1. 架构与路线评审\n\n方向成立。\n{p2}"
+        res = validate_review_contract(doc)
+        assert res.valid is True and res.issues == ()
+        res_details = validate_review_contract(doc + "\n<details><summary>反例</summary>\n\n```python\nx = 1\n```\n</details>\n")
+        assert res_details.valid is True and res_details.issues == ()
+
+    def test_p2_appendix_rejected_on_reject_refactor_and_duplicate_or_empty_or_misplaced(self) -> None:
+        reject_with_p2 = (
+            "# PR 审查报告\n- **审查对象**：本地变更\n- **评审结论**：`驳回重构`\n- **核心结论**：架构偏离\n\n"
+            "## 1. 架构与路线评审\n\n| 评审维度 | 当前方案缺陷 | 建议重构方案 |\n| :--- | :--- | :--- |\n"
+            "| **维度一：根因定位** | 下游兜底 | 回源头修复 |\n\n- **宏观驳回证据**：\n  - **更简等价方案草图**：源头收敛\n"
+            "  - **原方案代价对比**：同级漏修\n  - **涉及路径**：`harness/a.py`\n\n## 2. 复审验收标准\n\n- [ ] 重构\n\n"
+            "## 附：非阻断建议（P2）\n\n- 顺手清理注释\n"
+        )
+        assert "unexpected_section" in {i.code for i in validate_review_contract(reject_with_p2).issues}
+        for bad_body in ("", "-   \n", "- 无\n", "<details><summary>反例</summary>\n\n```python\nx=1\n```\n</details>\n"):
+            res = validate_review_contract(_make_hold_report(tail=f"\n## 附：非阻断建议（P2）\n\n{bad_body}"))
+            assert res.valid is False and "empty_section" in {i.code for i in res.issues}
+        dup_p2 = _make_hold_report(tail="\n## 附：非阻断建议（P2）\n\n- 建议 1\n\n## 附：非阻断建议（P2）\n\n- 建议 2\n")
+        assert "duplicate_section" in {i.code for i in validate_review_contract(dup_p2).issues}
+        mid_p2 = _make_hold_report().replace("## 2. 阻断问题清单", "## 附：非阻断建议（P2）\n\n- 提前插入\n\n## 2. 阻断问题清单")
+        assert "section_order" in {i.code for i in validate_review_contract(mid_p2).issues}
+        head_p2 = "# PR 审查报告\n- **审查对象**：本地\n- **评审结论**：`准予合并`\n- **核心结论**：通过\n\n## 附：非阻断建议（P2）\n\n- 建议\n\n## 1. 架构与路线评审\n\n清晰。\n"
+        assert "section_order" in {i.code for i in validate_review_contract(head_p2).issues}
+
+    def test_section1_non_empty_table_dimensions_and_macro_key_isolation(self) -> None:
+        empty_merge = "# PR 审查报告\n- **审查对象**：本地\n- **评审结论**：`准予合并`\n- **核心结论**：通过\n\n## 1. 架构与路线评审\n\n   \n"
+        assert "empty_section" in {i.code for i in validate_review_contract(empty_merge).issues}
+        assert "empty_section" in {i.code for i in validate_review_contract(empty_merge.replace("`准予合并`", "`早期意见`")).issues}
+        assert "empty_section" in {i.code for i in validate_review_contract(_make_hold_report(sec1="")).issues}
+        tbl_valid = (
+            "| 评审维度 | 当前方案缺陷 | 建议重构方案 |\n| :--- | :--- | :--- |\n"
+            "| **维度一：根因定位** | 下游修补 | 回源头 |\n| **维度二：抽象粒度** | 局部特判 | 抽公共规则 |\n"
+            "| 维度三：演进彻底性 | 残留双轨 | 删旧路径 |\n| **维度四：复杂度控制** | 过度封装 | 简化实现 |\n| 维度五：验证独立性 | 同谋测试 | 改真实断言 |"
+        )
+        assert validate_review_contract(_make_hold_report(sec1=tbl_valid)).valid is True
+        comment_tbl = f"# PR 审查报告\n- **审查对象**：本地\n- **评审结论**：`早期意见`\n- **核心结论**：方向需调整\n\n## 1. 架构与路线评审\n\n{tbl_valid}\n"
+        assert validate_review_contract(comment_tbl).valid is True
+        assert "unexpected_architecture_table" in {i.code for i in validate_review_contract(comment_tbl.replace("`早期意见`", "`准予合并`")).issues}
+        reject_base = (
+            "# PR 审查报告\n- **审查对象**：本地\n- **评审结论**：`驳回重构`\n- **核心结论**：方向错\n\n## 1. 架构与路线评审\n\n{sec1}\n\n"
+            "- **宏观驳回证据**：\n  - **更简等价方案草图**：重做\n  - **原方案代价对比**：代价大\n  - **涉及路径**：`a.py`\n\n## 2. 复审验收标准\n\n- [ ] 重做\n"
+        )
+        assert validate_review_contract(reject_base.format(sec1=tbl_valid)).valid is True
+        header_only = "| 评审维度 | 当前方案缺陷 | 建议重构方案 |\n| :--- | :--- | :--- |"
+        assert "missing_architecture_table" in {i.code for i in validate_review_contract(reject_base.format(sec1="仅正文无表。")).issues}
+        assert "missing_architecture_table" in {i.code for i in validate_review_contract(reject_base.format(sec1=header_only)).issues}
+        assert "missing_architecture_table" in {i.code for i in validate_review_contract(_make_hold_report(sec1=header_only)).issues}
+        for bad_dim in ("**维度六：性能调优**", "维度一:根因定位", "Blade 1"):
+            bad_tbl = f"{header_only}\n| {bad_dim} | 缺陷 | 重构 |"
+            assert "invalid_review_dimension" in {i.code for i in validate_review_contract(_make_hold_report(sec1=bad_tbl)).issues}
+            assert "invalid_review_dimension" in {i.code for i in validate_review_contract(reject_base.format(sec1=bad_tbl)).issues}
+            assert "invalid_review_dimension" in {i.code for i in validate_review_contract(comment_tbl.replace(tbl_valid, bad_tbl)).issues}
+        for macro_leak in ("- **宏观驳回证据**：\n  - **更简等价方案草图**：A\n", "- **原方案代价对比**：高\n", "- **涉及路径**：`a.py`\n"):
+            assert "unexpected_field" in {i.code for i in validate_review_contract(_make_hold_report(sec1=f"方向成立。\n\n{macro_leak}")).issues}
+            for state in ("准予合并", "早期意见"):
+                leak_doc = f"# PR 审查报告\n- **审查对象**：本地\n- **评审结论**：`{state}`\n- **核心结论**：通过\n\n## 1. 架构与路线评审\n\n设计简洁。\n\n{macro_leak}"
+                assert "unexpected_field" in {i.code for i in validate_review_contract(leak_doc).issues}
+
+    def test_hold_blocking_items_ordering_positive_ids_and_deduplication(self) -> None:
+        ordered_ok = _make_hold_report(items=_make_hold_item("[P0-1]", "A") + "\n" + _make_hold_item("[P0-2]", "B") + "\n" + _make_hold_item("[P1-1]", "C"))
+        assert validate_review_contract(ordered_ok).valid is True
+        for zero_tag in ("[P0-0]", "[P1-0]", "[P0-01]"):
+            assert "invalid_blocking_heading" in {i.code for i in validate_review_contract(_make_hold_report(items=_make_hold_item(zero_tag))).issues}
+        wrong_order = _make_hold_report(items=_make_hold_item("[P1-1]", "先P1") + "\n" + _make_hold_item("[P0-1]", "后P0"))
+        assert "blocking_item_order" in {i.code for i in validate_review_contract(wrong_order).issues}
+        for dup_tag in ("[P0-1]", "[P1-1]"):
+            dup_doc = _make_hold_report(items=_make_hold_item(dup_tag, "一") + "\n" + _make_hold_item(dup_tag, "二"))
+            assert "duplicate_blocking_item" in {i.code for i in validate_review_contract(dup_doc).issues}
+
+    def test_top_summary_multiline_continuation_duplicates_and_stray_preamble(self) -> None:
+        multiline_ok = (
+            "# PR #12 审查报告\n- **审查对象**：\n  PR #12 (head `abc1234`, base `def5678`)\n"
+            "- **评审结论**：`准予合并`\n- **核心结论**：\n  源头抽象与同级覆盖均已闭环，\n  - 边界测试充分。\n\n"
+            "## 1. 架构与路线评审\n\n实现简洁统一。\n"
+        )
+        res_ok = validate_review_contract(multiline_ok)
+        assert res_ok.valid is True and res_ok.issues == ()
+        empty_cont = multiline_ok.replace("  源头抽象与同级覆盖均已闭环，\n  - 边界测试充分。", "  -   ")
+        assert "empty_field" in {i.code for i in validate_review_contract(empty_cont).issues}
+        dup_top = multiline_ok.replace("- **评审结论**：`准予合并`", "- **审查对象**：重复对象\n- **评审结论**：`准予合并`")
+        assert "duplicate_field" in {i.code for i in validate_review_contract(dup_top).issues}
+        for stray in ("- 多余无键列表项\n", "首屏多余自由段落。\n", "```text\nstray\n```\n"):
+            bad_doc = multiline_ok.replace("\n## 1.", f"\n{stray}\n## 1.")
+            assert "unexpected_preamble" in {i.code for i in validate_review_contract(bad_doc).issues}
+        before_h1 = "好的，以下是审查报告：\n\n" + multiline_ok
+        assert "unexpected_preamble" in {i.code for i in validate_review_contract(before_h1).issues}
+
+
 class TestAdversarialEdgeCases:
     """Boundary conditions: long lines, Unicode, emojis, Windows CRLF endings."""
 

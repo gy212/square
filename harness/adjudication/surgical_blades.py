@@ -52,8 +52,10 @@ _NON_REASON_CHARS_RE = re.compile(r"[\s`*_~#\[\]()（）【】「」『』<>:：
 _ASSERT_CMP_RE = re.compile(r"^assert\s+(.+?)\s*(==|!=|<=|>=|<|>|is\s+not|is|not\s+in|in)\s*(.+)$")
 _AssertShape = tuple[str, str, str, object, str]
 
-_BLADE1_RULES: frozenset[str] = frozenset({"layering", "import_cycles", "primitives_single_entry", "private_symbols"})
-_BLADE2_RULES: frozenset[str] = frozenset({"junk_drawer", "pure_init", "mandatory_docstring", "mechanical_slicing"})
+_BLADE1_MACRO_RULES: frozenset[str] = frozenset({"layering", "import_cycles"})
+_BLADE1_RULES: frozenset[str] = _BLADE1_MACRO_RULES | frozenset({"primitives_single_entry", "private_symbols"})
+_BLADE2_MACRO_RULES: frozenset[str] = frozenset({"junk_drawer", "mechanical_slicing"})
+_BLADE2_RULES: frozenset[str] = _BLADE2_MACRO_RULES | frozenset({"pure_init", "mandatory_docstring"})
 _BLADE4_RULES: frozenset[str] = frozenset({"module_budget", "function_budget"})
 _MIN_DISCLOSURE_REASON_CHARS = 8
 
@@ -203,6 +205,7 @@ class SurgicalBladesEvaluator:
         fatal_cause: str,
         remediation: str,
         is_draft: bool = False,
+        is_macro_route: bool = False,
     ) -> BladeResult:
         """Apply strictness, Draft mode, and unanchored-baseline policy to build a BladeResult."""
         strictness = self._config.strictness
@@ -216,9 +219,11 @@ class SurgicalBladesEvaluator:
             score = 0.4
         else:
             score = 0.5
+        eff_macro = bool(is_macro_route and not is_soft and level == "P0")
         return BladeResult(
             blade=blade, passed=False, score=score, observations=observations,
             fatal_cause=f"[{level}] {clean_cause}", remediation=remediation, severity=level,
+            is_macro_route=eff_macro,
         )
 
     def evaluate(
@@ -302,6 +307,7 @@ class SurgicalBladesEvaluator:
             quoted = ", ".join(f"`{p}`" for p in bad_files)
             return self._fail_result(
                 BladeType.ROOT_CAUSE, is_soft=False, default_level="P0", is_draft=is_draft,
+                is_macro_route=True,
                 observations=(f"业务代码或运行时/规则配置变更使用轻量版 PR 模板逃逸审查: {quoted}",),
                 fatal_cause=f"客观 Diff 含生产代码或影响规则/运行时行为的配置（{', '.join(bad_files)}），禁止使用轻量版 PR 模板",
                 remediation="改用标准版 PR 契约（含根因修改位置、同级场景覆盖与变更前后行为对照）后重新提交审查",
@@ -315,6 +321,7 @@ class SurgicalBladesEvaluator:
                 quoted = ", ".join(f"`{p}`" for p in disallowed)
                 return self._fail_result(
                     BladeType.ROOT_CAUSE, is_soft=False, default_level="P0", is_draft=is_draft,
+                    is_macro_route=True,
                     observations=(f"修改了未对齐范围的文件: {quoted}",),
                     fatal_cause=f"修改超出已对齐的作用域范围: {', '.join(disallowed)}",
                     remediation="收敛改动至任务对齐的作用域，严禁跨范围随意修改",
@@ -326,9 +333,11 @@ class SurgicalBladesEvaluator:
                 if v.rule_name in _BLADE1_RULES or v.rule_name.startswith("fail_fast")
             ]
             if blade_viols:
-                first = blade_viols[0]
+                macro_viols = [v for v in blade_viols if v.rule_name in _BLADE1_MACRO_RULES]
+                first = macro_viols[0] if macro_viols else blade_viols[0]
                 return self._fail_result(
                     BladeType.ROOT_CAUSE, is_soft=False, default_level="P0", is_draft=is_draft,
+                    is_macro_route=bool(macro_viols),
                     observations=_format_violation_observations(blade_viols),
                     fatal_cause=f"增量架构规则阻断 ({first.rule_name}): `{first.path}:{first.lineno}` {first.message}",
                     remediation="修正分层逆向依赖、循环导入、内部防御糊墙或原语绕行违规",
@@ -350,9 +359,11 @@ class SurgicalBladesEvaluator:
         if repo_facts is not None:
             blade_viols = [v for v in repo_facts.blocking_violations if v.rule_name in _BLADE2_RULES]
             if blade_viols:
-                first = blade_viols[0]
+                macro_viols = [v for v in blade_viols if v.rule_name in _BLADE2_MACRO_RULES]
+                first = macro_viols[0] if macro_viols else blade_viols[0]
                 return self._fail_result(
                     BladeType.ABSTRACTION_GRANULARITY, is_soft=False, default_level="P0", is_draft=is_draft,
+                    is_macro_route=bool(macro_viols),
                     observations=_format_violation_observations(blade_viols),
                     fatal_cause=f"模块结构与纯洁性违规 ({first.rule_name}): `{first.path}:{first.lineno}` {first.message}",
                     remediation="消除杂物箱模块、保持 __init__.py 纯导出并声明单一职责 docstring",
@@ -415,6 +426,7 @@ class SurgicalBladesEvaluator:
             missing_str = ", ".join(missing_removals)
             return self._fail_result(
                 BladeType.EVOLUTION_THOROUGHNESS, is_soft=False, default_level="P0", is_draft=is_draft,
+                is_macro_route=True,
                 observations=(f"未清理指定旧路径或旧实现: {missing_str}",),
                 fatal_cause=f"未彻底清理指定的旧路径或旧实现: {missing_str}",
                 remediation="物理删除任务契约指定的全部待移除旧路径并完成调用方迁移",

@@ -82,7 +82,8 @@ class TestConfigDefaults:
             rev.llm_api_key_env,
             rev.llm_timeout_seconds,
             rev.llm_max_tokens,
-        ) == (True, True, "strict", True, None, None, None, None, 60, 4096)
+            rev.max_diff_chars,
+        ) == (True, True, "strict", True, None, None, None, None, 60, 4096, 32000)
         assert (c.registry_path, c.max_few_shot_examples) == (
             ".harness/cases.jsonl",
             5,
@@ -207,6 +208,18 @@ class TestConfigValidationInvariants:
                 {"review": ReviewConfig(llm_max_tokens=False)},  # type: ignore[arg-type]
                 "review.llm_max_tokens",
             ),
+            (
+                {"review": ReviewConfig(max_diff_chars=-1)},
+                "review.max_diff_chars",
+            ),
+            (
+                {"review": ReviewConfig(max_diff_chars=True)},  # type: ignore[arg-type]
+                "review.max_diff_chars",
+            ),
+            (
+                {"review": ReviewConfig(max_diff_chars=False)},  # type: ignore[arg-type]
+                "review.max_diff_chars",
+            ),
             ({"cases": CaseConfig(registry_path="  ")}, "cases.registry_path"),
             (
                 {"cases": CaseConfig(max_few_shot_examples=-1)},
@@ -231,6 +244,13 @@ class TestConfigValidationInvariants:
     def test_ratchet_ceiling_valid_values(self, ceiling: int | None) -> None:
         assert (
             validate_config(HarnessConfig(rules=RuleConfig(ratchet_ceiling=ceiling)))
+            is None
+        )
+
+    @pytest.mark.parametrize("limit", [0, 1024, 32000])
+    def test_review_max_diff_chars_valid_values(self, limit: int) -> None:
+        assert (
+            validate_config(HarnessConfig(review=ReviewConfig(max_diff_chars=limit)))
             is None
         )
 
@@ -374,6 +394,10 @@ class TestConfigLoaderBoundaryAdversarial:
             '{"review": {"llm_base_url": "https://api.example.com/v1"}}',
             '{"review": {"llm_api_key_env": "OPENAI_API_KEY"}}',
             '{"review": {"llm_timeout_seconds": "60"}}',
+            '{"review": {"max_diff_chars": -1}}',
+            '{"review": {"max_diff_chars": false}}',
+            '{"review": {"max_diff_chars": "32000"}}',
+            '{"review": {"max_diff_chars": null}}',
             '{"version": null}',
             '{"project_name": null}',
         ],
@@ -415,7 +439,8 @@ class TestConfigLoaderBoundaryAdversarial:
             '"atomic_io_allowed_paths": ["pkg/io.py"], "exclude_paths": ["build/"], '
             '"ratchet_ceiling": 3}, '
             '"review": {"llm_provider": "openai", "llm_model": "gpt-4o", '
-            '"llm_base_url": "http://localhost:8080/v1", "llm_api_key_env": "MY_KEY"}}'
+            '"llm_base_url": "http://localhost:8080/v1", "llm_api_key_env": "MY_KEY", '
+            '"max_diff_chars": 0}}'
         )
         cfg = load_config_from_str(raw, format_hint="json")
         assert cfg.project_name == "custom"
@@ -428,7 +453,8 @@ class TestConfigLoaderBoundaryAdversarial:
             cfg.review.llm_model,
             cfg.review.llm_base_url,
             cfg.review.llm_api_key_env,
-        ) == ("openai", "gpt-4o", "http://localhost:8080/v1", "MY_KEY")
+            cfg.review.max_diff_chars,
+        ) == ("openai", "gpt-4o", "http://localhost:8080/v1", "MY_KEY", 0)
 
     def test_load_from_yaml_string(self) -> None:
         raw = (

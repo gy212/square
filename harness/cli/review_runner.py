@@ -6,6 +6,7 @@ from dataclasses import replace
 import json
 from pathlib import Path
 import sys
+from typing import Any
 
 from harness.adjudication.baseline_modeler import AdjudicationEngine
 from harness.adjudication.diff_inspector import split_diff_blocks
@@ -105,9 +106,10 @@ def _apply_review_overrides(
     llm_model: str | None,
     llm_base_url: str | None,
     llm_api_key_env: str | None,
+    max_diff_chars: int | None = None,
 ) -> HarnessConfig:
-    """Apply CLI LLM overrides to ReviewConfig and validate invariants."""
-    updates: dict[str, str] = {}
+    """Apply CLI review overrides to ReviewConfig and validate invariants."""
+    updates: dict[str, Any] = {}
     if llm_provider is not None:
         updates["llm_provider"] = llm_provider
     if llm_model is not None:
@@ -116,6 +118,8 @@ def _apply_review_overrides(
         updates["llm_base_url"] = llm_base_url
     if llm_api_key_env is not None:
         updates["llm_api_key_env"] = llm_api_key_env
+    if max_diff_chars is not None:
+        updates["max_diff_chars"] = max_diff_chars
 
     if not updates:
         return config
@@ -256,6 +260,7 @@ def _execute_and_render_review(
     output_format: str,
     output: str | None,
     is_draft: bool = False,
+    pr_id: str = "",
 ) -> int:
     """Run adjudication engine with injected cases, emit report, and write output file."""
     base_dir = effective_repo_root or Path.cwd()
@@ -267,6 +272,7 @@ def _execute_and_render_review(
             config_path=config_path,
         )
         context = ReviewContext(
+            pr_id=pr_id,
             task_spec=task_content,
             pr_diff=diff_content,
             repo_root=str(effective_repo_root) if effective_repo_root is not None else None,
@@ -288,6 +294,7 @@ def _execute_and_render_review(
             context=context,
             repo_root=effective_repo_root,
             use_llm=use_llm_flag,
+            prompt_output_mode="markdown" if emit_prompt else "json",
         )
     except CaseRegistryError as err:
         sys.stderr.write(f"Case registry error: {err}\n")
@@ -351,6 +358,8 @@ def run_review(
     output: str | None = None,
     config_path: str | Path | None = None,
     is_draft: bool = False,
+    max_diff_chars: int | None = None,
+    pr_id: str = "",
 ) -> int:
     """Execute repository-grounded review, prompt export, and case injection."""
     resolved = _resolve_review_inputs(
@@ -397,6 +406,7 @@ def run_review(
             llm_model=llm_model,
             llm_base_url=llm_base_url,
             llm_api_key_env=llm_api_key_env,
+            max_diff_chars=max_diff_chars,
         )
     except ConfigurationError as err:
         sys.stderr.write(f"Configuration error: {err}\n")
@@ -422,6 +432,7 @@ def run_review(
         output_format=output_format,
         output=output,
         is_draft=is_draft,
+        pr_id=pr_id,
     )
 
 

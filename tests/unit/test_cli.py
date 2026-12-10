@@ -303,6 +303,8 @@ class TestCliReviewAndCases:
         prompt_out = capsys.readouterr().out
         assert "Square 独立审查提示词包" in prompt_out
         assert "Sample hardcode anti-pattern" in prompt_out
+        assert "四态 Markdown 审查报告" in prompt_out
+        assert '"is_macro_route": false' not in prompt_out
 
         assert main(["review", "--task", "# 通用重构", "--diff", diff_text, "--no-repo", "--config", str(cfg_file), "--no-llm"]) == 0
 
@@ -671,3 +673,40 @@ class TestCliContractCheckAndReviewVerdicts:
 
         assert main(["review", "--task", "# 草稿非阻断校验\n- **目标公共层**：`app.py`\n", "--diff", diff_text, "--no-repo", "--draft", "--llm-provider", "openai", "--llm-model", "gpt-4o-mini", "--format", "json"]) == 0
         assert json.loads(capsys.readouterr().out)["verdict"] == "comment"
+
+    def test_cli_review_pr_id_max_diff_chars_and_draft_macro_p0_non_blocking(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        # 1. --pr-id renders numbered H1 & target, and propagates into --emit-prompt
+        repo = tmp_path / "repo_cli"
+        _write_clean_py(repo / "pkg" / "core.py")
+        (repo / "specs").mkdir(parents=True)
+        (repo / "specs" / "review_contract.md").write_text("# 仓内规范\n- CLI_SSOT_CONTRACT_TAG\n", encoding="utf-8")
+        long_diff = "diff --git a/pkg/core.py b/pkg/core.py\n" + "".join(f"+v_{i} = {i}\n" for i in range(40))
+        diff_file = tmp_path / "long.diff"
+        diff_file.write_text(long_diff, encoding="utf-8")
+
+        assert main(["review", "--task", "# 优化核心", "--diff", str(diff_file), "--repo", str(repo), "--pr-id", "#42"]) == 0
+        md_out = capsys.readouterr().out
+        assert md_out.startswith("# PR #42 审查报告\n- **审查对象**：PR #42\n")
+
+        # 2. --emit-prompt mounts specs/review_contract.md, respects --max-diff-chars (>0 truncates, 0 unlimited, <0 exit 2)
+        assert main(["review", "--task", "# 优化核心", "--diff", str(diff_file), "--repo", str(repo), "--pr-id", "42", "--emit-prompt", "--max-diff-chars", "120"]) == 0
+        trunc_out = capsys.readouterr().out
+        assert "CLI_SSOT_CONTRACT_TAG" in trunc_out and "四态 Markdown 审查报告" in trunc_out
+        assert "[DIFF TRUNCATED:" in trunc_out and "+v_39 = 39" not in trunc_out and "审查对象标识" in trunc_out
+
+        assert main(["review", "--task", "# 优化核心", "--diff", str(diff_file), "--repo", str(repo), "--emit-prompt", "--max-diff-chars", "0"]) == 0
+        full_out = capsys.readouterr().out
+        assert "[DIFF TRUNCATED:" not in full_out and "+v_39 = 39" in full_out
+
+        assert main(["review", "--task", "# 优化核心", "--diff", str(diff_file), "--no-repo", "--max-diff-chars", "-1"]) == 2
+        assert "max_diff_chars" in capsys.readouterr().err
+
+        # 3. --draft facing macro P0 (out-of-scope file) STILL exits 0 with COMMENT & no 宏观驳回证据
+        out_scope = "diff --git a/ui/view.py b/ui/view.py\n+x = 1\n"
+        assert main(["review", "--task", "# 仅改核心\n- **目标公共层**：`pkg/core.py`\n", "--diff", out_scope, "--no-repo", "--draft", "--pr-id", "55"]) == 0
+        draft_macro_out = capsys.readouterr().out
+        assert draft_macro_out.startswith("# PR #55 审查报告\n- **审查对象**：PR #55\n- **评审结论**：`早期意见`")
+        assert "| **维度一：根因定位** |" in draft_macro_out
+        assert "- **宏观驳回证据**：" not in draft_macro_out

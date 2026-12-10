@@ -410,7 +410,8 @@ def test_t1_f9_detects_poison_test_protecting_fork(
         task_spec="重构结算公式",
         pr_diff=sample_diff_snippets["tampered_assertion_diff"],
     )
-    assert report.verdict == Verdict.REJECT_REFACTOR
+    assert report.verdict == Verdict.HOLD
+    assert "### [P0-1]" in report.markdown_output
     verify_blades = [
         b
         for b in report.blade_evaluations
@@ -461,7 +462,8 @@ def test_t1_f9_independent_semantic_derivation(
         "+    assert True\n"
     )
     tautology_report = engine.adjudicate(valid_pr, tautology_diff)
-    assert tautology_report.verdict == Verdict.REJECT_REFACTOR
+    assert tautology_report.verdict == Verdict.HOLD
+    assert "### [P0-1]" in tautology_report.markdown_output
     assert any(
         b.blade == BladeType.INDEPENDENT_VERIFICATION and not b.passed
         for b in tautology_report.blade_evaluations

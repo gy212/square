@@ -150,6 +150,12 @@ def _normalize_llm_blade(item: Any) -> BladeResult:
     if remediation is not None and not isinstance(remediation, str):
         raise AdjudicationError(f"Blade '{blade.value}' remediation must be string or null")
 
+    raw_macro = item.get("is_macro_route", False)
+    if not isinstance(raw_macro, bool):
+        raise AdjudicationError(
+            f"Blade '{blade.value}' field 'is_macro_route' must be a boolean"
+        )
+
     default_severity = "NONE" if passed else "P0"
     severity = item["severity"] if "severity" in item else default_severity
     if not isinstance(severity, str) or severity not in ("NONE", "P0", "P1"):
@@ -172,6 +178,7 @@ def _normalize_llm_blade(item: Any) -> BladeResult:
             score=1.0,
             observations=observations,
             severity="NONE",
+            is_macro_route=False,
         )
 
     if severity not in ("P0", "P1"):
@@ -194,6 +201,7 @@ def _normalize_llm_blade(item: Any) -> BladeResult:
         fatal_cause=tagged,
         remediation=(remediation or "").strip() or None,
         severity=severity,
+        is_macro_route=bool(raw_macro and severity == "P0"),
     )
 
 
@@ -279,22 +287,27 @@ def _merge_both_failed(
     """Merge deterministic and LLM failures while deduplicating causes and remediations."""
     det_sev = resolve_blade_severity(det)
     llm_sev = resolve_blade_severity(llm)
+    det_macro = det.is_macro_route and det_sev == "P0"
+    llm_macro = llm.is_macro_route and llm_sev == "P0"
     raw_score = min(det.score, llm.score)
     if strictness == "lenient":
         level = "P1"
         score = 0.4 if raw_score == 0.0 else raw_score
         cause = _merge_causes((det.fatal_cause, llm.fatal_cause), level="P1")
         remediation = _merge_remediations(det.remediation, llm.remediation)
+        is_macro = False
     elif det_sev != "P0" and (llm_sev == "P0" or llm.score < det.score):
         level = "P0" if llm_sev == "P0" else det_sev
         score = raw_score
         cause = _merge_causes((llm.fatal_cause, det.fatal_cause), level=level)
         remediation = _merge_remediations(llm.remediation, det.remediation)
+        is_macro = det_macro or llm_macro
     else:
         level = "P0" if (det_sev == "P0" or llm_sev == "P0") else "P1"
         score = raw_score
         cause = _merge_causes((det.fatal_cause, llm.fatal_cause), level=level)
         remediation = _merge_remediations(det.remediation, llm.remediation)
+        is_macro = det_macro or llm_macro
 
     return BladeResult(
         blade=det.blade,
@@ -304,6 +317,33 @@ def _merge_both_failed(
         fatal_cause=cause,
         remediation=remediation,
         severity=level,
+        is_macro_route=is_macro,
+    )
+
+
+def _cap_single_failure(
+    failed: BladeResult, obs: tuple[str, ...], strictness: str
+) -> BladeResult:
+    """Apply lenient severity/macro capping to a single-sided blade failure."""
+    if strictness == "lenient":
+        level = "P1"
+        score = max(0.4, failed.score) if failed.score == 0.0 else failed.score
+        cause = _to_p1_cause(failed.fatal_cause or "")
+        is_macro = False
+    else:
+        level = resolve_blade_severity(failed)
+        score = failed.score
+        cause = failed.fatal_cause
+        is_macro = failed.is_macro_route and level == "P0"
+    return BladeResult(
+        blade=failed.blade,
+        passed=False,
+        score=score,
+        observations=obs,
+        fatal_cause=cause,
+        remediation=failed.remediation,
+        severity=level,
+        is_macro_route=is_macro,
     )
 
 
@@ -328,47 +368,9 @@ def merge_blade_evaluations(
             merged.append(_merge_both_failed(det, llm, obs, strictness))
         elif not det.passed:
             # Deterministic failure is authoritative and cannot be overridden to pass.
-            det_sev = resolve_blade_severity(det)
-            if strictness == "lenient":
-                level = "P1"
-                score = 0.4 if det.score == 0.0 else det.score
-                cause = _to_p1_cause(det.fatal_cause or "")
-            else:
-                level = det_sev
-                score = det.score
-                cause = det.fatal_cause
-            merged.append(
-                BladeResult(
-                    blade=det.blade,
-                    passed=False,
-                    score=score,
-                    observations=obs,
-                    fatal_cause=cause,
-                    remediation=det.remediation,
-                    severity=level,
-                )
-            )
+            merged.append(_cap_single_failure(det, obs, strictness))
         elif not llm.passed:
-            llm_sev = resolve_blade_severity(llm)
-            if strictness == "lenient":
-                level = "P1"
-                score = max(0.4, llm.score) if llm.score == 0.0 else llm.score
-                cause = _to_p1_cause(llm.fatal_cause or "")
-            else:
-                level = llm_sev
-                score = llm.score
-                cause = llm.fatal_cause
-            merged.append(
-                BladeResult(
-                    blade=det.blade,
-                    passed=False,
-                    score=score,
-                    observations=obs,
-                    fatal_cause=cause,
-                    remediation=llm.remediation,
-                    severity=level,
-                )
-            )
+            merged.append(_cap_single_failure(llm, obs, strictness))
         else:
             merged.append(
                 BladeResult(
@@ -377,22 +379,13 @@ def merge_blade_evaluations(
                     score=min(det.score, llm.score),
                     observations=obs,
                     severity="NONE",
+                    is_macro_route=False,
                 )
             )
 
     for extra in llm_by_blade.values():
-        if not extra.passed and strictness == "lenient":
-            merged.append(
-                BladeResult(
-                    blade=extra.blade,
-                    passed=False,
-                    score=max(0.4, extra.score) if extra.score == 0.0 else extra.score,
-                    observations=extra.observations,
-                    fatal_cause=_to_p1_cause(extra.fatal_cause or ""),
-                    remediation=extra.remediation,
-                    severity="P1",
-                )
-            )
+        if not extra.passed:
+            merged.append(_cap_single_failure(extra, extra.observations, strictness))
         else:
             merged.append(extra)
     return tuple(merged)

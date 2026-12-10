@@ -15,10 +15,16 @@ if TYPE_CHECKING:
     from harness.adjudication.repo_audit import RepoAuditFacts
 
 
+_LINE_ANCHOR_PART = r"(?:#L\d+(?:-L?\d+)?|:\d+(?::\d+)?)"
 _LOCATION_PATH_RE = re.compile(
-    r"`([\w.\-/]+(?:/[\w.\-/]*|\.[A-Za-z][A-Za-z0-9]{0,7}))`"
-    r"|(?<![\w./\-])([\w.\-]+(?:/[\w.\-]+)+\.[A-Za-z][A-Za-z0-9]{0,7})(?![\w./\-])"
+    rf"`([\w.\-/]+(?:/[\w.\-/]*|\.[A-Za-z][A-Za-z0-9]{{0,7}})(?:{_LINE_ANCHOR_PART})?)`"
+    rf"|(?<![A-Za-z0-9_./\-])([A-Za-z0-9_.\-]+(?:/[A-Za-z0-9_.\-]+)+\.[A-Za-z][A-Za-z0-9]{{0,7}}(?:{_LINE_ANCHOR_PART})?)(?![A-Za-z0-9_./\-])"
 )
+_PR_NUMBER_RE = re.compile(
+    r"^(?:PR\s*[-#]?\s*|#)?([1-9]\d*)(?:(\s+.*))?$", re.IGNORECASE
+)
+_COLON_LINE_RE = re.compile(r":(\d+)(?::\d+)?$")
+_INLINE_ANCHOR_RE = re.compile(r"^(#L\d+(?:-L?\d+)?|:\d+(?::\d+)?)")
 _FILE_URI_LINK_RE = re.compile(r"\[([^\]]+)\]\(file://[^)]+\)", re.IGNORECASE)
 _FILE_URI_RAW_RE = re.compile(r"file://(?:/+)?([^\s)\]`\"'>,;，。；：！？、）】》”’]+)", re.IGNORECASE)
 _FILE_URI_BARE_SCHEME_RE = re.compile(r"file:///*", re.IGNORECASE)
@@ -29,6 +35,12 @@ _KNOWN_TOP_DIRS: frozenset[str] = frozenset(
     {"harness", "src", "tests", "test", "docs", "specs", "pkg", "app", "lib", "core", "ui", "cli", "config", "scripts"}
 )
 _SEVERITY_PREFIX_RE = re.compile(r"^\[P[01]\]\s*")
+_VERDICT_LABELS: dict[Verdict, str] = {
+    Verdict.REJECT_REFACTOR: "`驳回重构`",
+    Verdict.HOLD: "`暂缓合并`",
+    Verdict.COMMENT: "`早期意见`",
+    Verdict.MERGE: "`准予合并`",
+}
 _BLADE_NAMES: dict[BladeType, str] = {
     BladeType.ROOT_CAUSE: "维度一：根因定位",
     BladeType.ABSTRACTION_GRANULARITY: "维度二：抽象粒度",
@@ -132,19 +144,63 @@ def _is_path_boundary_char(ch: str, adjacent_path_ch: str) -> bool:
     return not (not adjacent_path_ch.isascii() and ch.isalnum())
 
 
-def _text_mentions_diff_path(text: str, diff_path: str) -> bool:
-    """Return True when text references diff_path on valid word/path boundaries."""
+def _resolve_pr_header(review_target: str) -> tuple[str, str]:
+    """Resolve H1 title and 审查对象 text from an optional PR identifier."""
+    cleaned = " ".join(review_target.split())
+    if not cleaned:
+        return "# PR 审查报告", "本地变更"
+    if match := _PR_NUMBER_RE.match(cleaned):
+        pr_num = match.group(1)
+        extra = (match.group(2) or "").strip()
+        target = f"PR #{pr_num} {extra}" if extra else f"PR #{pr_num}"
+        return f"# PR #{pr_num} 审查报告", target
+    return "# PR 审查报告", cleaned
+
+
+def _normalize_location(raw: str) -> str:
+    """Normalize :lineno[:col] suffix to #Llineno while preserving #L anchors."""
+    return _COLON_LINE_RE.sub(r"#L\1", raw.strip())
+
+
+def _strip_location_anchor(loc: str) -> str:
+    """Return path portion without trailing #L... or :line anchor."""
+    match = _URI_ANCHOR_RE.match(loc)
+    return match.group(1) if match and match.group(1) else loc
+
+
+def _append_location(extracted: list[str], candidate: str) -> None:
+    """Append normalized path location, upgrading bare path entries when line info arrives."""
+    norm = _normalize_location(candidate)
+    if not norm or norm in extracted:
+        return
+    base = _strip_location_anchor(norm)
+    if base == norm:
+        if any(_strip_location_anchor(ext) == base for ext in extracted):
+            return
+        extracted.append(norm)
+        return
+    if base in extracted:
+        extracted[extracted.index(base)] = norm
+        return
+    extracted.append(norm)
+
+
+def _extract_diff_path_locations(text: str, diff_path: str) -> list[str]:
+    """Extract all valid boundary mentions of diff_path along with any trailing line anchor."""
     if not diff_path or diff_path not in text:
-        return False
+        return []
+    found: list[str] = []
     start, path_len, text_len = 0, len(diff_path), len(text)
     while (idx := text.find(diff_path, start)) != -1:
         left_ok = idx == 0 or _is_path_boundary_char(text[idx - 1], diff_path[0])
         right_idx = idx + path_len
         right_ok = right_idx == text_len or _is_path_boundary_char(text[right_idx], diff_path[-1])
         if left_ok and right_ok:
-            return True
+            anchor_match = _INLINE_ANCHOR_RE.match(text[right_idx:])
+            anchor = anchor_match.group(1) if anchor_match else ""
+            _append_location(found, f"{diff_path}{anchor}")
         start = idx + 1
-    return False
+    return found
 
 
 class InvertedPyramidFormatter:
@@ -166,7 +222,7 @@ class InvertedPyramidFormatter:
     ) -> str:
         """Render markdown report in inverted pyramid or linear diagnostic layout."""
         diff_paths = tuple(dict.fromkeys(p for p, _ in split_diff_blocks(pr_diff) if p))
-        verdict_label = self._get_verdict_label(verdict)
+        verdict_label = _VERDICT_LABELS[verdict]
         failing_blades = [b for b in blade_evaluations if not b.passed]
         clean_p2 = normalize_p2_suggestions(p2_suggestions, repo_root=repo_root, diff_paths=diff_paths)
         safe_fatal = _sanitize_file_uris(fatal_cause, repo_root=repo_root, diff_paths=diff_paths)
@@ -178,9 +234,9 @@ class InvertedPyramidFormatter:
                 fatal_cause=safe_fatal, p2_suggestions=clean_p2, repo_root=repo_root, diff_paths=diff_paths,
             )
 
-        resolved_target = review_target.strip() or "本地变更"
+        h1_title, resolved_target = _resolve_pr_header(review_target)
         lines: list[str] = [
-            "# PR 审查报告",
+            h1_title,
             f"- **审查对象**：{resolved_target}",
             f"- **评审结论**：{verdict_label}",
             f"- **核心结论**：{safe_fatal}",
@@ -224,8 +280,14 @@ class InvertedPyramidFormatter:
                 lines.extend(self._render_p2_suggestions(clean_p2))
             return lines
         if verdict == Verdict.REJECT_REFACTOR:
-            if failing_blades:
-                lines.extend(self._render_approach_table(failing_blades))
+            table_blades = failing_blades or [
+                BladeResult(
+                    blade=BladeType.ROOT_CAUSE, passed=False, score=0.0,
+                    fatal_cause=safe_fatal, remediation="回归领域源头唯一事实来源（SSOT）实施重构",
+                    severity="P0", is_macro_route=True,
+                )
+            ]
+            lines.extend(self._render_approach_table(table_blades))
             lines.extend(
                 self._render_macro_rejection_evidence(
                     baseline, failing_blades, pr_diff, safe_fatal, repo_root=repo_root, diff_paths=diff_paths
@@ -240,21 +302,18 @@ class InvertedPyramidFormatter:
         else:
             lines.extend(["当前方案主线方向成立，但存在需在合并前补齐的具体问题。", ""])
         lines.extend(["## 2. 阻断问题清单", ""])
-        if failing_blades:
-            lines.extend(self._render_blocking_items(failing_blades, pr_diff, repo_root=repo_root, diff_paths=diff_paths))
-        else:
-            lines.extend(
-                [
-                    f"### [P1-1] {safe_fatal}", "",
-                    f"- **代码位置**：{self._fallback_diff_location(diff_paths)}",
-                    f"- **问题本质**：{safe_fatal}",
-                    f"- **复现对比**：预期满足契约与验证闭环要求；实测触发阻断：{safe_fatal}。",
-                    "- **修复方案**：按架构契约补齐缺失项后再提交复审。",
-                    "- **测试缺口**：补充覆盖缺失契约项与边界条件的定向验证测试。", "",
-                ]
+        hold_blades = failing_blades or [
+            BladeResult(
+                blade=BladeType.ROOT_CAUSE, passed=False, score=0.5,
+                fatal_cause=f"[P1] {safe_fatal}", remediation="按架构契约补齐缺失项后再提交复审。",
+                severity="P1",
             )
+        ]
+        lines.extend(self._render_blocking_items(hold_blades, pr_diff, repo_root=repo_root, diff_paths=diff_paths))
         lines.extend(["## 3. 复审验收标准", ""])
         lines.extend(self._render_acceptance_criteria(failing_blades))
+        if clean_p2:
+            lines.extend(self._render_p2_suggestions(clean_p2))
         return lines
 
     def _format_linear(
@@ -291,7 +350,7 @@ class InvertedPyramidFormatter:
         elif verdict == Verdict.HOLD and failing_blades:
             lines.extend(["## 2. 阻断问题清单", ""])
             lines.extend(self._render_blocking_items(failing_blades, pr_diff, repo_root=repo_root, diff_paths=diff_paths))
-        elif verdict in (Verdict.MERGE, Verdict.COMMENT) and p2_suggestions:
+        if verdict in (Verdict.MERGE, Verdict.COMMENT, Verdict.HOLD) and p2_suggestions:
             lines.extend(self._render_p2_suggestions(p2_suggestions))
 
         lines.extend(["## 最终裁决", f"- **评审结论**：{verdict_label}", f"- **核心结论**：{fatal_cause}"])
@@ -365,7 +424,7 @@ class InvertedPyramidFormatter:
         clean_p2 = normalize_p2_suggestions(p2_suggestions, repo_root=eff_root, diff_paths=diff_paths)
         payload = {
             "verdict": verdict.value,
-            "verdict_label": self._get_verdict_label(verdict).strip("`"),
+            "verdict_label": _VERDICT_LABELS[verdict].strip("`"),
             "fatal_cause": _sanitize_file_uris(fatal_cause, repo_root=eff_root, diff_paths=diff_paths),
             "semantic_review_used": semantic_review_used,
             "llm_provider": llm_provider,
@@ -374,7 +433,8 @@ class InvertedPyramidFormatter:
             "baseline": baseline_data,
             "blades": [
                 {
-                    "blade": b.blade.value, "passed": b.passed, "severity": resolve_blade_severity(b), "score": b.score,
+                    "blade": b.blade.value, "passed": b.passed, "severity": resolve_blade_severity(b),
+                    "is_macro_route": b.is_macro_route, "score": b.score,
                     "observations": [_sanitize_file_uris(obs, repo_root=eff_root, diff_paths=diff_paths) for obs in b.observations],
                     "fatal_cause": _sanitize_file_uris(b.fatal_cause, repo_root=eff_root, diff_paths=diff_paths) if b.fatal_cause is not None else None,
                     "remediation": _sanitize_file_uris(b.remediation, repo_root=eff_root, diff_paths=diff_paths) if b.remediation is not None else None,
@@ -387,29 +447,8 @@ class InvertedPyramidFormatter:
         return json.dumps(payload, ensure_ascii=False, indent=2)
 
     @staticmethod
-    def _get_verdict_label(verdict: Verdict) -> str:
-        """Return backticked verdict label per specs/review_contract.md."""
-        labels = {
-            Verdict.REJECT_REFACTOR: "`驳回重构`",
-            Verdict.HOLD: "`暂缓合并`",
-            Verdict.COMMENT: "`早期意见`",
-            Verdict.MERGE: "`准予合并`",
-        }
-        return labels[verdict]
-
-    @staticmethod
-    def _is_p0_blade(blade_res: BladeResult) -> bool:
-        """Determine whether a failing blade represents a P0 blocker."""
-        return resolve_blade_severity(blade_res) == "P0"
-
-    @staticmethod
-    def _fallback_diff_location(diff_paths: Sequence[str]) -> str:
-        """Return single-file diff path or generic location fallback."""
-        return f"`{diff_paths[0]}`" if len(diff_paths) == 1 else "未定位到单一文件（见上述检查项）"
-
-    @staticmethod
     def _render_p2_suggestions(p2_suggestions: Sequence[str]) -> list[str]:
-        """Render optional non-blocking P2 suggestions appendix for MERGE/COMMENT verdicts."""
+        """Render optional non-blocking P2 suggestions appendix for MERGE/COMMENT/HOLD verdicts."""
         return ["## 附：非阻断建议（P2）", "", *[f"- {item}" for item in p2_suggestions], ""]
 
     def _render_approach_table(self, failing_blades: list[BladeResult]) -> list[str]:
@@ -417,8 +456,8 @@ class InvertedPyramidFormatter:
         rows: list[str] = ["| 评审维度 | 当前方案缺陷 | 建议重构方案 |", "| :--- | :--- | :--- |"]
         for b in failing_blades:
             dimension = _BLADE_NAMES.get(b.blade, b.blade.value)
-            flaw = b.fatal_cause or "违反架构设计准则"
-            remediation = b.remediation or "退回第一性原理从源头重构"
+            flaw = (b.fatal_cause or "违反架构设计准则").replace("|", "\\|").replace("\n", " ").strip()
+            remediation = (b.remediation or "退回第一性原理从源头重构").replace("|", "\\|").replace("\n", " ").strip()
             rows.append(f"| **{dimension}** | {flaw} | {remediation} |")
         rows.append("")
         return rows
@@ -427,23 +466,21 @@ class InvertedPyramidFormatter:
     def _extract_blade_paths(
         blade: BladeResult, pr_diff: str, *, repo_root: str | Path | None = None, diff_paths: Sequence[str] = ()
     ) -> list[str]:
-        """Extract concrete offending repo-relative file paths from blade diagnostics or single-file diff."""
+        """Extract concrete repo-relative file paths (preserving line anchors) from diagnostics."""
         diff_files = list(diff_paths) if diff_paths else list(dict.fromkeys(p for p, _ in split_diff_blocks(pr_diff) if p))
         sorted_diff_files = sorted(diff_files, key=len, reverse=True)
         extracted: list[str] = []
         for text in (blade.fatal_cause or "", *blade.observations):
             clean_text = _sanitize_file_uris(text, repo_root=repo_root, diff_paths=diff_files)
             for match in _LOCATION_PATH_RE.finditer(clean_text):
-                backticked = (match.group(1) or "").strip()
-                if backticked and backticked not in extracted:
-                    extracted.append(backticked)
+                if backticked := (match.group(1) or "").strip():
+                    _append_location(extracted, backticked)
             for diff_path in sorted_diff_files:
-                if diff_path not in extracted and not any(diff_path in ext for ext in extracted) and _text_mentions_diff_path(clean_text, diff_path):
-                    extracted.append(diff_path)
+                for loc in _extract_diff_path_locations(clean_text, diff_path):
+                    _append_location(extracted, loc)
             for match in _LOCATION_PATH_RE.finditer(clean_text):
-                bare = (match.group(2) or "").strip()
-                if bare and bare not in extracted and not any(dp in bare for dp in extracted):
-                    extracted.append(bare)
+                if bare := (match.group(2) or "").strip():
+                    _append_location(extracted, bare)
         if extracted:
             return extracted
         return [diff_files[0]] if len(diff_files) == 1 else []
@@ -478,8 +515,7 @@ class InvertedPyramidFormatter:
         paths: list[str] = []
         for b in failing_blades:
             for p in self._extract_blade_paths(b, pr_diff, repo_root=repo_root, diff_paths=diff_paths):
-                if p not in paths:
-                    paths.append(p)
+                _append_location(paths, p)
             for obs in b.observations:
                 if (cleaned := obs.strip()) and cleaned != clean_headline and cleaned not in cost_items:
                     cost_items.append(cleaned)
@@ -511,10 +547,10 @@ class InvertedPyramidFormatter:
     ) -> list[str]:
         """Render P0 -> P1 ordered blocking items with all 5 mandatory sub-keys."""
         items: list[str] = []
-        ordered = sorted(failing_blades, key=lambda b: 0 if self._is_p0_blade(b) else 1)
+        ordered = sorted(failing_blades, key=lambda b: 0 if resolve_blade_severity(b) == "P0" else 1)
         p0_count = p1_count = 0
         for b in ordered:
-            if self._is_p0_blade(b):
+            if resolve_blade_severity(b) == "P0":
                 p0_count += 1
                 tag = f"[P0-{p0_count}]"
             else:
