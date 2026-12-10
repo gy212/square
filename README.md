@@ -73,7 +73,7 @@ square/
 │   ├── cases/          # L5：反模式案例模型与 JSONL 持久化存储
 │   └── cli/            # L6：CLI 入口分发、契约校验执行、项目初始化与 Agent 生命周期钩子
 ├── specs/              # 源头工程契约（2 常驻 + 1 技术栈样例包 + 3 按需）
-│   ├── engineering_contract.md   # 常驻：通用工程与测试契约内核 + 静态门禁索引
+│   ├── engineering_contract.md   # 常驻：通用工程与测试契约内核 + 三层防线边界速览
 │   ├── communication_contract.md # 常驻：清晰表达、诚实边界与反谄媚沟通契约
 │   ├── packs/
 │   │   └── python_cli.md         # 可插拔技术栈样例包：Python/CLI/AST 边界样例 SSOT

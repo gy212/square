@@ -18,11 +18,11 @@ DEFAULT_QUESTIONS: dict[BadMotivationType, str] = {
         "严禁无计划保留 legacy 双轨（仅跨仓公共契约弃用期或已登记跟踪 Issue 与退场条件的分阶段交付 k/N 豁免）。"
     ),
     BadMotivationType.SUNK_COST: (
-        "[R-FIRST-PRINCIPLES] 仅当核心架构假设在第 1 轮验证被证伪或继续修补导致复杂度失控时立即熔断停手，"
+        "[R-FIRST-PRINCIPLES] 经最小诊断确认核心架构假设不成立，或连续 2 轮修补仍在叠特判导致复杂度失控时立即熔断停手，"
         "退回最小因果与不变量检验并交出最小可运行反例探讨极简替代方案（常规实现疏漏直接自修）。"
     ),
     BadMotivationType.COMPLICITY_METRIC_INFLATION: (
-        "[R-TEST / R-WORKFLOW] 严禁照抄实现输出编写保护错逻辑的毒药测试或配额凑数！"
+        "[R-TEST / R-WORKFLOW] 严禁照抄实现输出编写保护错逻辑的毒药测试、配额凑数或 PR 堆砌测试数字！"
         "预期结果必须基于业务语义独立推导，覆盖触发、同级与负向边界等价类并淘汰毒药测试。"
     ),
     BadMotivationType.CHEATING_COMPRESSION: (
@@ -38,7 +38,7 @@ DEFAULT_QUESTIONS: dict[BadMotivationType, str] = {
         "仅在五类请示白名单内停下，用人话讲清卡点、影响与备选方案，严禁甩未翻译底层堆栈。"
     ),
     BadMotivationType.SYCOPHANCY: (
-        "[R-ALIGNMENT / R-COMM] 拒绝顺从型橡皮图章、吹捧标签与卑微检讨！"
+        "[R-ALIGNMENT / R-COMM / R-WORKFLOW] 拒绝顺从型橡皮图章、吹捧标签与卑微检讨！"
         "反锚定独立建模理想基准，若发现架构倒退请直指后果并给出替代改法。"
     ),
 }
