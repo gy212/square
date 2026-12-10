@@ -71,10 +71,12 @@ class TestBootstrapInitProject:
             assert SQUARE_MARKER_START in doc_text and SQUARE_MARKER_END in doc_text
         for token in (
             "square check .", "R-COHESION", "R-SSOT", "R-SECURITY", "R-RELIABILITY",
+            "R-COMM", "能一句话说清绝不写成论文模板", "具体未覆盖边界", "触发熔断必附最小反例",
             "R-WORKFLOW", "<= 35", "防过度工程", "连续 2 轮", "宽泛 `except` 静默吞异常",
             "`feat`", "`fix`", "`refactor`", "`perf`", "`docs`", "`test`", "`chore`",
         ):
             assert token in agents_doc
+        assert "价值高帽" not in agents_doc
         assert "except: pass" not in agents_doc
         assert "Square Constraint Engineering Rules" not in agents_doc
         assert "## 1. 架构变更与清理" not in agents_doc
