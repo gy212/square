@@ -739,6 +739,11 @@ class TestReviewContractValidatorRules:
             assert "unexpected_preamble" in {i.code for i in validate_review_contract(bad_doc).issues}
         before_h1 = "好的，以下是审查报告：\n\n" + multiline_ok
         assert "unexpected_preamble" in {i.code for i in validate_review_contract(before_h1).issues}
+        for zero_h1 in ("# PR #0 审查报告", "# PR #01 审查报告"):
+            bad_h1_doc = multiline_ok.replace("# PR #12 审查报告", zero_h1)
+            assert "invalid_title" in {i.code for i in validate_review_contract(bad_h1_doc).issues}
+        double_space_cb = _make_hold_report().replace("- [ ] 完成修复", "- [  ] 完成修复")
+        assert "missing_acceptance_item" in {i.code for i in validate_review_contract(double_space_cb).issues}
 
 
 class TestAdversarialEdgeCases:

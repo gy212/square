@@ -60,7 +60,8 @@ class TestBootstrapInitProject:
         raw_cfg = json.loads((tmp_path / ".harness.json").read_text(encoding="utf-8"))
         assert "sensitivity" not in raw_cfg["gates"]
         assert "auto_sync" not in raw_cfg["cases"]
-        assert len(raw_cfg["review"]) == 11
+        assert len(raw_cfg["review"]) == 12
+        assert raw_cfg["review"]["max_diff_chars"] == 32000
 
         expected_python = shlex.quote(os.path.abspath(sys.executable))
         expected_agy = build_hook_command("hook --agent antigravity")

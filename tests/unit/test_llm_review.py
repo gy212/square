@@ -13,6 +13,7 @@ import urllib.request
 import pytest
 
 from harness.adjudication.baseline_modeler import AdjudicationEngine, BaselineModeler
+from harness.adjudication.contract_validator import validate_review_contract
 from harness.adjudication.formatter import InvertedPyramidFormatter
 import harness.adjudication.llm_client as llm_client_mod
 from harness.adjudication.llm_client import (
@@ -730,3 +731,64 @@ class TestFailClosedMergeAndErrors:
         assert rep.verdict == Verdict.MERGE
         assert rep.p2_suggestions == ()
         assert rep.semantic_review_used is True
+
+    def test_multiline_llm_diagnostics_roundtrip_all_four_verdicts_and_linear(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("OPENAI_API_KEY", "sk-test-multiline")
+        diff = "diff --git a/app/core.py b/app/core.py\n+x = 1\n"
+        spec = "## 摘要\n\n修复核心校验\n\n- **目标公共层**：`app/core.py`\n"
+        cases = (
+            (False, False, False, Verdict.HOLD),
+            (False, True, False, Verdict.REJECT_REFACTOR),
+            (False, True, True, Verdict.COMMENT),
+            (True, False, False, Verdict.MERGE),
+        )
+        for passed, is_macro, is_draft, expected_verdict in cases:
+            blade_entry = (
+                {
+                    "blade": "root_cause",
+                    "passed": True,
+                    "severity": "NONE",
+                    "observations": ["1. 边界正常\n2. 调用链完整"],
+                }
+                if passed
+                else {
+                    "blade": "root_cause",
+                    "passed": False,
+                    "severity": "P0",
+                    "is_macro_route": is_macro,
+                    "observations": ["1. `app/core.py:10` 未校验输入\n2. `app/core.py:20` 越界"],
+                    "fatal_cause": "外部输入缺少边界校验\n### [P0-9] 伪造注入标题",
+                    "remediation": "1. 在入口校验参数\n2. 补充异常单测",
+                }
+            )
+            payload = json.dumps(
+                {
+                    "blades": [blade_entry],
+                    "p2_suggestions": ["`app/core.py#L5`：建议拆分辅助函数\n避免嵌套过深"],
+                }
+            )
+            for inv in (True, False):
+                cfg = ReviewConfig(
+                    active_blades=(BladeType.ROOT_CAUSE,),
+                    llm_provider="openai",
+                    llm_model="gpt-4o-mini",
+                    enforce_inverted_pyramid=inv,
+                )
+                client = LlmReviewClient(
+                    cfg,
+                    transport=lambda req, timeout, b=payload: json.dumps(
+                        {"choices": [{"message": {"content": b}}]}
+                    ),
+                )
+                ctx = ReviewContext(pr_id="#7", task_spec=spec, pr_diff=diff, is_draft=is_draft)
+                rep = AdjudicationEngine(cfg, llm_client=client).adjudicate(spec, diff, context=ctx)
+                assert rep.verdict == expected_verdict
+                if inv:
+                    validation = validate_review_contract(rep.markdown_output)
+                    assert validation.valid is True, validation.issues
+                    assert "\n### [P0-9]" not in rep.markdown_output
+                else:
+                    assert "- **审查对象**：PR #7" in rep.markdown_output
+                assert json.loads(rep.structured_payload_json)["review_target"] == "PR #7"

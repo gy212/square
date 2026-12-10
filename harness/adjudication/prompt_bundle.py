@@ -6,6 +6,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 import json
 from pathlib import Path
+import re
 from typing import TYPE_CHECKING
 
 from harness.config.schema import ReviewConfig
@@ -23,6 +24,7 @@ if TYPE_CHECKING:
     from harness.adjudication.repo_audit import RepoAuditFacts
 
 _VALID_OUTPUT_MODES: frozenset[str] = frozenset({"json", "markdown"})
+_BACKTICK_RUN_RE = re.compile(r"`+")
 _BLADE_DESCRIPTIONS: dict[BladeType, str] = {
     BladeType.ROOT_CAUSE: "维度一：根因定位——是在源头/SSOT根治，还是在下游消费端打补丁掩盖缺陷或越界修改？",
     BladeType.ABSTRACTION_GRANULARITY: "维度二：抽象粒度——是在提炼通用领域规律，还是针对具体样本硬编码特判或破坏模块内聚？",
@@ -63,6 +65,12 @@ def _load_review_contract_spec(repo_root: str | Path | None) -> str | None:
     except (OSError, RuntimeError, UnicodeDecodeError):
         return None
     return content or None
+
+
+def _make_code_fence(content: str, *, min_ticks: int = 3) -> str:
+    """Return a backtick fence strictly longer than any backtick run inside content."""
+    max_run = max((len(m.group(0)) for m in _BACKTICK_RUN_RE.finditer(content)), default=0)
+    return "`" * max(min_ticks, max_run + 1)
 
 
 def _truncate_diff(pr_diff: str, max_diff_chars: int) -> tuple[str, bool]:
@@ -455,7 +463,9 @@ def build_review_prompt_bundle(
             f"> 注意：原始 Diff 共 {len(pr_diff)} 字符，已按 `max_diff_chars={effective_max_diff_chars}` 截断；"
             "请结合仓库硬事实按需补读相关源码或调大 `--max-diff-chars`（传 `0` 不截断），切勿在未核查完整变更时盲判通过。"
         )
-    user_lines.extend(["```diff", clipped_diff.rstrip(), "```"])
+    body_diff = clipped_diff.rstrip()
+    diff_fence = _make_code_fence(body_diff)
+    user_lines.extend([f"{diff_fence}diff", body_diff, diff_fence])
 
     user_prompt = "\n".join(user_lines).strip() + "\n"
     markdown = (

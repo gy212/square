@@ -143,6 +143,7 @@ Every feature from the Survey phase is mapped to its assigned milestone.
 │   │   ├── diff_inspector.py      # Unified diff AST & scope inspector
 │   │   ├── formatter.py           # Inverted pyramid report generator
 │   │   ├── llm_client.py          # Optional semantic LLM review client
+│   │   ├── location_sanitizer.py  # Repo-relative location, URI & inline text sanitizer
 │   │   ├── prompt_bundle.py       # Unified review prompt bundle builder (--emit-prompt)
 │   │   ├── repo_audit.py          # Repository-grounded AST auditor
 │   │   ├── review_validator.py    # Four-state Review contract structure validator

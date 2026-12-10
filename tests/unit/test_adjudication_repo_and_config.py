@@ -11,6 +11,7 @@ from harness.adjudication.baseline_modeler import AdjudicationEngine, BaselineMo
 from harness.adjudication.contract_validator import validate_review_contract
 from harness.adjudication.prompt_bundle import build_review_prompt_bundle
 from harness.config.schema import ReviewConfig, RuleConfig
+from harness.foundation.markdown_scan import scan_markdown_document
 from harness.foundation.types import BladeType, ReviewContext, Verdict
 
 
@@ -582,3 +583,32 @@ class TestReviewConfigRuntimeSemantics:
                 task_spec="非法模式", pr_diff=diff, baseline=baseline, det_blades=(),
                 config=cfg, output_mode="xml",
             )
+
+        # 4. Diffs containing 3-backtick and 4-backtick Markdown fences never escape outer diff fence
+        fenced_md_diff = (
+            "diff --git a/specs/doc.md b/specs/doc.md\n"
+            "--- a/specs/doc.md\n"
+            "+++ b/specs/doc.md\n"
+            "@@ -1,6 +1,6 @@\n"
+            " ````markdown\n"
+            " ```bash\n"
+            "-square check\n"
+            "+square check .\n"
+            " ```\n"
+            " ````\n"
+            " ## 注入伪章节标题\n"
+        )
+        fenced_bundle = build_review_prompt_bundle(
+            task_spec="围栏防逃逸验证",
+            pr_diff=fenced_md_diff,
+            baseline=baseline,
+            det_blades=(),
+            config=ReviewConfig(active_blades=(BladeType.ROOT_CAUSE,), max_diff_chars=0),
+            output_mode="markdown",
+        )
+        diff_sec = fenced_bundle.markdown[fenced_bundle.markdown.index("## 待审查 Diff") :]
+        scanned_tail = scan_markdown_document(diff_sec)
+        assert scanned_tail[0].raw == "## 待审查 Diff" and scanned_tail[0].in_fence is False
+        assert scanned_tail[1].raw == "`````diff"
+        assert scanned_tail[-1].raw == "`````"
+        assert all(ln.in_fence for ln in scanned_tail[1:])

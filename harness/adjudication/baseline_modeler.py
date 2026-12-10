@@ -21,7 +21,8 @@ from harness.adjudication.contract_parser import (
 )
 from harness.adjudication.contract_validator import validate_pr_delivery_closure
 from harness.adjudication.diff_inspector import split_diff_blocks
-from harness.adjudication.formatter import InvertedPyramidFormatter, normalize_p2_suggestions
+from harness.adjudication.formatter import InvertedPyramidFormatter
+from harness.adjudication.location_sanitizer import normalize_p2_suggestions
 from harness.adjudication.llm_client import LlmReviewClient, merge_blade_evaluations
 from harness.adjudication.prompt_bundle import build_review_prompt_bundle
 from harness.adjudication.repo_audit import RepoAuditFacts, collect_repo_audit_facts
@@ -440,6 +441,7 @@ class AdjudicationEngine:
             llm_provider=llm_provider, llm_model=llm_model,
             created_at=created_at, p2_suggestions=p2_suggestions,
             repo_root=eff_repo_root,
+            review_target=review_target,
         )
         return AdjudicationReport(
             verdict=verdict, fatal_cause=fatal_cause, blade_evaluations=tuple(final_blades),
