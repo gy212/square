@@ -164,7 +164,7 @@ Every feature from the Survey phase is mapped to its assigned milestone.
 │       └── review_runner.py       # review (--emit-prompt / --draft / LLM) & case CLI orchestrator
 ├── specs/                         # Source contracts (2 resident + 1 stack pack + 3 on-demand)
 │   ├── engineering_contract.md    # Resident: universal engineering/testing kernel + 3-layer defense boundary
-│   ├── communication_contract.md  # Resident: clear expression, honest boundary & anti-sycophancy contract
+│   ├── communication_contract.md  # Resident: AI Agent daily peer communication contract
 │   ├── packs/
 │   │   └── python_cli.md          # Stack pack: Python / CLI / AST boundary examples SSOT
 │   ├── issue_contract.md          # On-demand: Issue root cause & tiered reporting contract
