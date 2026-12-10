@@ -21,7 +21,8 @@ from harness.adjudication.contract_parser import (
 )
 from harness.adjudication.contract_validator import validate_pr_delivery_closure
 from harness.adjudication.diff_inspector import split_diff_blocks
-from harness.adjudication.formatter import InvertedPyramidFormatter, normalize_p2_suggestions
+from harness.adjudication.formatter import InvertedPyramidFormatter
+from harness.adjudication.location_sanitizer import normalize_p2_suggestions
 from harness.adjudication.llm_client import LlmReviewClient, merge_blade_evaluations
 from harness.adjudication.prompt_bundle import build_review_prompt_bundle
 from harness.adjudication.repo_audit import RepoAuditFacts, collect_repo_audit_facts
@@ -231,20 +232,20 @@ class AdjudicationEngine:
     ) -> tuple[Verdict, str]:
         """Deduce final Verdict and headline fatal cause respecting strictness and Draft mode."""
         failing = [b for b in blade_evaluations if not b.passed]
+        macro_p0 = [
+            b for b in failing if b.is_macro_route and resolve_blade_severity(b) == "P0"
+        ]
+        p0_failures = [b for b in failing if resolve_blade_severity(b) == "P0"]
+
         if is_draft:
             if not failing:
                 return (
                     Verdict.COMMENT,
                     "Draft PR 架构方向预审通过，当前未发现明显方向性或结构偏差",
                 )
-            if self._config.strictness != "lenient":
-                p0_failures = [b for b in failing if resolve_blade_severity(b) == "P0"]
-                if p0_failures:
-                    return Verdict.REJECT_REFACTOR, (
-                        p0_failures[0].fatal_cause or "违反核心架构契约"
-                    )
+            lead = (macro_p0 or p0_failures or failing)[0]
             return Verdict.COMMENT, (
-                failing[0].fatal_cause or "Draft PR 早期风险提示：存在待完善项"
+                lead.fatal_cause or "Draft PR 早期风险提示：存在待完善或方向偏差项"
             )
 
         if not failing:
@@ -255,15 +256,14 @@ class AdjudicationEngine:
                 failing[0].fatal_cause or "存在待关注的架构契约或验证改进项"
             )
 
-        p0_failures = [b for b in failing if resolve_blade_severity(b) == "P0"]
-        if p0_failures:
+        if macro_p0:
             return Verdict.REJECT_REFACTOR, (
-                p0_failures[0].fatal_cause or "违反核心架构契约"
+                macro_p0[0].fatal_cause or "违反核心架构方向与结构红线"
             )
 
-        p1_failures = [b for b in failing if b not in p0_failures]
+        lead = p0_failures[0] if p0_failures else failing[0]
         return Verdict.HOLD, (
-            p1_failures[0].fatal_cause or "存在待补充的同级场景验证或契约待完善项"
+            lead.fatal_cause or "存在待修复的代码级阻断缺陷或契约待完善项"
         )
 
     @staticmethod
@@ -304,10 +304,9 @@ class AdjudicationEngine:
         self,
         det_blades: list[BladeResult],
         prompt_bundle: Any,
-        use_llm: bool | None,
+        client: LlmReviewClient | None,
     ) -> tuple[list[BladeResult], tuple[str, ...], bool]:
         """Run optional semantic LLM review and merge results Fail-Closed."""
-        client = self._resolve_llm_client(use_llm)
         if client is None:
             return list(det_blades), (), False
         if isinstance(client, LlmReviewClient):
@@ -331,6 +330,41 @@ class AdjudicationEngine:
         )
         return merged, llm_p2, True
 
+    def _build_review_bundles(
+        self,
+        *,
+        task_spec: str,
+        pr_diff: str,
+        baseline: CounterfactualBaseline,
+        det_blades: list[BladeResult],
+        context: ReviewContext | None,
+        repo_facts: RepoAuditFacts | None,
+        repo_root: str | Path | None,
+        is_draft: bool,
+        prompt_output_mode: str,
+        needs_llm_json: bool,
+    ) -> tuple[Any, Any]:
+        """Build export prompt bundle and JSON LLM bundle sharing one review core."""
+        common_kwargs: dict[str, Any] = {
+            "task_spec": task_spec,
+            "pr_diff": pr_diff,
+            "baseline": baseline,
+            "det_blades": det_blades,
+            "config": self._config,
+            "context": context,
+            "repo_facts": repo_facts,
+            "repo_root": repo_root,
+            "is_draft": is_draft,
+        }
+        export_bundle = build_review_prompt_bundle(
+            **common_kwargs, output_mode=prompt_output_mode
+        )
+        if needs_llm_json and prompt_output_mode != "json":
+            llm_bundle = build_review_prompt_bundle(**common_kwargs, output_mode="json")
+        else:
+            llm_bundle = export_bundle
+        return export_bundle, llm_bundle
+
     def adjudicate(
         self,
         task_spec: str,
@@ -339,6 +373,7 @@ class AdjudicationEngine:
         *,
         repo_root: str | Path | None = None,
         use_llm: bool | None = None,
+        prompt_output_mode: str = "json",
     ) -> AdjudicationReport:
         """Run unanchored adjudication pipeline on task specification, diff, and optional repo/LLM."""
         if not pr_diff or not pr_diff.strip():
@@ -366,19 +401,21 @@ class AdjudicationEngine:
         det_blades = self._evaluator.evaluate(
             task_spec, pr_diff, baseline, repo_facts=repo_facts, is_draft=is_draft
         )
-        prompt_bundle = build_review_prompt_bundle(
+        client = self._resolve_llm_client(use_llm)
+        prompt_bundle, llm_bundle = self._build_review_bundles(
             task_spec=task_spec,
             pr_diff=pr_diff,
             baseline=baseline,
             det_blades=det_blades,
-            config=self._config,
             context=context,
             repo_facts=repo_facts,
             repo_root=eff_repo_root,
             is_draft=is_draft,
+            prompt_output_mode=prompt_output_mode,
+            needs_llm_json=client is not None,
         )
         final_blades, llm_p2, semantic_review_used = self._run_semantic_review(
-            det_blades, prompt_bundle, use_llm
+            det_blades, llm_bundle, client
         )
 
         verdict, fatal_cause = self._deduce_verdict(final_blades, is_draft=is_draft)
@@ -404,6 +441,7 @@ class AdjudicationEngine:
             llm_provider=llm_provider, llm_model=llm_model,
             created_at=created_at, p2_suggestions=p2_suggestions,
             repo_root=eff_repo_root,
+            review_target=review_target,
         )
         return AdjudicationReport(
             verdict=verdict, fatal_cause=fatal_cause, blade_evaluations=tuple(final_blades),

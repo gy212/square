@@ -356,6 +356,56 @@ class TestInvertedPyramidFormatter:
         assert "## 3. 复审验收标准" not in comment_rep
         assert validate_review_contract(comment_rep).valid is True
 
+    def test_formatter_pr_id_line_numbers_hold_p0_p1_ordering_and_p2(self) -> None:
+        formatter = InvertedPyramidFormatter()
+        diff = "diff --git a/pkg/api.py b/pkg/api.py\n+x = 1\n"
+        for raw_id, exp_h1, exp_target in (
+            ("42", "# PR #42 审查报告", "- **审查对象**：PR #42"),
+            ("#42", "# PR #42 审查报告", "- **审查对象**：PR #42"),
+            ("PR #42", "# PR #42 审查报告", "- **审查对象**：PR #42"),
+            ("PR #42 (head `abc`, base `main`)", "# PR #42 审查报告", "- **审查对象**：PR #42 (head `abc`, base `main`)"),
+            ("", "# PR 审查报告", "- **审查对象**：本地变更"),
+            ("feat/auth", "# PR 审查报告", "- **审查对象**：feat/auth"),
+        ):
+            rep = formatter.format("任务", diff, None, [], Verdict.MERGE, "通过", review_target=raw_id)
+            lines = [ln.strip() for ln in rep.splitlines() if ln.strip()]
+            assert lines[0] == exp_h1 and lines[1] == exp_target
+            assert "| 评审维度 |" not in rep
+
+        # HOLD sorts P0 before P1, preserves :line -> #Lline & #L10-L30, and renders trailing P2
+        mixed_blades = [
+            BladeResult(BladeType.INDEPENDENT_VERIFICATION, False, 0.5, ("见 `pkg/api.py#L10-L30`",), "[P1] 缺边界测", "补测试", "P1"),
+            BladeResult(BladeType.ROOT_CAUSE, False, 0.0, ("`pkg/api.py:42` [fail_fast] 静默吞错",), "[P0] 静默吞异常", "移除吞错", "P0"),
+            BladeResult(BladeType.EVOLUTION_THOROUGHNESS, False, 0.0, ("pkg/caller.py:9 残留引用",), "[P0] 残留旧引用", "迁移调用方", "P0"),
+        ]
+        hold_rep = formatter.format(
+            "任务", diff, None, mixed_blades, Verdict.HOLD, "[P0] 静默吞异常",
+            p2_suggestions=("`pkg/api.py#L8`：可提取常量",), review_target="#42",
+        )
+        assert hold_rep.splitlines()[0] == "# PR #42 审查报告"
+        assert "- **宏观驳回证据**：" not in hold_rep
+        assert hold_rep.index("### [P0-1]") < hold_rep.index("### [P0-2]") < hold_rep.index("### [P1-1]")
+        assert "- **代码位置**：`pkg/api.py#L42`" in hold_rep
+        assert "- **代码位置**：`pkg/caller.py#L9`" in hold_rep
+        assert "- **代码位置**：`pkg/api.py#L10-L30`" in hold_rep
+        assert hold_rep.index("## 3. 复审验收标准") < hold_rep.index("## 附：非阻断建议（P2）")
+        assert validate_review_contract(hold_rep).valid is True
+
+        # REJECT_REFACTOR with empty blades still emits 3-column table + macro evidence, never P2
+        rej_rep = formatter.format(
+            "任务", diff, None, [], Verdict.REJECT_REFACTOR, "架构层级错",
+            p2_suggestions=("忽略该 P2",),
+        )
+        assert "| **维度一：根因定位** |" in rej_rep and "- **宏观驳回证据**：" in rej_rep
+        assert "## 附：非阻断建议（P2）" not in rej_rep
+        assert validate_review_contract(rej_rep).valid is True
+
+        # Engine passthrough of ReviewContext.pr_id to formatter H1/target
+        ctx = ReviewContext(pr_id="#99", task_spec="修复", pr_diff=diff)
+        eng_rep = AdjudicationEngine().adjudicate("修复", diff, context=ctx)
+        assert eng_rep.markdown_output.startswith("# PR #99 审查报告\n- **审查对象**：PR #99\n")
+        assert validate_review_contract(eng_rep.markdown_output).valid is True
+
 
 class TestAdjudicationEngine:
     """Test AdjudicationEngine integration, verdict deduction, and contract rules."""
@@ -522,8 +572,10 @@ class TestAdjudicationEngine:
         vague = "- **变更测试断言说明**：原断言不合理：旧 -> 新，已对齐真实业务语义"
         partial = "- **变更测试断言说明**：原 test_a 断言不合理，已对齐真实业务语义"
         complete = "- **变更测试断言说明**：原 test_a 与 test_b 断言耦合旧阈值不合理，已对齐真实业务语义"
-        assert engine.adjudicate(vague, two_test_diff).verdict == Verdict.REJECT_REFACTOR
-        assert engine.adjudicate(partial, two_test_diff).verdict == Verdict.REJECT_REFACTOR
+        vague_rep = engine.adjudicate(vague, two_test_diff)
+        partial_rep = engine.adjudicate(partial, two_test_diff)
+        assert vague_rep.verdict == Verdict.HOLD and "### [P0-1]" in vague_rep.markdown_output
+        assert partial_rep.verdict == Verdict.HOLD and "### [P0-1]" in partial_rep.markdown_output
         assert engine.adjudicate(complete, two_test_diff).verdict == Verdict.MERGE
 
         pure_delete_diff = (
@@ -656,10 +708,12 @@ class TestAdjudicationEngine:
         assert rep_ok.verdict == Verdict.MERGE
 
         staged_no_tracking = staged_with_tracking.replace("后续见 #43 退场", "后续再补")
-        assert engine.adjudicate(staged_no_tracking, diff).verdict == Verdict.REJECT_REFACTOR
+        no_track_rep = engine.adjudicate(staged_no_tracking, diff)
+        assert no_track_rep.verdict == Verdict.HOLD and "### [P0-1]" in no_track_rep.markdown_output
 
         full_with_uncovered = staged_with_tracking.replace("`分阶段交付 (1/2)`", "`全量交付`")
-        assert engine.adjudicate(full_with_uncovered, diff).verdict == Verdict.REJECT_REFACTOR
+        full_uncov_rep = engine.adjudicate(full_with_uncovered, diff)
+        assert full_uncov_rep.verdict == Verdict.HOLD and "### [P0-1]" in full_uncov_rep.markdown_output
 
         draft_ctx = ReviewContext(pr_id="draft-1", task_spec=staged_with_tracking, pr_diff=diff, is_draft=True)
         draft_clean = engine.adjudicate(staged_with_tracking, diff, context=draft_ctx)
@@ -667,11 +721,11 @@ class TestAdjudicationEngine:
         assert "`早期意见`" in draft_clean.markdown_output
         assert "Draft 早期预审" in draft_clean.prompt_bundle_markdown
 
-        # In-progress soft contract defect in Draft mode -> COMMENT (early hint, not REJECT_REFACTOR)
+        # In-progress soft contract defect in Draft mode -> COMMENT (early hint)
         draft_soft = engine.adjudicate(staged_no_tracking, diff, context=draft_ctx)
         assert draft_soft.verdict == Verdict.COMMENT
 
-        # True hard P0 directional error (out-of-scope modification) in Draft mode -> REJECT_REFACTOR
+        # Even macro P0 directional error in Draft mode -> COMMENT (non-blocking early feedback with ## 1 table)
         scoped_spec = (
             "## 摘要\n\n仅修改配置加载器。\n\n"
             "- **目标公共层**：`harness/config/loader.py`\n"
@@ -680,7 +734,12 @@ class TestAdjudicationEngine:
         )
         wrong_dir_diff = "diff --git a/ui/renderer.py b/ui/renderer.py\n+x = 1\n"
         draft_hard_p0 = engine.adjudicate(scoped_spec, wrong_dir_diff, context=draft_ctx)
-        assert draft_hard_p0.verdict == Verdict.REJECT_REFACTOR
+        assert draft_hard_p0.verdict == Verdict.COMMENT
+        assert "ui/renderer.py" in draft_hard_p0.fatal_cause
+        assert "| **维度一：根因定位** |" in draft_hard_p0.markdown_output
+        assert "- **宏观驳回证据**：" not in draft_hard_p0.markdown_output
+        assert "## 2. 阻断问题清单" not in draft_hard_p0.markdown_output
+        assert validate_review_contract(draft_hard_p0.markdown_output).valid is True
 
     def test_segment_glob_and_self_hosting_literals(self) -> None:
         assert path_matches_scope("harness/cli/entrypoint.py", "harness/*.py") is False
@@ -717,7 +776,8 @@ class TestAdjudicationEngine:
             "+    with pytest.raises(Exception):\n"
             "         parse_item('')\n"
         )
-        assert engine.adjudicate(none_spec, weakened_raises_diff).verdict == Verdict.REJECT_REFACTOR
+        weak_rep = engine.adjudicate(none_spec, weakened_raises_diff)
+        assert weak_rep.verdict == Verdict.HOLD and "### [P0-1]" in weak_rep.markdown_output
 
         preserved_raises_diff = (
             "diff --git a/tests/unit/test_exc.py b/tests/unit/test_exc.py\n"

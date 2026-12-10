@@ -14,6 +14,7 @@ from harness.adjudication.contract_parser import (
     validate_issue_title, validate_pr_title,
 )
 from harness.adjudication.diff_inspector import split_diff_blocks
+from harness.adjudication.review_validator import validate_review_structure
 from harness.foundation.markdown_scan import ScannedMarkdownLine, scan_markdown_document
 from harness.foundation.types import Severity
 
@@ -22,8 +23,6 @@ _PR_STANDARD_ONLY_TYPES: frozenset[str] = frozenset({"feat", "fix", "refactor", 
 _ISSUE_STANDARD_ONLY_TYPES: frozenset[str] = frozenset({"feat", "refactor", "perf"})
 _H1_HEADING_RE = re.compile(r"^#(?!#)(?:\s+(.*)|\s*)$")
 _H2_HEADING_RE = re.compile(r"^##(?!#)\s+(.*)$")
-_H3_HEADING_RE = re.compile(r"^###(?!#)\s+(.*)$")
-_NUMBERED_H2_RE = re.compile(r"^(\d+)[\.、\s]\s*(.*)$")
 _HEADING_NUM_PREFIX_RE = re.compile(r"^\d+[\.、\s]\s*")
 _TITLE_TYPE_RE = re.compile(r"^([a-z]+)\([a-zA-Z0-9_\-/]+\):")
 _FILE_URI_RE = re.compile(r"file://", re.IGNORECASE)
@@ -32,11 +31,6 @@ _TRACKING_ISSUE_RE = re.compile(r"(?<![A-Za-z0-9_/\\#])#([1-9]\d*)(?![A-Za-z0-9_
 _CONTINUATION_CLAUSE_RE = re.compile(r"^(?:后续|详见|见|跟踪|绑定|退场|清理|关联)")
 _EXTERNAL_DEPRECATION_KW_RE = re.compile(r"(?:外部|公共契约|公共接口|弃用期|deprecat)", re.IGNORECASE)
 _DEPRECATION_PLAN_RE = re.compile(r"(?:清理计划|下线|退场|移除|周期|版本|v\d+|截至|#\d+)", re.IGNORECASE)
-_REVIEW_H1_RE = re.compile(r"^PR(?:\s+#(\d+))?\s+审查报告$")
-_REVIEW_BULLET_KEY_RE = re.compile(r"^[-*]\s+\*\*\s*([^*：:]+?)\s*(?:\*\*\s*[：:]|[：:]\s*\*\*)\s*(.*)$")
-_REVIEW_BLOCKING_H3_RE = re.compile(r"^\[P[01]-\d+\]\s+\S")
-_REVIEW_CHECKBOX_RE = re.compile(r"^[-*]\s+\[\s?[xX ]\]\s+\S")
-_REVIEW_SHA_PLACEHOLDER_RE = re.compile(r"`<sha>`|<sha>", re.IGNORECASE)
 
 _LIGHTWEIGHT_DOC_EXTS: frozenset[str] = frozenset({".md", ".rst", ".txt"})
 _LIGHTWEIGHT_DOC_DIR_EXTS: frozenset[str] = frozenset({".md", ".rst", ".txt", ".svg", ".png", ".jpg", ".jpeg", ".gif", ".webp"})
@@ -62,13 +56,6 @@ _PR_REQUIRED_KEYS: dict[str, tuple[str, ...]] = {
 }
 _PR_STD_H2_SET: frozenset[str] = frozenset({"架构变更与清理", "变更前后行为对照", "测试与验证说明"})
 _PR_STD_FIELD_KEYS: tuple[str, ...] = ("根因修改位置", "同级场景覆盖", "已移除旧路径", "未覆盖项与保留分支", "交付范围")
-_REVIEW_VERDICT_MAP: dict[str, str] = {"驳回重构": "reject_refactor", "暂缓合并": "hold", "准予合并": "merge", "早期意见": "comment"}
-_REVIEW_EXPECTED_SECTIONS: dict[str, tuple[str, ...]] = {
-    "reject_refactor": ("架构与路线评审", "复审验收标准"), "hold": ("架构与路线评审", "阻断问题清单", "复审验收标准"),
-    "merge": ("架构与路线评审",), "comment": ("架构与路线评审",),
-}
-_REVIEW_HOLD_ITEM_KEYS: tuple[str, ...] = ("代码位置", "问题本质", "复现对比", "修复方案", "测试缺口")
-_REVIEW_ALLOWED_TOP_KEYS: frozenset[str] = frozenset({"审查对象", "评审结论", "核心结论"})
 
 
 @dataclass(frozen=True)
@@ -453,140 +440,12 @@ def validate_pr_contract(
     return _finalize_result("pr", effective_mode, resolved_title, issues)
 
 
-def _slice_sections_by_heading(
-    lines: Sequence[ScannedMarkdownLine], heading_re: re.Pattern[str]
-) -> tuple[list[ScannedMarkdownLine], list[tuple[str, int, list[ScannedMarkdownLine]]]]:
-    """Split scanned lines into preamble and heading-delimited sections outside fences/comments."""
-    preamble: list[ScannedMarkdownLine] = []
-    sections: list[tuple[str, int, list[ScannedMarkdownLine]]] = []
-    current: list[ScannedMarkdownLine] | None = None
-    for sline in lines:
-        if not sline.in_fence and not sline.in_html_comment:
-            if match := heading_re.match(sline.text_no_comment.strip()):
-                current = []
-                sections.append((match.group(1).strip(), sline.lineno, current))
-                continue
-        (preamble if current is None else current).append(sline)
-    return preamble, sections
-
-
-def _validate_review_top_summary(
-    preamble: list[ScannedMarkdownLine], issues: list[ContractValidationIssue]
-) -> str:
-    """Validate review top-of-screen 3 fields and return resolved canonical verdict mode."""
-    found_keys: dict[str, tuple[str, int]] = {}
-    for sline in preamble:
-        if sline.in_fence or sline.in_html_comment:
-            continue
-        if not (match := _REVIEW_BULLET_KEY_RE.match(sline.text_no_comment.strip())):
-            continue
-        key, val = match.group(1).strip(), match.group(2).strip()
-        if key not in _REVIEW_ALLOWED_TOP_KEYS:
-            _add(issues, "unexpected_field", f"评审报告首屏仅允许“审查对象 / 评审结论 / 核心结论”，禁止多余字段：{key}", sline.lineno)
-            continue
-        found_keys.setdefault(key, (val, sline.lineno))
-
-    for key in ("审查对象", "核心结论"):
-        if key not in found_keys:
-            _add(issues, "missing_field", f"评审报告首屏缺少必填字段：{key}")
-        elif not found_keys[key][0]:
-            _add(issues, "empty_field", f"首屏字段“{key}”不能为空", found_keys[key][1])
-    if "评审结论" not in found_keys:
-        _add(issues, "missing_field", "评审报告首屏缺少必填字段：评审结论")
-        return "unknown"
-
-    verdict_raw, verdict_lineno = found_keys["评审结论"]
-    if "|" in verdict_raw:
-        _add(issues, "placeholder", "“评审结论”残留未选定多选模板占位符", verdict_lineno)
-        return "unknown"
-    cleaned_verdict = verdict_raw.strip("` \t")
-    if cleaned_verdict not in _REVIEW_VERDICT_MAP:
-        _add(issues, "invalid_verdict", f"“评审结论”须为 `驳回重构` / `暂缓合并` / `准予合并` / `早期意见` 之一，当前为：{verdict_raw}", verdict_lineno)
-        return "unknown"
-    return _REVIEW_VERDICT_MAP[cleaned_verdict]
-
-
-def _validate_review_hold_items(
-    sec_lines: list[ScannedMarkdownLine], issues: list[ContractValidationIssue]
-) -> None:
-    """Validate that every HOLD blocking item contains all 5 mandatory non-empty sub-keys."""
-    _, items = _slice_sections_by_heading(sec_lines, _H3_HEADING_RE)
-    if not items:
-        _add(issues, "missing_blocking_item", "`## 2. 阻断问题清单` 须包含至少 1 条 `### [P0/P1-序号]` 阻断项")
-        return
-    for title, lineno, body in items:
-        if not _REVIEW_BLOCKING_H3_RE.match(title):
-            _add(issues, "invalid_blocking_heading", f"阻断项标题须以 `[P0-序号]` 或 `[P1-序号]` 开头：{title}", lineno)
-        body_text = "\n".join(ln.raw for ln in body)
-        _check_required_fields(issues, body_text, _REVIEW_HOLD_ITEM_KEYS, prefix=f"阻断项 `{title}` ", lineno=lineno)
-
-
-def _validate_review_sections(
-    sections: list[tuple[str, int, list[ScannedMarkdownLine]]], verdict_mode: str, issues: list[ContractValidationIssue],
-) -> None:
-    """Validate review H2 numbering continuity, verdict-specific sections, and required body fields."""
-    numbered: list[tuple[int, str, int, list[ScannedMarkdownLine]]] = []
-    appendices: list[tuple[str, int]] = []
-    for raw_title, lineno, sec_lines in sections:
-        if num_match := _NUMBERED_H2_RE.match(raw_title):
-            numbered.append((int(num_match.group(1)), num_match.group(2).strip(), lineno, sec_lines))
-        else:
-            appendices.append((raw_title, lineno))
-    for exp_idx, (act_num, _, lineno, _) in enumerate(numbered, start=1):
-        if act_num != exp_idx:
-            _add(issues, "section_numbering", f"评审报告章节编号不连续：期望 `## {exp_idx}.`，实际为 `## {act_num}.`", lineno)
-            break
-    if verdict_mode not in _REVIEW_EXPECTED_SECTIONS:
-        return
-    expected_names = _REVIEW_EXPECTED_SECTIONS[verdict_mode]
-    actual_names = tuple(name for _, name, _, _ in numbered)
-    for idx, exp_name in enumerate(expected_names, start=1):
-        if exp_name not in actual_names:
-            _add(issues, "missing_section", f"缺少必填章节：`## {idx}. {exp_name}`")
-    for _, act_name, lineno, _ in numbered:
-        if act_name not in expected_names:
-            _add(issues, "unexpected_section", f"评审结论 `{verdict_mode}` 下不应出现章节：{act_name}", lineno)
-    if set(actual_names) == set(expected_names) and actual_names != expected_names:
-        _add(issues, "section_order", f"评审章节顺序不合规：期望 {' -> '.join(expected_names)}")
-    for app_title, lineno in appendices:
-        if app_title != "附：非阻断建议（P2）" or verdict_mode not in ("merge", "comment"):
-            _add(issues, "unexpected_section", f"非预期的附录章节标题：{app_title}", lineno)
-
-    sec_by_name = {name: sec_lines for _, name, _, sec_lines in numbered}
-    if verdict_mode == "reject_refactor" and "架构与路线评审" in sec_by_name:
-        sec1_text = "\n".join(ln.raw for ln in sec_by_name["架构与路线评审"])
-        _check_required_fields(issues, sec1_text, ("宏观驳回证据", "更简等价方案草图", "原方案代价对比", "涉及路径"), prefix="`驳回重构` `## 1` ")
-    if verdict_mode == "hold" and "阻断问题清单" in sec_by_name:
-        _validate_review_hold_items(sec_by_name["阻断问题清单"], issues)
-    if verdict_mode in ("reject_refactor", "hold") and "复审验收标准" in sec_by_name:
-        has_checkbox = any(
-            not ln.in_fence and not ln.in_html_comment and _REVIEW_CHECKBOX_RE.match(ln.text_no_comment.strip())
-            for ln in sec_by_name["复审验收标准"]
-        )
-        if not has_checkbox:
-            _add(issues, "missing_acceptance_item", "`复审验收标准` 须包含至少 1 条 `- [ ]` 验收项")
-
-
 def validate_review_contract(text: str) -> ContractValidationResult:
     """Validate a PR Review markdown report against specs/review_contract.md four-state rules."""
     scan = _scan_document(text)
     issues: list[ContractValidationIssue] = []
-    resolved_h1 = ""
-    if not scan.h1_headings:
-        _add(issues, "missing_title", "评审报告缺少一级标题（`# PR 审查报告` 或 `# PR #<编号> 审查报告`）")
-    else:
-        resolved_h1, h1_lineno = scan.h1_headings[0]
-        if not _REVIEW_H1_RE.fullmatch(resolved_h1):
-            _add(issues, "invalid_title", f"评审报告一级标题不合规：{resolved_h1!r}，须为 `# PR 审查报告` 或 `# PR #<编号> 审查报告`", h1_lineno)
-        for _, extra_lineno in scan.h1_headings[1:]:
-            _add(issues, "duplicate_h1", "评审报告正文中禁止出现多个一级标题", extra_lineno)
-
     _append_clean_output_issues(issues, scan, "评审报告")
-    for sline in scan.lines:
-        if not sline.in_fence and not sline.in_html_comment and _REVIEW_SHA_PLACEHOLDER_RE.search(sline.text_no_comment):
-            _add(issues, "placeholder", "评审报告残留未替换的 `<sha>` 占位符", sline.lineno)
-
-    preamble, sections = _slice_sections_by_heading(scan.lines, _H2_HEADING_RE)
-    verdict_mode = _validate_review_top_summary(preamble, issues)
-    _validate_review_sections(sections, verdict_mode, issues)
-    return _finalize_result("review", verdict_mode, resolved_h1, issues)
+    outcome = validate_review_structure(scan.lines, scan.h1_headings)
+    for finding in outcome.findings:
+        _add(issues, finding.code, finding.message, finding.lineno)
+    return _finalize_result("review", outcome.verdict_mode, outcome.title, issues)

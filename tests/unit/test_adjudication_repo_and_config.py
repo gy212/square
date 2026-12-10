@@ -7,8 +7,11 @@ from pathlib import Path
 
 import pytest
 
-from harness.adjudication.baseline_modeler import AdjudicationEngine
+from harness.adjudication.baseline_modeler import AdjudicationEngine, BaselineModeler
+from harness.adjudication.contract_validator import validate_review_contract
+from harness.adjudication.prompt_bundle import build_review_prompt_bundle
 from harness.config.schema import ReviewConfig, RuleConfig
+from harness.foundation.markdown_scan import scan_markdown_document
 from harness.foundation.types import BladeType, ReviewContext, Verdict
 
 
@@ -58,7 +61,9 @@ class TestRepositoryGroundedAdjudication:
             rule_config=RuleConfig(allowed_layers=()),
         )
         blocked = engine.adjudicate(task_spec, incomplete_diff, repo_root=tmp_path)
-        assert blocked.verdict == Verdict.REJECT_REFACTOR
+        assert blocked.verdict == Verdict.HOLD
+        assert "### [P0-1]" in blocked.markdown_output
+        assert "`pkg/api.py#L3`" in blocked.markdown_output
         assert "pkg/api.py:3" in blocked.fatal_cause
         assert "old_tax" in blocked.fatal_cause
 
@@ -107,7 +112,9 @@ class TestRepositoryGroundedAdjudication:
         )
         engine = AdjudicationEngine(rule_config=RuleConfig(allowed_layers=()))
         report = engine.adjudicate("删除废弃模块", diff, repo_root=tmp_path)
-        assert report.verdict == Verdict.REJECT_REFACTOR
+        assert report.verdict == Verdict.HOLD
+        assert "### [P0-1]" in report.markdown_output
+        assert "`app/consumer.py#L3`" in report.markdown_output
         assert "app/consumer.py:3" in report.fatal_cause
 
     def test_incremental_rule_engine_ignores_untouched_legacy_debt(
@@ -156,7 +163,8 @@ class TestRepositoryGroundedAdjudication:
             "+        pass\n"
         )
         bad_report = engine.adjudicate("新增失败处理器", bad_diff, repo_root=tmp_path)
-        assert bad_report.verdict == Verdict.REJECT_REFACTOR
+        assert bad_report.verdict == Verdict.HOLD
+        assert "### [P0-1]" in bad_report.markdown_output
         assert "pkg/new_bad.py" in bad_report.fatal_cause
         assert "pkg/untouched_legacy.py" not in bad_report.markdown_output
 
@@ -172,8 +180,9 @@ class TestRepositoryGroundedAdjudication:
         )
         engine = AdjudicationEngine(rule_config=RuleConfig(allowed_layers=()))
         rep2 = engine.adjudicate("# Support dynamic types", utils_diff, repo_root=tmp_path)
-        blades2 = {b.blade: b.passed for b in rep2.blade_evaluations}
-        assert blades2[BladeType.ABSTRACTION_GRANULARITY] is False
+        blades2 = {b.blade: b for b in rep2.blade_evaluations}
+        assert blades2[BladeType.ABSTRACTION_GRANULARITY].passed is False
+        assert blades2[BladeType.ABSTRACTION_GRANULARITY].is_macro_route is True
         assert rep2.verdict == Verdict.REJECT_REFACTOR
 
         _write_file(tmp_path, "harness/domain/workflow.py", '"""Workflow."""\n\ndef run():\n    a = 1; b = 2\n    return a + b\n')
@@ -183,9 +192,12 @@ class TestRepositoryGroundedAdjudication:
             '@@ -0,0 +1,4 @@\n+"""Workflow."""\n+def run():\n+    a = 1; b = 2\n+    return a + b\n'
         )
         rep4 = engine.adjudicate("# Implement core workflow", cheat_diff, repo_root=tmp_path)
-        blades4 = {b.blade: b.passed for b in rep4.blade_evaluations}
-        assert blades4[BladeType.COMPLEXITY_ROI] is False
-        assert rep4.verdict == Verdict.REJECT_REFACTOR
+        blades4 = {b.blade: b for b in rep4.blade_evaluations}
+        assert blades4[BladeType.COMPLEXITY_ROI].passed is False
+        assert blades4[BladeType.COMPLEXITY_ROI].is_macro_route is False
+        assert rep4.verdict == Verdict.HOLD
+        assert "### [P0-1]" in rep4.markdown_output
+        assert "`harness/domain/workflow.py#L4`" in rep4.markdown_output
 
 
 class TestNegativeEquivalenceNoFalsePositives:
@@ -282,13 +294,14 @@ class TestReviewConfigRuntimeSemantics:
             "+# fix\n"
         )
 
-        # strict: soft defect -> REJECT_REFACTOR
+        # strict: soft contract defect -> local P0 -> HOLD ([P0-1])
         strict_rep = AdjudicationEngine(ReviewConfig(strictness="strict")).adjudicate(
             soft_defect_spec, valid_diff
         )
-        assert strict_rep.verdict == Verdict.REJECT_REFACTOR
+        assert strict_rep.verdict == Verdict.HOLD
+        assert "[P0-1]" in strict_rep.markdown_output
 
-        # normal: soft defect downgraded to P1 -> HOLD
+        # normal: soft defect downgraded to P1 -> HOLD ([P1-1])
         normal_rep = AdjudicationEngine(ReviewConfig(strictness="normal")).adjudicate(
             soft_defect_spec, valid_diff
         )
@@ -307,11 +320,16 @@ class TestReviewConfigRuntimeSemantics:
         ).adjudicate(soft_defect_spec, valid_diff)
         assert no_baseline_rep.verdict == Verdict.MERGE
 
-        # lenient caps hard P0 failure at HOLD (never REJECT_REFACTOR)
+        # macro P0 out-of-scope: strict -> REJECT_REFACTOR; lenient caps at HOLD
         hard_p0_diff = (
             "diff --git a/harness/cli/entrypoint.py b/harness/cli/entrypoint.py\n"
             "+# out of scope\n"
         )
+        strict_macro_rep = AdjudicationEngine(
+            ReviewConfig(strictness="strict")
+        ).adjudicate(soft_defect_spec, hard_p0_diff)
+        assert strict_macro_rep.verdict == Verdict.REJECT_REFACTOR
+
         lenient_hard_rep = AdjudicationEngine(
             ReviewConfig(strictness="lenient")
         ).adjudicate(soft_defect_spec, hard_p0_diff)
@@ -425,8 +443,8 @@ class TestReviewConfigRuntimeSemantics:
             "  - 原 `tests/unit/test_beta.py` -> 现 `tests/unit/test_beta.py`\n"
         )
         assert engine.adjudicate(path_level_ok, two_file_test_diff).verdict == Verdict.MERGE
-        assert engine.adjudicate(missing_second_file, two_file_test_diff).verdict == Verdict.REJECT_REFACTOR
-        assert engine.adjudicate(missing_reason, two_file_test_diff).verdict == Verdict.REJECT_REFACTOR
+        assert engine.adjudicate(missing_second_file, two_file_test_diff).verdict == Verdict.HOLD
+        assert engine.adjudicate(missing_reason, two_file_test_diff).verdict == Verdict.HOLD
 
         # Module-level assertion change (modified_tests empty, modified_test_files non-empty)
         mod_level_diff = (
@@ -441,5 +459,156 @@ class TestReviewConfigRuntimeSemantics:
             "  - 原 `tests/unit/test_mod_a.py` -> 现 `tests/unit/test_mod_a.py`：更新模块常量预期以匹配真实计算。\n"
             "  - 原 `tests/unit/test_mod_b.py` -> 现 `tests/unit/test_mod_b.py`：同步更新模块常量预期以匹配真实计算。\n"
         )
-        assert engine.adjudicate(mod_partial, mod_level_diff).verdict == Verdict.REJECT_REFACTOR
+        assert engine.adjudicate(mod_partial, mod_level_diff).verdict == Verdict.HOLD
         assert engine.adjudicate(mod_full, mod_level_diff).verdict == Verdict.MERGE
+
+    def test_static_rule_macro_vs_local_routing_and_hold_with_p2(self, tmp_path: Path) -> None:
+        # 1. Layering (macro) vs missing docstring (local) vs mixed layering+fail_fast (macro wins)
+        repo = tmp_path / "layered_repo"
+        _write_file(repo, "harness/foundation/__init__.py", "")
+        _write_file(repo, "harness/cli/__init__.py", "")
+        _write_file(repo, "harness/cli/tool.py", '"""CLI tool."""\n\nVAL = 1\n')
+        _write_file(
+            repo,
+            "harness/foundation/bad_layer.py",
+            '"""Foundation bad layer."""\n\nfrom harness.cli.tool import VAL\n\nX = VAL\n',
+        )
+        layer_diff = (
+            "diff --git a/harness/foundation/bad_layer.py b/harness/foundation/bad_layer.py\n"
+            "+from harness.cli.tool import VAL\n"
+        )
+        engine = AdjudicationEngine()
+        layer_rep = engine.adjudicate("新增基础常量", layer_diff, repo_root=repo)
+        assert layer_rep.verdict == Verdict.REJECT_REFACTOR
+        b1_layer = next(b for b in layer_rep.blade_evaluations if b.blade == BladeType.ROOT_CAUSE)
+        assert b1_layer.is_macro_route is True
+
+        # Draft mode encountering macro layering violation still yields COMMENT (non-blocking)
+        draft_layer = engine.adjudicate(
+            "新增基础常量",
+            layer_diff,
+            context=ReviewContext(pr_id="#7", task_spec="新增基础常量", pr_diff=layer_diff, is_draft=True),
+            repo_root=repo,
+        )
+        assert draft_layer.verdict == Verdict.COMMENT
+        assert "- **宏观驳回证据**：" not in draft_layer.markdown_output
+        assert "# PR #7 审查报告" in draft_layer.markdown_output
+
+        # Local static rule (missing docstring) + module_budget WARNING -> HOLD with [P0-1] AND trailing P2
+        _write_file(
+            repo,
+            "harness/foundation/no_doc.py",
+            "".join(f"ITEM_{i} = {i}\n" for i in range(620)),
+        )
+        local_diff = "diff --git a/harness/foundation/no_doc.py b/harness/foundation/no_doc.py\n+ITEM_0 = 0\n"
+        local_rep = engine.adjudicate("新增常量表", local_diff, repo_root=repo)
+        assert local_rep.verdict == Verdict.HOLD
+        b2_local = next(b for b in local_rep.blade_evaluations if b.blade == BladeType.ABSTRACTION_GRANULARITY)
+        assert b2_local.passed is False and b2_local.is_macro_route is False
+        assert "### [P0-1]" in local_rep.markdown_output
+        assert "## 附：非阻断建议（P2）" in local_rep.markdown_output
+        assert local_rep.markdown_output.index("## 3. 复审验收标准") < local_rep.markdown_output.index("## 附：非阻断建议（P2）")
+        assert validate_review_contract(local_rep.markdown_output).valid is True
+        assert validate_review_contract(draft_layer.markdown_output).valid is True
+        assert validate_review_contract(layer_rep.markdown_output).valid is True
+
+        # Mechanical slicing (macro) + missing docstring (local) on same file -> macro wins -> REJECT_REFACTOR
+        _write_file(repo, "harness/foundation/handler_part2.py", "def run() -> int:\n    return 1\n")
+        slice_diff = "diff --git a/harness/foundation/handler_part2.py b/harness/foundation/handler_part2.py\n+def run(): return 1\n"
+        slice_rep = engine.adjudicate("拆分模块", slice_diff, repo_root=repo)
+        assert slice_rep.verdict == Verdict.REJECT_REFACTOR
+        assert "mechanical_slicing" in slice_rep.fatal_cause
+
+    def test_prompt_bundle_ssot_review_contract_symlink_guard_and_max_diff_chars(
+        self, tmp_path: Path
+    ) -> None:
+        diff = "diff --git a/pkg/mod.py b/pkg/mod.py\n" + "".join(f"+line_{i} = {i}\n" for i in range(40))
+        cfg = ReviewConfig(active_blades=(BladeType.ROOT_CAUSE,), max_diff_chars=120)
+        baseline = BaselineModeler(cfg).model_baseline("验证提示包动态加载")
+
+        # 1. Repo with valid specs/review_contract.md mounts it for both markdown & json modes
+        repo_ok = tmp_path / "repo_ok"
+        _write_file(repo_ok, "specs/review_contract.md", "# 自定义审查规范\n\n- SSOT_REVIEW_SENTINEL_V2\n")
+        md_bundle = build_review_prompt_bundle(
+            task_spec="验证提示包动态加载", pr_diff=diff, baseline=baseline, det_blades=(),
+            config=cfg, repo_root=repo_ok, output_mode="markdown",
+        )
+        json_bundle = build_review_prompt_bundle(
+            task_spec="验证提示包动态加载", pr_diff=diff, baseline=baseline, det_blades=(),
+            config=cfg, repo_root=repo_ok, output_mode="json",
+        )
+        assert md_bundle.output_mode == "markdown" and json_bundle.output_mode == "json"
+        assert "SSOT_REVIEW_SENTINEL_V2" in md_bundle.system_prompt
+        assert "SSOT_REVIEW_SENTINEL_V2" in json_bundle.system_prompt
+        assert "四态 Markdown 审查报告" in md_bundle.system_prompt
+        assert "square contract-check --type review" in md_bundle.system_prompt
+        assert '"is_macro_route": false' in json_bundle.system_prompt
+        assert '"is_macro_route": false' not in md_bundle.system_prompt
+        assert md_bundle.truncated_diff is True and "max_diff_chars=120" in md_bundle.user_prompt
+
+        # 2. Config max_diff_chars=0 disables truncation; explicit arg overrides config
+        unlimited_bundle = build_review_prompt_bundle(
+            task_spec="不截断验证", pr_diff=diff, baseline=baseline, det_blades=(),
+            config=ReviewConfig(active_blades=(BladeType.ROOT_CAUSE,), max_diff_chars=0),
+            repo_root=repo_ok, output_mode="markdown",
+        )
+        assert unlimited_bundle.truncated_diff is False and "+line_39 = 39" in unlimited_bundle.user_prompt
+        override_bundle = build_review_prompt_bundle(
+            task_spec="覆盖验证", pr_diff=diff, baseline=baseline, det_blades=(),
+            config=cfg, repo_root=repo_ok, max_diff_chars=0, output_mode="markdown",
+        )
+        assert override_bundle.truncated_diff is False and "+line_39 = 39" in override_bundle.user_prompt
+
+        # 3. External repo without specs/review_contract.md & escaped symlink gracefully fall back
+        outside_secret = tmp_path / "outside_secret.md"
+        outside_secret.write_text("ESCAPED_SYMLINK_SECRET", encoding="utf-8")
+        repo_escape = tmp_path / "repo_escape"
+        (repo_escape / "specs").mkdir(parents=True)
+        (repo_escape / "specs" / "review_contract.md").symlink_to(outside_secret)
+
+        for fallback_root in (None, tmp_path / "empty_ext_repo", repo_escape):
+            if isinstance(fallback_root, Path):
+                fallback_root.mkdir(exist_ok=True)
+            fb = build_review_prompt_bundle(
+                task_spec="外部回退验证", pr_diff=diff, baseline=baseline, det_blades=(),
+                config=cfg, repo_root=fallback_root, output_mode="markdown",
+            )
+            assert "ESCAPED_SYMLINK_SECRET" not in fb.system_prompt
+            assert "维度一：根因定位" in fb.system_prompt
+            assert "| 评审维度 | 当前方案缺陷 | 建议重构方案 |" in fb.system_prompt
+            assert "四态报告结构要点" in fb.system_prompt
+
+        with pytest.raises(ValueError, match="output_mode"):
+            build_review_prompt_bundle(
+                task_spec="非法模式", pr_diff=diff, baseline=baseline, det_blades=(),
+                config=cfg, output_mode="xml",
+            )
+
+        # 4. Diffs containing 3-backtick and 4-backtick Markdown fences never escape outer diff fence
+        fenced_md_diff = (
+            "diff --git a/specs/doc.md b/specs/doc.md\n"
+            "--- a/specs/doc.md\n"
+            "+++ b/specs/doc.md\n"
+            "@@ -1,6 +1,6 @@\n"
+            " ````markdown\n"
+            " ```bash\n"
+            "-square check\n"
+            "+square check .\n"
+            " ```\n"
+            " ````\n"
+            " ## 注入伪章节标题\n"
+        )
+        fenced_bundle = build_review_prompt_bundle(
+            task_spec="围栏防逃逸验证",
+            pr_diff=fenced_md_diff,
+            baseline=baseline,
+            det_blades=(),
+            config=ReviewConfig(active_blades=(BladeType.ROOT_CAUSE,), max_diff_chars=0),
+            output_mode="markdown",
+        )
+        diff_sec = fenced_bundle.markdown[fenced_bundle.markdown.index("## 待审查 Diff") :]
+        scanned_tail = scan_markdown_document(diff_sec)
+        assert scanned_tail[0].raw == "## 待审查 Diff" and scanned_tail[0].in_fence is False
+        assert scanned_tail[1].raw == "`````diff"
+        assert scanned_tail[-1].raw == "`````"
+        assert all(ln.in_fence for ln in scanned_tail[1:])

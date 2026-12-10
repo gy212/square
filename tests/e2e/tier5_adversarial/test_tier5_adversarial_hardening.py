@@ -430,7 +430,7 @@ new file mode 100644
     report = engine.adjudicate(task_spec, diff, repo_root=tmp_path)
     blade_results = {b.blade: b.passed for b in report.blade_evaluations}
     assert blade_results[BladeType.COMPLEXITY_ROI] is False
-    assert report.verdict == Verdict.REJECT_REFACTOR
+    assert report.verdict == Verdict.HOLD and "### [P0-1]" in report.markdown_output
 
 
 def test_t5_assertion_weakening_truthiness_caught_in_blade5() -> None:
@@ -447,7 +447,7 @@ def test_t5_assertion_weakening_truthiness_caught_in_blade5() -> None:
     report = engine.adjudicate(task_spec, diff)
     blade_results = {b.blade: b.passed for b in report.blade_evaluations}
     assert blade_results[BladeType.INDEPENDENT_VERIFICATION] is False
-    assert report.verdict == Verdict.REJECT_REFACTOR
+    assert report.verdict == Verdict.HOLD and "### [P0-1]" in report.markdown_output
 
 
 # ==============================================================================
@@ -531,7 +531,7 @@ def test_t5_cli_review_repo_residual_emit_prompt_and_json(
     )
     assert code_block == 1
     payload = json.loads(out_block)
-    assert payload["verdict"] == "reject_refactor"
+    assert payload["verdict"] == "hold"
     assert "pkg/caller.py" in out_block
 
     code_prompt, out_prompt, _ = sandbox_env.run_cli(

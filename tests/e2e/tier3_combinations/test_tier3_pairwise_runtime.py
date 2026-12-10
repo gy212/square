@@ -333,7 +333,7 @@ def test_t3_p09_f9_anti_complicity_x_f16_surgical_blade5(
     assert len(blade_5_list) == 1
     blade_5 = blade_5_list[0]
     assert blade_5.passed is False
-    assert report_poison.verdict == Verdict.REJECT_REFACTOR
+    assert report_poison.verdict == Verdict.HOLD and "### [P0-1]" in report_poison.markdown_output
 
     # 3. Inverted pyramid output check
     assertions.assert_inverted_pyramid(report_poison.markdown_output)

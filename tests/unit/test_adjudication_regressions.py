@@ -74,7 +74,10 @@ class TestRestoredAssertionAndContractRegressions:
             f"{add_line}\n"
         )
         none_spec = "## 3. 测试与验证说明\n\n- **变更测试断言说明**：无\n"
-        assert AdjudicationEngine().adjudicate(none_spec, diff).verdict == Verdict.REJECT_REFACTOR
+        rep = AdjudicationEngine().adjudicate(none_spec, diff)
+        assert rep.verdict == Verdict.HOLD and "### [P0-1]" in rep.markdown_output
+        blade5 = next(b for b in rep.blade_evaluations if b.blade == BladeType.INDEPENDENT_VERIFICATION)
+        assert blade5.passed is False and blade5.severity == "P0" and blade5.is_macro_route is False
 
     def test_nested_helper_preserves_test_scope_and_blocks_cross_test_offset(self) -> None:
         diff = (
@@ -183,6 +186,23 @@ class TestRestoredAssertionAndContractRegressions:
         assert "- **涉及路径**：`src/配置.py`、`d_ui/view.py`" in reject_report
         assert "## 2. 阻断问题清单" not in reject_report
 
+        # Multiple bare line anchors on same file and short filename substring must not swallow paths
+        bare_blades = [
+            BladeResult(
+                blade=BladeType.EVOLUTION_THOROUGHNESS,
+                passed=False,
+                score=0.0,
+                observations=("见 `a.py` 与 pkg/extra.py:10，以及 pkg/caller.py:10 和 pkg/caller.py:25",),
+                fatal_cause="[P0] 多处裸路径行号未清理",
+                remediation="逐一迁移",
+                severity="P0",
+            )
+        ]
+        bare_report = InvertedPyramidFormatter().format(
+            "task", multi_diff, None, bare_blades, Verdict.HOLD, "[P0] 多处裸路径行号未清理"
+        )
+        assert "- **代码位置**：`a.py`、`pkg/extra.py#L10`、`pkg/caller.py#L10`、`pkg/caller.py#L25`" in bare_report
+
     def test_pr_title_over_35_chars_and_contract_table_escapes(self) -> None:
         assert validate_pr_title("refactor(ast): `AST` 解析缓存统一归一") is True
         assert validate_pr_title("fix(rules): `TestContractRule` 放行星号解包断言") is True
@@ -226,7 +246,8 @@ class TestRestoredAssertionAndContractRegressions:
         batch_ok = "- **变更测试断言说明**：原 test_1 等旧契约断言不合理，已批量对齐真实业务语义"
         batch_no_kw = "- **变更测试断言说明**：原 test_1 断言不合理，已对齐真实业务语义"
         assert engine.adjudicate(batch_ok, batch_diff).verdict == Verdict.MERGE
-        assert engine.adjudicate(batch_no_kw, batch_diff).verdict == Verdict.REJECT_REFACTOR
+        batch_bad_rep = engine.adjudicate(batch_no_kw, batch_diff)
+        assert batch_bad_rep.verdict == Verdict.HOLD and "### [P0-1]" in batch_bad_rep.markdown_output
 
         comment_diff = (
             "diff --git a/tests/unit/test_doc_note.py b/tests/unit/test_doc_note.py\n"
@@ -320,8 +341,9 @@ class TestDiffDecodingReexportsAndRepoAuditRegressions:
             ("pkg/__init__.py", "old_fn"),
         )
         blocked = engine.adjudicate("删除包顶层旧重导出", del_reexport_diff, repo_root=repo_b)
-        assert blocked.verdict == Verdict.REJECT_REFACTOR
+        assert blocked.verdict == Verdict.HOLD
         assert "pkg/consumer.py:3" in blocked.fatal_cause
+        assert "`pkg/consumer.py#L3`" in blocked.markdown_output
 
     def test_modified_caller_with_forgotten_residual_reference_is_caught(
         self, tmp_path: Path
@@ -347,8 +369,9 @@ class TestDiffDecodingReexportsAndRepoAuditRegressions:
         )
         engine = AdjudicationEngine(rule_config=RuleConfig(allowed_layers=()))
         report = engine.adjudicate("删除旧模块", diff, repo_root=tmp_path)
-        assert report.verdict == Verdict.REJECT_REFACTOR
+        assert report.verdict == Verdict.HOLD
         assert "pkg/caller.py:3" in report.fatal_cause
+        assert "`pkg/caller.py#L3`" in report.markdown_output
 
     def test_incomplete_repo_scan_prevents_silent_merge_on_deletion(
         self, tmp_path: Path

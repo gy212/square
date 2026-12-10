@@ -121,6 +121,7 @@ class ReviewConfig:
     llm_api_key_env: str | None = None
     llm_timeout_seconds: int = 60
     llm_max_tokens: int = 4096
+    max_diff_chars: int = 32000
 
     def __post_init__(self) -> None:
         if isinstance(self.active_blades, list):
@@ -388,6 +389,7 @@ def _validate_review_config(review: ReviewConfig) -> None:
                 key="review.active_blades",
             )
 
+    _validate_int_bound(review.max_diff_chars, "review.max_diff_chars", min_value=0)
     _validate_review_llm_config(review)
 
 

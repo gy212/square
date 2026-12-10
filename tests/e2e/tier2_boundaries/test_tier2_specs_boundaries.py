@@ -441,7 +441,7 @@ def test_t2_f9_bva_mocking_entire_system(
     report = engine.adjudicate(
         "提交无断言空壳测试", empty_test_diff, repo_root=sandbox_env.root_dir
     )
-    assert report.verdict == Verdict.REJECT_REFACTOR
+    assert report.verdict == Verdict.HOLD and "### [P0-1]" in report.markdown_output
 
 
 def test_t2_f9_bva_assertion_mirroring_implementation(
@@ -454,7 +454,7 @@ def test_t2_f9_bva_assertion_mirroring_implementation(
     report = engine.adjudicate(
         "篡改既有断言预期值", sample_diff_snippets["tampered_assertion_diff"]
     )
-    assert report.verdict == Verdict.REJECT_REFACTOR
+    assert report.verdict == Verdict.HOLD and "### [P0-1]" in report.markdown_output
 
 
 def test_t2_f9_bva_pr_with_zero_tests(
@@ -646,11 +646,11 @@ def test_t2_f10_bva_staged_delivery_and_contract_check_cli(
     assert "duplicate_h1" in {i.code for i in validate_pr_contract(f"# {staged_title}\n\n{staged_pr}", title=staged_title).issues}
 
     no_track_pr = staged_pr.replace("后续跟踪 #43", "后续再补")
-    assert engine.adjudicate(no_track_pr, diff).verdict == Verdict.REJECT_REFACTOR
+    assert engine.adjudicate(no_track_pr, diff).verdict == Verdict.HOLD
     assert "staged_tracking_missing" in {i.code for i in validate_pr_contract(no_track_pr, title=staged_title).issues}
 
     full_evasive_pr = staged_pr.replace("`分阶段交付 (1/2)`", "`完整交付`")
-    assert engine.adjudicate(full_evasive_pr, diff).verdict == Verdict.REJECT_REFACTOR
+    assert engine.adjudicate(full_evasive_pr, diff).verdict == Verdict.HOLD
     assert "delivery_scope_conflict" in {i.code for i in validate_pr_contract(full_evasive_pr, title=staged_title).issues}
 
     wip_title = "refactor(config): [WIP] 分阶段收口配置解析 (#12, 1/2)"

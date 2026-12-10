@@ -340,7 +340,8 @@ def test_t1_f3_detects_legacy_dual_track_branch(
         pr_diff=delete_legacy_diff,
         repo_root=sandbox_env.root_dir,
     )
-    assert report.verdict == Verdict.REJECT_REFACTOR
+    assert report.verdict == Verdict.HOLD
+    assert "### [P0-1]" in report.markdown_output
     evolution_blades = [
         b
         for b in report.blade_evaluations
@@ -584,7 +585,8 @@ def test_t1_f4_cognitive_spec_physical_commonsense(
     bloated_report = engine.adjudicate(
         "保持配置加载简洁", bloated_diff, repo_root=sandbox_env.root_dir
     )
-    assert bloated_report.verdict == Verdict.REJECT_REFACTOR
+    assert bloated_report.verdict == Verdict.HOLD
+    assert "### [P0-1]" in bloated_report.markdown_output
     assert any(b.blade == BladeType.COMPLEXITY_ROI and not b.passed for b in bloated_report.blade_evaluations)
 
     minimal_diff = (
@@ -634,7 +636,8 @@ def test_t1_f4_minimal_counterexample_reporting() -> None:
     )
     engine = AdjudicationEngine()
     rejected = engine.adjudicate(missing_counterexample, solver_diff)
-    assert rejected.verdict == Verdict.REJECT_REFACTOR
+    assert rejected.verdict == Verdict.HOLD
+    assert "### [P0-1]" in rejected.markdown_output
     assert any(b.blade == BladeType.COMPLEXITY_ROI and not b.passed for b in rejected.blade_evaluations)
 
     accepted = engine.adjudicate(with_counterexample, solver_diff)

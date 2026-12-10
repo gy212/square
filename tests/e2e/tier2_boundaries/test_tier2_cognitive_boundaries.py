@@ -208,7 +208,7 @@ def test_t2_f2_bva_dict_lookup_disguised_switch(
     report = engine.adjudicate(
         "构建服务派发入口", impure_diff, repo_root=sandbox_env.root_dir
     )
-    assert report.verdict == Verdict.REJECT_REFACTOR
+    assert report.verdict == Verdict.HOLD and "### [P0-1]" in report.markdown_output
 
 
 def test_t2_f2_bva_class_named_after_sample(
@@ -234,7 +234,7 @@ def test_t2_f2_bva_class_named_after_sample(
     bad_report = engine.adjudicate(
         "规范动作模块职责", missing_diff, repo_root=sandbox_env.root_dir
     )
-    assert bad_report.verdict == Verdict.REJECT_REFACTOR
+    assert bad_report.verdict == Verdict.HOLD and "### [P0-1]" in bad_report.markdown_output
 
     sandbox_env.write_file(
         "actions/clean_handler.py",
@@ -344,7 +344,7 @@ def test_t2_f3_bva_commented_out_legacy_code(
     report_active = engine.adjudicate(
         "重构计算逻辑（漏改调用方）", residual_diff, repo_root=sandbox_env.root_dir
     )
-    assert report_active.verdict == Verdict.REJECT_REFACTOR
+    assert report_active.verdict == Verdict.HOLD and "### [P0-1]" in report_active.markdown_output
 
     sandbox_env.write_file(
         "service/api.py",
@@ -366,7 +366,7 @@ def test_t2_f3_bva_commented_out_legacy_code(
     report_commented = engine.adjudicate(
         "重构计算逻辑（完整迁移且含注释）", migrated_diff, repo_root=sandbox_env.root_dir
     )
-    assert report_commented.verdict != Verdict.REJECT_REFACTOR
+    assert report_commented.verdict == Verdict.MERGE
 
 
 def test_t2_f3_bva_pr_integrity_row_partial_admission(
@@ -417,7 +417,7 @@ def test_t2_f3_bva_dynamic_import_of_legacy(
     report = engine.adjudicate(
         "删除旧模块但调用方未迁移", diff_text, repo_root=sandbox_env.root_dir
     )
-    assert report.verdict == Verdict.REJECT_REFACTOR
+    assert report.verdict == Verdict.HOLD and "### [P0-1]" in report.markdown_output
 
 
 def test_t2_f3_bva_transitive_ssot_violation(
@@ -483,7 +483,7 @@ def test_t2_f3_bva_multiline_legacy_dual_track(
     report = engine.adjudicate(
         "多文件引入新服务但漏迁移部分调用方", diff_text, repo_root=sandbox_env.root_dir
     )
-    assert report.verdict == Verdict.REJECT_REFACTOR
+    assert report.verdict == Verdict.HOLD and "### [P0-1]" in report.markdown_output
 
 
 # ===========================================================================
@@ -586,7 +586,7 @@ def test_t2_f4_bva_fsm_state_count_threshold(
     report_over = engine.adjudicate(
         "定义超 100 行复杂状态迁移函数", diff_over, repo_root=sandbox_env.root_dir
     )
-    assert report_over.verdict == Verdict.REJECT_REFACTOR
+    assert report_over.verdict == Verdict.HOLD and "### [P0-1]" in report_over.markdown_output
     blade4_over = next(
         b for b in report_over.blade_evaluations if b.blade.value == "complexity_roi"
     )

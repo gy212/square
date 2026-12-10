@@ -89,7 +89,20 @@ def _setup_review(subparsers: Any) -> None:
         dest="emit_prompt",
         action="store_true",
         default=False,
-        help="Emit unified review prompt bundle without calling LLM",
+        help="Emit four-state Markdown review prompt bundle for an independent reviewer session",
+    )
+    review_parser.add_argument(
+        "--max-diff-chars",
+        dest="max_diff_chars",
+        type=int,
+        default=None,
+        help="Override max diff characters included in prompt bundle (0 disables truncation)",
+    )
+    review_parser.add_argument(
+        "--pr-id",
+        dest="pr_id",
+        default="",
+        help="Pull request identifier (e.g. '42' or '#42') rendered in report title and summary",
     )
     review_parser.add_argument(
         "--llm-provider",
@@ -114,7 +127,7 @@ def _setup_review(subparsers: Any) -> None:
         dest="is_draft",
         action="store_true",
         default=False,
-        help="Treat PR as Draft to emit early non-blocking Comment feedback",
+        help="Treat PR as Draft and always emit non-blocking 早期意见 (exit code 0)",
     )
     review_parser.add_argument("--cases-db", dest="cases_db", default=None, help="Override anti-pattern case registry JSONL path")
     review_parser.add_argument("--output", "-o", dest="output", default=None, help="Output report file path")
@@ -511,6 +524,8 @@ def _dispatch_subcommand(args: argparse.Namespace) -> int:
             output=args.output,
             config_path=args.config,
             is_draft=args.is_draft,
+            max_diff_chars=args.max_diff_chars,
+            pr_id=args.pr_id,
         )
     if args.subcommand == "contract-check":
         return run_contract_check(

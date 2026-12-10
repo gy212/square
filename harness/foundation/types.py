@@ -168,6 +168,7 @@ class BladeResult:
     fatal_cause: str | None = None
     remediation: str | None = None
     severity: str | None = None
+    is_macro_route: bool = False
 
 
 @dataclass(frozen=True)
