@@ -169,7 +169,7 @@ Every feature from the Survey phase is mapped to its assigned milestone.
 │   │   └── python_cli.md          # Stack pack: Python / CLI / AST boundary examples SSOT
 │   ├── issue_contract.md          # On-demand: Issue root cause & tiered reporting contract
 │   ├── pr_contract.md             # On-demand: PR tiered change disclosure & evidence contract
-│   └── review_contract.md         # On-demand: three-step workflow & 5 surgical blades review contract
+│   └── review_contract.md         # On-demand: initial/re-review split, 5 triage criteria & 5 surgical blades review contract
 ├── tests/
 │   ├── test_architecture.py       # Framework self-guarding architecture tests
 │   ├── architecture_allowlist.py  # Ratchet baseline registry (ENTRY_CEILING = 0)
